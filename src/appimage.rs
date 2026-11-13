@@ -1,0 +1,355 @@
+//! Read the metadata packed inside a type 2 AppImage, without running it.
+//!
+//! A type 2 AppImage is a small ELF "runtime" program with a SquashFS
+//! filesystem image appended right after it. We look at:
+//! - the runtime's `.upd_info` ELF section: the update source, e.g.
+//!   `gh-releases-zsync|owner|repo|latest|App-*-x86_64.AppImage.zsync`
+//! - inside the SquashFS:
+//!   - the `.desktop` file at the root (name, version, icon name)
+//!   - AppStream metainfo in `usr/share/metainfo/` (id, name, version, URLs)
+//!   - `resources/app-update.yml`, which Electron apps use for auto-updates
+//!   - the icon (`.DirIcon`, or the one the .desktop file names)
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::os::unix::fs::FileExt;
+use std::path::{Component, Path, PathBuf};
+
+use backhand::{FilesystemReader, InnerNode, Node, SquashfsFileReader};
+use gtk::glib;
+use object::read::ReadCache;
+use object::{Object, ObjectSection};
+use quick_xml::events::Event;
+
+use crate::inspect::{IconData, Metadata, fill, github_repo};
+
+/// "Any kind of error". Lets `?` pass up I/O, ELF and SquashFS errors alike.
+type Error = Box<dyn std::error::Error>;
+
+const MAX_TEXT: u64 = 1024 * 1024;
+const MAX_ICON: u64 = 4 * 1024 * 1024;
+
+pub fn read_metadata(path: &Path) -> Result<Metadata, Error> {
+    let mut meta = Metadata::default();
+    let file = File::open(path)?;
+
+    // The order of the `fill` calls below sets priority: the first source to
+    // provide a value wins.
+    if let Some(info) = update_info(&file)? {
+        apply_update_info(&mut meta, &info);
+    }
+
+    let offset = squashfs_offset(&file)?;
+    let fs = FilesystemReader::from_reader_with_offset(BufReader::new(file), offset)?;
+    let tree = Tree::new(&fs);
+
+    if let Some(text) = tree.find_text(|p| p.starts_with("/resources") && p.ends_with("app-update.yml")) {
+        apply_electron_update(&mut meta, &text);
+    }
+
+    let appstream = tree
+        .find_text(|p| {
+            (p.starts_with("/usr/share/metainfo/") || p.starts_with("/usr/share/appdata/"))
+                && p.extension().is_some_and(|e| e == "xml")
+        })
+        .map(|xml| AppStream::parse(&xml))
+        .unwrap_or_default();
+
+    let desktop_path = tree.find(|p| p.parent() == Some(Path::new("/")) && p.extension().is_some_and(|e| e == "desktop"));
+    let desktop = desktop_path.and_then(|p| tree.read_text(p)).map(|t| DesktopEntry::parse(&t)).unwrap_or_default();
+
+    // URLs first: the lines after this *move* fields out of `appstream`, and
+    // Rust won't let us call methods on it once it's partly moved out.
+    fill(&mut meta.homepage_url, appstream.url("homepage"));
+    for kind in ["vcs-browser", "bugtracker", "help", "homepage"] {
+        fill(&mut meta.source_url, appstream.url(kind).as_deref().and_then(github_repo));
+    }
+    fill(&mut meta.app_id, appstream.id.map(|id| id.trim_end_matches(".desktop").to_string()));
+    fill(&mut meta.app_id, desktop_path.and_then(|p| Some(p.file_stem()?.to_string_lossy().into_owned())));
+    fill(&mut meta.name, appstream.name);
+    fill(&mut meta.name, desktop.name);
+    fill(&mut meta.version, appstream.version);
+    fill(&mut meta.version, desktop.version);
+    fill(&mut meta.summary, appstream.summary);
+    fill(&mut meta.summary, desktop.comment);
+
+    meta.icon = tree.find_icon(desktop.icon.as_deref()).map(IconData);
+    Ok(meta)
+}
+
+/// The string in the runtime's `.upd_info` ELF section, if it has one.
+fn update_info(file: &File) -> Result<Option<String>, Error> {
+    // ReadCache reads only the parts of the file `object` asks for, rather
+    // than loading a possibly huge AppImage into memory.
+    let cache = ReadCache::new(file);
+    let elf = object::File::parse(&cache)?;
+    let Some(section) = elf.section_by_name(".upd_info") else { return Ok(None) };
+    let data = section.data()?;
+    let text = data.split(|&b| b == 0).next().unwrap_or_default();
+    let text = String::from_utf8_lossy(text).trim().to_string();
+    Ok((!text.is_empty()).then_some(text))
+}
+
+fn apply_update_info(meta: &mut Metadata, info: &str) {
+    let parts: Vec<&str> = info.split('|').collect();
+    match parts.as_slice() {
+        [method, owner, repo, _tag, pattern] if method.starts_with("gh-releases") => {
+            meta.source_url = Some(format!("https://github.com/{owner}/{repo}"));
+            meta.asset_pattern = Some(pattern.trim_end_matches(".zsync").to_string());
+        }
+        ["zsync", url] => meta.source_url = Some(url.to_string()),
+        _ => {}
+    }
+}
+
+/// Electron's `app-update.yml` is flat `key: value` lines, e.g.
+/// `provider: github`, `owner: someone`, `repo: something`.
+fn apply_electron_update(meta: &mut Metadata, yaml: &str) {
+    let values: HashMap<&str, &str> = yaml
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim(), v.trim().trim_matches(['"', '\''])))
+        .collect();
+    if let (Some(&"github"), Some(owner), Some(repo)) = (values.get("provider"), values.get("owner"), values.get("repo")) {
+        fill(&mut meta.source_url, Some(format!("https://github.com/{owner}/{repo}")));
+    }
+}
+
+/// The SquashFS image starts where the runtime ELF ends: just after its
+/// section header table. Read that from the ELF header and check the
+/// SquashFS magic bytes ("hsqs") are really there.
+fn squashfs_offset(file: &File) -> Result<u64, Error> {
+    let mut h = [0u8; 64];
+    file.read_exact_at(&mut h, 0)?;
+    let little_endian = h[5] == 1;
+    let uint = |at: usize, len: usize| -> u64 {
+        let bytes = &h[at..at + len];
+        let fold = |acc: u64, &b: &u8| acc << 8 | b as u64;
+        if little_endian { bytes.iter().rev().fold(0, fold) } else { bytes.iter().fold(0, fold) }
+    };
+    let offset = match h[4] {
+        2 => uint(0x28, 8) + uint(0x3A, 2) * uint(0x3C, 2), // 64-bit ELF
+        1 => uint(0x20, 4) + uint(0x2E, 2) * uint(0x30, 2), // 32-bit ELF
+        _ => return Err("unknown ELF class".into()),
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact_at(&mut magic, offset)?;
+    if &magic != b"hsqs" {
+        return Err("no SquashFS image after the AppImage runtime".into());
+    }
+    Ok(offset)
+}
+
+/// The SquashFS contents, indexed by path (paths start with `/`).
+struct Tree<'a, 'b> {
+    fs: &'a FilesystemReader<'b>,
+    nodes: HashMap<&'a Path, &'a Node<SquashfsFileReader>>,
+}
+
+impl<'a, 'b> Tree<'a, 'b> {
+    fn new(fs: &'a FilesystemReader<'b>) -> Self {
+        let nodes = fs.files().map(|node| (node.fullpath.as_path(), node)).collect();
+        Tree { fs, nodes }
+    }
+
+    /// First path (alphabetically, so results are repeatable) matching `test`.
+    fn find(&self, test: impl Fn(&Path) -> bool) -> Option<&'a Path> {
+        self.nodes.keys().copied().filter(|p| test(p)).min()
+    }
+
+    fn find_text(&self, test: impl Fn(&Path) -> bool) -> Option<String> {
+        self.read_text(self.find(test)?)
+    }
+
+    fn read_text(&self, path: &Path) -> Option<String> {
+        String::from_utf8(self.read(path, MAX_TEXT)?).ok()
+    }
+
+    /// Read a file's contents, following symlinks within the image.
+    fn read(&self, path: &Path, limit: u64) -> Option<Vec<u8>> {
+        let mut path = path.to_path_buf();
+        for _ in 0..8 {
+            match &self.nodes.get(path.as_path())?.inner {
+                InnerNode::File(file) => {
+                    let mut bytes = Vec::new();
+                    self.fs.file(file).reader().take(limit).read_to_end(&mut bytes).ok()?;
+                    return Some(bytes);
+                }
+                InnerNode::Symlink(link) => path = resolve_link(&path, &link.link),
+                _ => return None,
+            }
+        }
+        None // symlink loop
+    }
+
+    fn find_icon(&self, icon_name: Option<&str>) -> Option<Vec<u8>> {
+        let mut candidates = vec![PathBuf::from("/.DirIcon")];
+        if let Some(name) = icon_name {
+            for ext in ["png", "svg"] {
+                candidates.push(format!("/{name}.{ext}").into());
+                for size in ["256x256", "512x512", "128x128", "scalable"] {
+                    candidates.push(format!("/usr/share/icons/hicolor/{size}/apps/{name}.{ext}").into());
+                }
+            }
+        }
+        candidates.iter().find_map(|p| self.read(p, MAX_ICON))
+    }
+}
+
+/// Where a symlink at `from` pointing to `target` leads, as a clean absolute
+/// path inside the image (`..` can't climb out of it).
+fn resolve_link(from: &Path, target: &Path) -> PathBuf {
+    let joined = if target.is_absolute() { target.to_path_buf() } else { from.parent().unwrap_or(Path::new("/")).join(target) };
+    let mut clean = PathBuf::from("/");
+    for part in joined.components() {
+        match part {
+            Component::Normal(name) => clean.push(name),
+            Component::ParentDir => {
+                clean.pop();
+            }
+            _ => {}
+        }
+    }
+    clean
+}
+
+#[derive(Default)]
+struct DesktopEntry {
+    name: Option<String>,
+    version: Option<String>,
+    comment: Option<String>,
+    icon: Option<String>,
+}
+
+impl DesktopEntry {
+    /// .desktop files are "key files"; GLib already has a parser for them.
+    fn parse(text: &str) -> Self {
+        let file = glib::KeyFile::new();
+        if file.load_from_data(text, glib::KeyFileFlags::NONE).is_err() {
+            return Self::default();
+        }
+        let get = |key| file.string("Desktop Entry", key).ok().map(String::from);
+        DesktopEntry {
+            name: get("Name"),
+            version: get("X-AppImage-Version"),
+            comment: get("Comment"),
+            icon: get("Icon"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AppStream {
+    id: Option<String>,
+    name: Option<String>,
+    summary: Option<String>,
+    version: Option<String>,
+    /// `(type, url)` pairs, e.g. `("homepage", "https://...")`.
+    urls: Vec<(String, String)>,
+}
+
+impl AppStream {
+    fn url(&self, kind: &str) -> Option<String> {
+        self.urls.iter().find(|(k, _)| k == kind).map(|(_, url)| url.clone())
+    }
+
+    /// Pull out the few fields we want, walking the XML as a stream of
+    /// start-tag / text / end-tag events.
+    fn parse(xml: &str) -> Self {
+        let mut out = AppStream::default();
+        let mut reader = quick_xml::Reader::from_str(xml);
+        let mut stack: Vec<String> = Vec::new(); // names of the currently open elements
+        let mut text = String::new();
+        let mut translated = false; // inside an element with xml:lang (skip those)
+        let mut url_kind = String::new();
+
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) => {
+                    let name = e.local_name().as_ref().to_string();
+                    let attr = |key| e.try_get_attribute(key).ok().flatten().map(|a| a.value.into_owned());
+                    translated = attr("xml:lang").is_some();
+                    if name == "url" {
+                        url_kind = attr("type").unwrap_or_default();
+                    }
+                    if name == "release" && stack == ["component", "releases"] {
+                        fill(&mut out.version, attr("version"));
+                    }
+                    stack.push(name);
+                    text.clear();
+                }
+                Ok(Event::Empty(e)) => {
+                    // A self-closing tag, e.g. <release version="1.2" date="..."/>.
+                    if e.local_name().as_ref() == "release" && stack == ["component", "releases"] {
+                        let version = e.try_get_attribute("version").ok().flatten().map(|a| a.value.into_owned());
+                        fill(&mut out.version, version);
+                    }
+                }
+                Ok(Event::Text(t)) => text.push_str(&t.xml10_content()),
+                Ok(Event::CData(t)) => text.push_str(&t.xml10_content()),
+                Ok(Event::GeneralRef(r)) => {
+                    // `&amp;` and friends arrive as separate events.
+                    let name = r.xml10_content();
+                    if let Ok(Some(c)) = r.resolve_char_ref() {
+                        text.push(c);
+                    } else if let Some(s) = quick_xml::escape::resolve_predefined_entity(&name) {
+                        text.push_str(s);
+                    }
+                }
+                Ok(Event::End(_)) => {
+                    let value = Some(text.trim().to_string());
+                    let path: Vec<&str> = stack.iter().map(String::as_str).collect();
+                    match path.as_slice() {
+                        ["component", "id"] => fill(&mut out.id, value),
+                        ["component", "name"] if !translated => fill(&mut out.name, value),
+                        ["component", "summary"] if !translated => fill(&mut out.summary, value),
+                        ["component", "url"] => out.urls.push((url_kind.clone(), text.trim().to_string())),
+                        _ => {}
+                    }
+                    stack.pop();
+                    text.clear();
+                    translated = false;
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appstream() {
+        let xml = r#"<?xml version="1.0"?>
+            <component type="desktop-application">
+              <id>org.example.App</id>
+              <name>Example &amp; Co</name>
+              <name xml:lang="de">Beispiel</name>
+              <developer><name>Someone Else</name></developer>
+              <summary>Does things</summary>
+              <url type="homepage">https://example.org</url>
+              <url type="vcs-browser">https://github.com/example/app</url>
+              <releases>
+                <release version="2.1.0" date="2026-01-01"/>
+                <release version="2.0.0" date="2025-01-01"><description><p>Old</p></description></release>
+              </releases>
+            </component>"#;
+        let a = AppStream::parse(xml);
+        assert_eq!(a.id.as_deref(), Some("org.example.App"));
+        assert_eq!(a.name.as_deref(), Some("Example & Co"));
+        assert_eq!(a.summary.as_deref(), Some("Does things"));
+        assert_eq!(a.version.as_deref(), Some("2.1.0"));
+        assert_eq!(a.url("vcs-browser").as_deref(), Some("https://github.com/example/app"));
+    }
+
+    #[test]
+    fn symlinks_stay_inside() {
+        assert_eq!(resolve_link(Path::new("/.DirIcon"), Path::new("app.png")), PathBuf::from("/app.png"));
+        assert_eq!(resolve_link(Path::new("/a/b"), Path::new("../../../etc/passwd")), PathBuf::from("/etc/passwd"));
+    }
+}
