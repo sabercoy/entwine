@@ -25,7 +25,7 @@ use gtk::glib;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use rules::{DATA, Details, Outcome, Plan, Target, VERSIONS, check_folder_name, is_plain};
+pub use rules::{ASSETS, CORE, DATA, Details, Outcome, Plan, Target, VERSIONS, check_folder_name, is_plain, unavailable};
 
 /// Bump this when the format changes in a way that needs migrating old files.
 const SCHEMA_VERSION: u32 = 1;
@@ -54,8 +54,8 @@ pub struct State {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Overridable {
-    /// Where installed executables live by default:
-    /// `<installLocation>/<displayName>/<versionName>/<file>`.
+    /// Where apps' folders are kept, unless an app has its own location:
+    /// `<installLocation>/<displayName>/versions/<versionName>/core/<file>`.
     #[serde(with = "home_relative")]
     pub install_location: PathBuf,
     /// How often to check for and install new versions on their own.
@@ -107,14 +107,35 @@ mod home_relative {
             Err(_) => path,
         }
     }
+
+    /// The same, for a path that may not be set (`null` in JSON).
+    pub mod option {
+        use std::path::PathBuf;
+
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(path: &Option<PathBuf>, serializer: S) -> Result<S::Ok, S::Error> {
+            match path {
+                Some(path) => super::serialize(path, serializer),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<PathBuf>, D::Error> {
+            Ok(Option::<PathBuf>::deserialize(deserializer)?.map(super::expand))
+        }
+    }
 }
 
 /// One executable's own values for the [`Overridable`] settings. `None`
 /// (`null` in JSON) means "use the global one".
-// `installLocation` isn't here yet: the library only looks in the global one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Overrides {
+    /// The folder its folder is kept in, instead of the library folder (on
+    /// another drive, say). Only changed by moving it there (see `moving`).
+    #[serde(with = "home_relative::option")]
+    pub install_location: Option<PathBuf>,
     pub update_strategy: Option<UpdateStrategy>,
     pub version_limit: Option<VersionLimit>,
 }
@@ -321,6 +342,10 @@ pub struct Executable {
     /// without a full path.
     #[serde(default)]
     pub run_in: RunIn,
+    /// How it's started, as in Steam: arguments for the program, or a whole
+    /// command with `%command%` where the program goes (see `launch`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub launch_options: String,
     #[serde(default)]
     pub last_updated: Option<String>,
 
@@ -340,7 +365,7 @@ pub enum RunIn {
     Home,
     /// The app's `data` folder, shared by all its versions.
     Data,
-    /// The running version's own folder.
+    /// The folder of the running version's own files (its `core` folder).
     Version,
 }
 
@@ -361,7 +386,7 @@ impl RunIn {
 pub struct Version {
     /// Also the version's folder name.
     pub version_name: String,
-    /// The program, within the version's folder: usually just a file name,
+    /// The program, within the version's `core` folder: usually just a file name,
     /// but a path (`bin/app`) for an app added as a folder.
     pub file_name: String,
     pub size: u64,
@@ -384,6 +409,12 @@ pub struct Version {
 
 /// `~/.local/share/entwine/entwine.json`.
 pub fn file_path() -> PathBuf {
+    // Tests save too (see `ops`), but never over the real library, nor
+    // over each other's (they run at the same time, each on its own thread).
+    if cfg!(test) {
+        let thread = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
+        return std::env::temp_dir().join(format!("entwine-test-{}-{thread}", std::process::id())).join("entwine.json");
+    }
     glib::user_data_dir().join(crate::APP_NAME).join(format!("{}.json", crate::APP_NAME))
 }
 

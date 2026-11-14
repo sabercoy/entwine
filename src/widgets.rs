@@ -1,6 +1,7 @@
 //! Small widget helpers shared by several views.
 
 use std::cell::Cell;
+use std::path::Path;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -289,4 +290,27 @@ fn limit_choices(with_default: bool) -> Vec<Option<Choice>> {
 enum Choice {
     Custom,
     None,
+}
+
+/// Show a field as wrong, or not.
+pub fn mark(row: &adw::EntryRow, ok: bool) {
+    if ok {
+        row.remove_css_class("error");
+    } else {
+        row.add_css_class("error");
+    }
+}
+
+/// What "Run in" and "Launch options" mean, under the group they're in
+/// (the add form's Options, and an app's General).
+pub const RUN_IN_AND_LAUNCH_OPTIONS: &str = "“Run in” is the folder it's started in: where it finds, and makes, files it's \
+     given without a full path. “Launch options” are added after the program, or, with %command% where the program \
+     goes, are the whole command, as in Steam (MANGOHUD=1 %command% --fullscreen).";
+
+/// `/home/sam/Entwine/App/1.0` -> `~/Entwine/App/1.0`.
+pub fn home_relative(path: &Path) -> String {
+    match path.strip_prefix(glib::home_dir()) {
+        Ok(rest) => Path::new("~").join(rest).display().to_string(),
+        Err(_) => path.display().to_string(),
+    }
 }

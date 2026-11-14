@@ -24,7 +24,7 @@ use crate::inspect::{self, Inspection, Kind};
 pub enum Place {
     /// It stays where it is.
     Leave,
-    /// Into the version's folder: it comes with this version.
+    /// Into the version's `core` folder: it comes with this version.
     Version,
     /// Into the app's data folder: the app makes or keeps it.
     Data,
@@ -148,17 +148,17 @@ impl Addition {
     }
 
     /// What to copy or move where, to add `program` and the extras to the
-    /// version folder and the app's data folder.
-    pub fn items(&self, program: &str, chosen: &[Place], version_folder: &Path, data_folder: &Path) -> Vec<Item> {
+    /// version's `core` folder and the app's data folder.
+    pub fn items(&self, program: &str, chosen: &[Place], core_folder: &Path, data_folder: &Path) -> Vec<Item> {
         let source = self.source_folder();
         let mut items = Vec::new();
         if !self.folder {
-            items.push(Item { from: self.path.clone(), to: version_folder.join(program) });
+            items.push(Item { from: self.path.clone(), to: core_folder.join(program) });
         }
         for (extra, place) in self.extras.iter().zip(self.places(program, chosen)) {
             let to = match place {
                 Place::Leave => continue,
-                Place::Version => version_folder.join(&extra.name),
+                Place::Version => core_folder.join(&extra.name),
                 Place::Data => data_folder.join(&extra.name),
             };
             items.push(Item { from: source.join(&extra.name), to });

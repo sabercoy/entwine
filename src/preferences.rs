@@ -4,10 +4,10 @@
 
 
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::glib;
 
-use crate::Ctx;
-use crate::widgets::{combo_row, version_limit_rows};
+use crate::{Ctx, ops};
+use crate::widgets::{combo_row, home_relative, version_limit_rows};
 use crate::state::{DropAction, LibraryLayout, UpdateStrategy, VersionLimit};
 
 pub fn show(ctx: &Ctx) {
@@ -25,40 +25,26 @@ fn library_group(ctx: &Ctx) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder().title("Library").build();
     let state = ctx.state.borrow();
 
+    // Apps kept in a folder of their own stay where they are.
     let folder = adw::ActionRow::builder()
         .title("Library folder")
-        .subtitle(state.overridable.install_location.display().to_string())
+        .subtitle(home_relative(&state.overridable.install_location))
         .use_markup(false)
         .build();
-    let change = gtk::Button::builder().label("Change…").valign(gtk::Align::Center).build();
-    if !state.executables.is_empty() {
-        // Existing apps live in the current folder, and moving them isn't
-        // supported yet, so only allow a change while the library is empty.
-        change.set_sensitive(false);
-        change.set_tooltip_text(Some("Remove all apps from the library to choose a different folder"));
-    }
+    let change = gtk::Button::builder()
+        .label("Change…")
+        .valign(gtk::Align::Center)
+        .tooltip_text("Choose another folder, and move the apps in this one there")
+        .build();
     folder.add_suffix(&change);
     change.connect_clicked(glib::clone!(
         #[strong] ctx,
         #[weak] folder,
         move |_| {
-            glib::spawn_future_local(glib::clone!(
-                #[strong] ctx,
-                async move {
-                    let current = ctx.state.borrow().overridable.install_location.clone();
-                    let chooser = gtk::FileDialog::builder()
-                        .title("Choose Library Folder")
-                        .initial_folder(&gio::File::for_path(&current))
-                        .build();
-                    // Cancelling the chooser counts as an error: nothing to do then.
-                    let Ok(chosen) = chooser.select_folder_future(Some(&ctx.window)).await else { return };
-                    let Some(path) = chosen.path() else { return };
-                    folder.set_subtitle(&path.display().to_string());
-                    ctx.update(|s| s.overridable.install_location = path);
-                    // A folder that already has apps in it: offer to add them.
-                    crate::library::check_library(&ctx);
-                }
-            ));
+            let shown = glib::clone!(#[strong] ctx, #[weak] folder, move || {
+                folder.set_subtitle(&home_relative(&ctx.state.borrow().overridable.install_location));
+            });
+            crate::moving::choose_library_folder(&ctx, shown);
         }
     ));
     group.add(&folder);
@@ -70,8 +56,8 @@ fn library_group(ctx: &Ctx) -> adw::PreferencesGroup {
         &["Copy it into the library", "Move it into the library"],
         selected,
         glib::clone!(#[strong] ctx, move |i| {
-            ctx.update(|s| s.drop_action = actions[i]);
-            true
+            let result = ops::set(&mut ctx.state.borrow_mut(), None, ops::Setting::DropAction(actions[i]));
+            ctx.report(result)
         }),
     ));
 
@@ -81,8 +67,8 @@ fn library_group(ctx: &Ctx) -> adw::PreferencesGroup {
         .active(state.make_executable)
         .build();
     executable.connect_active_notify(glib::clone!(#[strong] ctx, move |row| {
-        let on = row.is_active();
-        ctx.update(|s| s.make_executable = on);
+        let result = ops::set(&mut ctx.state.borrow_mut(), None, ops::Setting::MakeExecutable(row.is_active()));
+        ctx.report(result);
     }));
     group.add(&executable);
 
@@ -93,9 +79,9 @@ fn library_group(ctx: &Ctx) -> adw::PreferencesGroup {
         &["List", "Grid"],
         selected,
         glib::clone!(#[strong] ctx, move |i| {
-            ctx.update(|s| s.library_layout = layouts[i]);
+            let result = ops::set(&mut ctx.state.borrow_mut(), None, ops::Setting::LibraryLayout(layouts[i]));
             ctx.library.refresh(&ctx);
-            true
+            ctx.report(result)
         }),
     ));
     group
@@ -120,12 +106,10 @@ fn versions_group(ctx: &Ctx) -> adw::PreferencesGroup {
             // Never `None` ("Default"): it isn't one of the choices here.
             let Some(wanted) = wanted else { return Ok(()) };
             // Not below what any app using the default already has.
-            let problem = ctx.state.borrow().global_limit_problem(wanted);
-            if let Some(problem) = problem {
-                ctx.toast(&problem);
+            let result = ops::set(&mut ctx.state.borrow_mut(), None, ops::Setting::VersionLimit(Some(wanted)));
+            if !ctx.report(result) {
                 return Err(ctx.state.borrow().min_global_limit());
             }
-            ctx.update(|s| s.overridable.version_limit = wanted);
             Ok(())
         }
     ));
@@ -147,8 +131,8 @@ fn updates_group(ctx: &Ctx) -> adw::PreferencesGroup {
         &labels,
         selected,
         glib::clone!(#[strong] ctx, move |i| {
-            ctx.update(|s| s.overridable.update_strategy = UpdateStrategy::ALL[i]);
-            true
+            let result = ops::set(&mut ctx.state.borrow_mut(), None, ops::Setting::AutoUpdate(Some(UpdateStrategy::ALL[i])));
+            ctx.report(result)
         }),
     ));
     group

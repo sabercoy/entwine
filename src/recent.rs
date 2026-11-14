@@ -5,8 +5,9 @@
 //! Also `install`, the step that puts a file into the library, which
 //! downloaded updates go through too.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::path::Path;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -15,27 +16,10 @@ use gtk::{gio, glib};
 use crate::adding::Addition;
 use crate::files::Item;
 use crate::inspect::Inspection;
+use crate::recipe::Recipe;
 use crate::state::{DropAction, Outcome, Plan, Target};
 use crate::widgets::file_icon;
-use crate::{Ctx, add_form, files};
-
-/// Counts as a running install for as long as it exists. Rust drops it
-/// (calling `drop` below) when it goes out of scope, however the install
-/// ends — finished, failed or returned early — so the count can't get stuck.
-struct Installing(Rc<Cell<usize>>);
-
-impl Installing {
-    fn start(ctx: &Ctx) -> Self {
-        ctx.installing.set(ctx.installing.get() + 1);
-        Installing(ctx.installing.clone())
-    }
-}
-
-impl Drop for Installing {
-    fn drop(&mut self) {
-        self.0.set(self.0.get() - 1);
-    }
-}
+use crate::{Ctx, add_form, files, ops, releases};
 
 /// Dropped programs waiting for their Add to Library form (or for the
 /// error saying why they can't be added). These are shown one at a time,
@@ -64,10 +48,13 @@ struct Dropped {
     target: Target,
     /// For a file dropped on an app's page: to show how it went there.
     on_done: Option<OnDone>,
+    /// The recipe it was downloaded for, which fills in its form.
+    recipe: Option<Rc<Recipe>>,
 }
 
 /// Inspect a dropped file and show a row for it in Recent. If it's a
-/// program, it waits its turn for the Add to Library form. `target` is
+/// program, it waits its turn for the Add to Library form; if it's a
+/// recipe, its app is downloaded first (see `add_recipe`). `target` is
 /// where it was dropped; see [`Target`].
 pub fn add_file(ctx: &Ctx, file: &gio::File, target: Target, on_done: Option<OnDone>) {
     let list = &ctx.recent;
@@ -77,12 +64,30 @@ pub fn add_file(ctx: &Ctx, file: &gio::File, target: Target, on_done: Option<OnD
         ctx.toast("Only files on this computer can be added");
         return;
     };
+    if let Some(recipe) = Recipe::read_file(&path) {
+        let shown = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let problem = match (recipe, &target) {
+            (Ok(recipe), Target::NewApp) => return add_recipe(ctx, recipe),
+            (Ok(_), Target::VersionOf(_)) => "Recipes add new apps: drop it on the Library page instead".to_string(),
+            (Err(problem), _) => problem,
+        };
+        list.prepend(&simple_row(&shown, &format!("Not added: {problem}"), "text-x-generic"));
+        ctx.toast(&format!("{shown} wasn't added: {problem}"));
+        return;
+    }
+    queue(ctx, &path, target, on_done, None);
+}
+
+/// Inspect a program (a file or folder) and queue it for its Add to
+/// Library form, with a row in Recent.
+fn queue(ctx: &Ctx, path: &Path, target: Target, on_done: Option<OnDone>, recipe: Option<Rc<Recipe>>) {
+    let list = &ctx.recent;
     let shown = path.display().to_string();
     let can_t_read = |e: std::io::Error| {
         list.prepend(&simple_row(&shown, &format!("Can't read: {e}"), "dialog-error-symbolic"));
         ctx.toast(&format!("Couldn't read {shown}: {e}"));
     };
-    let addition = match Addition::new(&path) {
+    let addition = match Addition::new(path) {
         Ok(Some(addition)) => addition,
         Ok(None) => {
             let (what, icon) = if path.is_dir() { ("No program in this folder", "folder") } else { ("Not a program", "text-x-generic") };
@@ -92,16 +97,193 @@ pub fn add_file(ctx: &Ctx, file: &gio::File, target: Target, on_done: Option<OnD
         }
         Err(e) => return can_t_read(e),
     };
-    let info = match addition.program(&addition.programs[0]) {
+    let mut info = match addition.program(&addition.programs[0]) {
         Ok(info) => info,
         Err(e) => return can_t_read(e),
     };
+    // Downloaded for a recipe: named as it says, versioned like its release.
+    if let Some(recipe) = &recipe {
+        info.meta.name = recipe.display_name.clone().or(info.meta.name.take());
+        info.meta.version = recipe.release.as_ref().map(|release| release.version.clone()).or(info.meta.version.take());
+    }
 
     let row = StatusRow::new(&info, &addition);
     list.prepend(&row.row);
     row.set_status("Waiting for its details to be checked…");
-    ctx.waiting.borrow_mut().queue.push_back(Dropped { row, addition: Rc::new(addition), info: Rc::new(info), target, on_done });
+    let dropped = Dropped { row, addition: Rc::new(addition), info: Rc::new(info), target, on_done, recipe };
+    ctx.waiting.borrow_mut().queue.push_back(dropped);
     show_next(ctx);
+}
+
+/// Add an app from a recipe: download its latest release, then fill in
+/// its Add to Library form from the recipe. Shown in Recent as it goes.
+pub fn add_recipe(ctx: &Ctx, mut recipe: Recipe) {
+    let row = simple_row(&recipe.title(), &format!("{}\nFinding its latest release…", recipe.source_url), "folder-download-symbolic");
+    ctx.recent.prepend(&row);
+    let status = glib::clone!(#[weak] row, #[strong] recipe, move |status: &str| {
+        row.set_subtitle(&format!("{}\n{status}", recipe.source_url));
+    });
+    // Already in the library (from the same repository): nothing to download.
+    let existing = ctx.state.borrow().executables.iter().find(|exe| {
+        exe.source_url.as_deref().and_then(crate::inspect::github_repo).as_deref() == Some(recipe.source_url.as_str())
+    }).map(|exe| exe.display_name.clone());
+    if let Some(existing) = existing {
+        let problem = format!("It's already in the library, as {existing}");
+        status(&format!("Not added: {problem}"));
+        ctx.toast(&format!("{} wasn't added: {problem}", recipe.title()));
+        return;
+    }
+    glib::spawn_future_local(glib::clone!(
+        #[strong] ctx,
+        async move {
+            let source = releases::Source::of_repo(&recipe.source_url, recipe.asset_pattern.clone());
+            let release = match releases::latest(&source).await {
+                Ok(release) => release,
+                Err(problem) => {
+                    status(&format!("Not added: {problem}"));
+                    ctx.toast(&format!("Couldn't add {}: {problem}", recipe.title()));
+                    return;
+                }
+            };
+            status(&format!("Downloading {}…", release.file_name));
+            let progress = |fraction: f64| status(&format!("Downloading {}… {:.0}%", release.file_name, fraction * 100.0));
+            let downloaded = match releases::download(&release, progress).await {
+                Ok(path) => checked(&path, &release).await.map(|sha256| (path, sha256)),
+                Err(problem) => Err(problem),
+            };
+            let (path, sha256) = match downloaded {
+                Ok(downloaded) => downloaded,
+                Err(problem) => {
+                    status(&format!("Not added: {problem}"));
+                    ctx.toast(&format!("Couldn't download {}: {problem}", recipe.title()));
+                    return;
+                }
+            };
+            // From here it's like any dropped file, with a row of its own.
+            ctx.recent.remove(&row);
+            recipe.release = Some(releases::Release { sha256: Some(sha256), ..release });
+            queue(&ctx, &path, Target::NewApp, None, Some(Rc::new(recipe)));
+        }
+    ));
+}
+
+/// The SHA-256 of a downloaded release file, checked against GitHub's (as
+/// for updates). A damaged download is deleted.
+async fn checked(path: &Path, release: &releases::Release) -> Result<String, String> {
+    let sha256 = files::sha256(path).await.map_err(|e| format!("Couldn't read the download: {e}"))?;
+    if release.sha256.as_ref().is_some_and(|expected| *expected != sha256) {
+        let _ = std::fs::remove_file(path);
+        return Err("The download was damaged (it doesn't match GitHub's checksum); try again".into());
+    }
+    Ok(sha256)
+}
+
+/// "Add from Recipe…": paste a recipe (already there, if the clipboard
+/// has one) or open a recipe file, then add its app (`on_recipe`).
+pub fn ask_for_recipe(ctx: &Ctx, on_recipe: impl Fn(Recipe) + 'static) {
+    let text = gtk::TextView::builder()
+        .monospace(true)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .top_margin(12)
+        .bottom_margin(12)
+        .left_margin(12)
+        .right_margin(12)
+        .accepts_tab(false)
+        .build();
+    let scrolled = gtk::ScrolledWindow::builder().child(&text).min_content_height(220).css_classes(["card"]).build();
+    let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
+    let open = gtk::Button::builder().label("_Open File…").use_underline(true).build();
+    let add = gtk::Button::builder().label("_Add").use_underline(true).css_classes(["suggested-action"]).sensitive(false).build();
+    let buttons = gtk::Box::builder().spacing(12).halign(gtk::Align::End).build();
+    buttons.append(&open);
+    buttons.append(&add);
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(6)
+        .margin_bottom(18)
+        .margin_start(18)
+        .margin_end(18)
+        .build();
+    content.append(
+        &gtk::Label::builder()
+            .label(
+                "Paste the recipe an app's publisher shares (JSON saying its GitHub repository, “sourceUrl”), or \
+                 open one. Its latest release is downloaded, and the Add to Library form is filled in from it.",
+            )
+            .wrap(true)
+            .xalign(0.0)
+            .build(),
+    );
+    content.append(&scrolled);
+    content.append(&status);
+    content.append(&buttons);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    toolbar.set_content(Some(&content));
+    let dialog = adw::Dialog::builder().title("Add from Recipe").content_width(560).child(&toolbar).build();
+
+    // Say whether what's there can be used, as it's typed or pasted.
+    let check = glib::clone!(#[weak] status, #[weak] add, move |buffer: &gtk::TextBuffer| {
+        let json = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+        let result = (!json.trim().is_empty()).then(|| Recipe::parse(&json));
+        add.set_sensitive(matches!(result, Some(Ok(_))));
+        status.set_css_classes(match &result {
+            Some(Err(_)) => &["error"],
+            _ => &["dim-label"],
+        });
+        status.set_label(&match result {
+            None => "Paste a recipe, or open a recipe file".to_string(),
+            Some(Ok(recipe)) => format!("{}, from {}", recipe.title(), recipe.source_url),
+            Some(Err(problem)) => problem,
+        });
+    });
+    check(&text.buffer());
+    text.buffer().connect_changed(check);
+
+    // Start with the clipboard's recipe, if it has one.
+    glib::spawn_future_local(glib::clone!(
+        #[strong] ctx,
+        #[weak] text,
+        async move {
+            if let Ok(Some(clipboard)) = ctx.window.clipboard().read_text_future().await
+                && clipboard.trim_start().starts_with('{')
+                && text.buffer().char_count() == 0
+            {
+                text.buffer().set_text(&clipboard);
+            }
+        }
+    ));
+    open.connect_clicked(glib::clone!(
+        #[strong] ctx,
+        #[weak] text,
+        move |_| {
+            glib::spawn_future_local(glib::clone!(
+                #[strong] ctx,
+                #[weak] text,
+                async move {
+                    let chooser = gtk::FileDialog::builder().title("Open Recipe").build();
+                    let Ok(file) = chooser.open_future(Some(&ctx.window)).await else { return };
+                    match file.load_contents_future().await {
+                        Ok((bytes, _)) => text.buffer().set_text(&String::from_utf8_lossy(&bytes)),
+                        Err(e) => ctx.toast(&format!("Couldn't open it: {}", e.message())),
+                    }
+                }
+            ));
+        }
+    ));
+    add.connect_clicked(glib::clone!(
+        #[weak] dialog,
+        #[weak] text,
+        move |_| {
+            let buffer = text.buffer();
+            let Ok(recipe) = Recipe::parse(&buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)) else { return };
+            dialog.close();
+            on_recipe(recipe);
+        }
+    ));
+    dialog.present(Some(&ctx.window));
+    text.grab_focus();
 }
 
 /// Ask for files to add, with the file chooser: the way to add an app or
@@ -132,7 +314,7 @@ fn show_next(ctx: &Ctx) {
         next
     };
     let Some(dropped) = next else { return };
-    let Dropped { row, addition, info, target, on_done } = dropped.clone();
+    let Dropped { row, addition, info, target, on_done, recipe } = dropped.clone();
     // Done showing this one: on to the next.
     let next = glib::clone!(#[strong] ctx, move || {
         ctx.waiting.borrow_mut().showing = false;
@@ -142,7 +324,11 @@ fn show_next(ctx: &Ctx) {
     // Planned now, not on dropping: the library may have changed since.
     let refused = {
         let state = ctx.state.borrow();
-        let plan = state.plan_with(&info, &state.details(&info, &target), &target);
+        let mut details = state.details(&info, &target);
+        if let Some(recipe) = &recipe {
+            recipe.apply(&mut details);
+        }
+        let plan = state.plan_with(&info, &details, &target);
         plan.as_ref().and_then(add_form::refusal)
     };
     if let Some((heading, body)) = refused {
@@ -160,9 +346,11 @@ fn show_next(ctx: &Ctx) {
         addition.clone(),
         info,
         target,
+        recipe.clone(),
         glib::clone!(
             #[strong] ctx,
             #[strong] row,
+            #[strong] recipe,
             move |chosen: add_form::Chosen| {
                 // Run the copy without blocking the window. `spawn_future_local`
                 // runs this `async` block on GTK's main loop; each `.await` lets
@@ -172,8 +360,15 @@ fn show_next(ctx: &Ctx) {
                     #[strong] row,
                     #[strong] addition,
                     #[strong] on_done,
+                    #[strong] recipe,
                     async move {
-                        let add_form::Chosen { plan, info, action, icon, items } = chosen;
+                        let add_form::Chosen { mut plan, info, action, icon, items } = chosen;
+                        // Downloaded for a recipe: so update checks know this
+                        // file without reading it again (as for updates).
+                        if let Some(release) = recipe.as_ref().and_then(|recipe| recipe.release.as_ref()) {
+                            plan.entry.versions[0].sha256 = release.sha256.clone();
+                            plan.entry.versions[0].asset_id = Some(release.asset_id);
+                        }
                         let name = plan.entry.display_name.clone();
                         let last = RefCell::new(String::new());
                         let status = |status: &str| {
@@ -237,108 +432,36 @@ fn offer_add(ctx: &Ctx, dropped: &Dropped) {
 }
 
 /// Copy or move a planned program (and `items`: everything that goes with
-/// it, the program included) into the library, and record it there: the
-/// part of adding that's the same for a drop and for an update. `status`
-/// hears how it's going and how it ended. Returns the outcome, or `None`
-/// if the files couldn't be copied or moved.
+/// it, the program included) into the library, and record it there (see
+/// `ops::install`). `status` hears how it's going and how it ended.
+/// Returns the outcome, or `None` if the files couldn't be copied or moved.
 pub async fn install(ctx: &Ctx, info: &Inspection, plan: Plan, items: &[Item], action: DropAction, status: impl Fn(&str)) -> Option<Outcome> {
-    let _installing = Installing::start(ctx);
     let name = plan.entry.display_name.clone();
     let version = plan.version().version_name.clone();
-    let verb = match action {
-        DropAction::Copy => "Copying",
-        DropAction::Move => "Moving",
+    let result = ops::install(&ctx.store(), info, plan, items, action, &status).await;
+    let (outcome, done) = match result {
+        Ok(installed) => installed,
+        Err(why) => {
+            status(&why);
+            return None;
+        }
     };
-    let version_folder = plan.version_folder();
-    status(&format!("{verb} to {}…", version_folder.display()));
-    let progress = |fraction: f64| status(&format!("{verb}… {:.0}%", fraction * 100.0));
-    let program = plan.entry.executable.then_some(plan.destination.as_path());
-    if let Err(e) = files::install(items, action, program, progress).await {
-        status(&format!("{verb} failed: {e}"));
-        return None;
-    }
-    let committed = ctx.state.borrow_mut().commit_plan(plan);
-
-    // Keep each version's icon in its own folder, so switching versions
-    // never means re-reading or replacing an icon.
-    if matches!(committed.outcome, Outcome::NewExecutable | Outcome::Active | Outcome::NotActive { .. })
-        && let Some(icon) = &info.meta.icon
-        && let Err(e) = files::save_version_icon(&version_folder, &icon.0)
-    {
-        eprintln!("Couldn't save the icon for {name} {version}: {e}");
-    }
-
-    // Versions the version limit removed go to the Trash, not straight to deletion.
-    let mut trashed = Vec::new();
-    for folder in &committed.retired {
-        match files::trash(folder) {
-            Ok(()) => trashed.push(folder.file_name().unwrap_or_default().to_string_lossy().into_owned()),
-            Err(e) => ctx.toast(&format!("Couldn't move {} to Trash: {}", folder.display(), e.message())),
+    // What's worth a toast, besides the status in its row.
+    match &outcome {
+        Outcome::NotActive { active } => ctx.toast(&format!("“{name}” {version} was added, but {active} is still the active version")),
+        Outcome::AtLimit { limit, .. } => {
+            ctx.toast(&format!("“{name}” {version} not added: at its limit of {limit} versions. Raise the limit or remove a version."))
         }
-    }
-
-    let mut message = match &committed.outcome {
-        Outcome::NewExecutable => format!("Added “{name}” {version} to library"),
-        Outcome::Active => format!("Added version {version} of “{name}”, now the active version"),
-        Outcome::NotActive { active } => {
-            let pinned = ctx.state.borrow().app(&name).and_then(|exe| exe.pinned_version.clone());
-            let why = if pinned.as_ref() == Some(active) { "it's pinned" } else { "it's newer" };
-            ctx.toast(&format!("“{name}” {version} was added, but {active} is still the active version"));
-            format!("Added version {version} of “{name}” · {active} is still the active version ({why})")
-        }
-        Outcome::AlreadyKnown => format!("Already in library: “{name}” {version}"),
-        // Only if another install of the same app finished first; the copy
-        // just installed has been retired to the Trash again.
-        Outcome::AtLimit { limit, pinned } => {
-            ctx.toast(&at_limit_toast(&name, &version, *limit));
-            at_limit_status(&name, &version, *limit, pinned.as_deref())
-        }
-        Outcome::NameTaken => {
-            ctx.toast(&name_taken_toast(&name));
-            name_taken_status(&name)
-        }
-        // Only if the library changed while it was being installed; the
-        // installed copy has been retired to the Trash again.
+        Outcome::NameTaken => ctx.toast(&format!("An app named “{name}” already exists. Choose another name, or rename the existing one.")),
         Outcome::BelongsTo { .. } | Outcome::DifferentApp { .. } | Outcome::DifferentType { .. } | Outcome::AppGone => {
-            let body = add_form::refusal_text(&committed.outcome, &name, &version);
-            ctx.toast(&body);
-            format!("Not added: {body}")
+            ctx.toast(&add_form::refusal_text(&outcome, &name, &version));
         }
-    };
-    if !trashed.is_empty() {
-        message += &format!(" · moved {} to Trash", trashed.join(", "));
+        Outcome::NewExecutable | Outcome::Active | Outcome::AlreadyKnown => {}
     }
-    status(&message);
-    ctx.save();
+    status(&done.message);
+    ctx.report(Ok(done));
     ctx.library.refresh(ctx);
-    Some(committed.outcome)
-}
-
-fn name_taken_status(name: &str) -> String {
-    format!(
-        "Not added: a different app named “{name}” is already in the library. \
-         Choose another name for this one, or rename the existing app on its page in the Library."
-    )
-}
-
-fn name_taken_toast(name: &str) -> String {
-    format!("An app named “{name}” already exists. Choose another name, or rename the existing one.")
-}
-
-fn at_limit_status(name: &str, version: &str, limit: usize, pinned: Option<&str>) -> String {
-    let why = match pinned {
-        Some(pinned) => format!("{pinned} is pinned and is the oldest"),
-        None => format!("{version} is older than all of them"),
-    };
-    format!(
-        "Not added: “{name}” already has {limit} versions (its limit) and {why}. \
-         Raise “Versions to keep” in Preferences or on the app's page, or remove a version in the Library, \
-         then add it again."
-    )
-}
-
-fn at_limit_toast(name: &str, version: &str, limit: usize) -> String {
-    format!("“{name}” {version} not added: at its limit of {limit} versions. Raise the limit or remove a version.")
+    Some(outcome)
 }
 
 /// A row describing a dropped file, whose last subtitle line is a status

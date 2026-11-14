@@ -51,7 +51,8 @@ pub enum Found {
 pub struct Source {
     api_url: String,
     /// Which release file is the app's, e.g. `photocraft-*-x86_64.AppImage`.
-    pattern: String,
+    /// `None` (only from a recipe): the release's AppImage (see `pick`).
+    pattern: Option<String>,
 }
 
 impl Source {
@@ -68,10 +69,13 @@ impl Source {
             Some(pattern) => pattern.clone(),
             None => newest.file_name.replacen(&newest.version_name, "*", 1),
         };
-        Ok(Source {
-            api_url: repo.replacen("https://github.com/", "https://api.github.com/repos/", 1) + "/releases/latest",
-            pattern,
-        })
+        Ok(Source::of_repo(&repo, Some(pattern)))
+    }
+
+    /// For a GitHub repository (`https://github.com/owner/repo`), and the
+    /// pattern its app's file has, if it's known.
+    pub fn of_repo(repo: &str, pattern: Option<String>) -> Source {
+        Source { api_url: repo.replacen("https://github.com/", "https://api.github.com/repos/", 1) + "/releases/latest", pattern }
     }
 }
 
@@ -91,18 +95,35 @@ pub async fn latest(source: &Source) -> Result<Release, String> {
         code => return Err(format!("GitHub answered “{code} {}”", message.reason_phrase().unwrap_or_default())),
     }
     let release: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("GitHub's answer couldn't be read: {e}"))?;
-    pick(&release, &source.pattern)
+    pick(&release, source.pattern.as_deref())
 }
 
 /// The part of `latest` that reads GitHub's answer.
-fn pick(release: &serde_json::Value, pattern: &str) -> Result<Release, String> {
+///
+/// The app's file is the one named like `pattern`. Without one, it's the
+/// release's AppImage: the only one, or of several, the only one for this
+/// computer's processor (named `x86_64`, `amd64`...).
+fn pick(release: &serde_json::Value, pattern: Option<&str>) -> Result<Release, String> {
     let tag = release["tag_name"].as_str().ok_or("The latest release has no tag")?;
     let version = crate::inspect::normalize_version(tag);
     let assets = release["assets"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let asset = assets
-        .iter()
-        .find(|asset| asset["name"].as_str().is_some_and(|name| matches(pattern, name)))
-        .ok_or_else(|| format!("Release {version} has no file named like {pattern}"))?;
+    let name = |asset: &serde_json::Value| asset["name"].as_str().unwrap_or_default().to_lowercase();
+    let asset = match pattern {
+        Some(pattern) => assets
+            .iter()
+            .find(|asset| matches(pattern, &name(asset)))
+            .ok_or_else(|| format!("Release {version} has no file named like {pattern}"))?,
+        None => {
+            let appimages: Vec<&serde_json::Value> = assets.iter().filter(|asset| name(asset).ends_with(".appimage")).collect();
+            let for_here: Vec<&serde_json::Value> =
+                appimages.iter().copied().filter(|asset| this_processor().iter().any(|arch| name(asset).contains(arch))).collect();
+            match (&appimages[..], &for_here[..]) {
+                ([one], _) | (_, [one]) => *one,
+                ([], _) => return Err(format!("Release {version} has no AppImage, so the recipe has to say which file is the app (its “assetPattern”)")),
+                _ => return Err(format!("Release {version} has several AppImages, so the recipe has to say which (its “assetPattern”)")),
+            }
+        }
+    };
     let file_name = asset["name"].as_str().unwrap_or_default().to_string();
     if !crate::state::is_plain(&file_name) {
         return Err(format!("Release {version}'s file has an unusable name: {file_name}"));
@@ -170,6 +191,16 @@ pub fn version_name(release: &Release, exe: &Executable) -> String {
     }
 }
 
+/// The names this computer's processor goes by in file names.
+fn this_processor() -> &'static [&'static str] {
+    match std::env::consts::ARCH {
+        "x86_64" => &["x86_64", "x86-64", "amd64", "x64"],
+        "aarch64" => &["aarch64", "arm64"],
+        "x86" => &["i386", "i686", "x86"],
+        _ => &[],
+    }
+}
+
 /// Does `name` match `pattern`, where `*` stands for any text and `?` for
 /// any one character? Ignores case (`.AppImage` vs `.appimage`).
 fn matches(pattern: &str, name: &str) -> bool {
@@ -191,10 +222,22 @@ fn matches(pattern: &str, name: &str) -> bool {
     ok[n.len()]
 }
 
+/// The folder downloads go in, until they're moved into the library.
+fn downloads() -> PathBuf {
+    glib::user_cache_dir().join(crate::APP_NAME).join("downloads")
+}
+
+/// Delete what's left in the downloads folder: files whose Add to Library
+/// form was closed, or whose download was cut short. Only while nothing
+/// is downloading (at startup).
+pub fn clear_downloads() {
+    let _ = std::fs::remove_dir_all(downloads());
+}
+
 /// Download a release's file into the cache folder, reporting progress
 /// (0.0 to 1.0). Returns where it is; the caller moves it into the library.
 pub async fn download(release: &Release, progress: impl Fn(f64)) -> Result<PathBuf, String> {
-    let folder = glib::user_cache_dir().join(crate::APP_NAME).join("downloads");
+    let folder = downloads();
     std::fs::create_dir_all(&folder).map_err(|e| format!("Couldn't make {}: {e}", folder.display()))?;
     let path = folder.join(&release.file_name);
     let result = download_to(release, &path, progress).await;
@@ -267,7 +310,7 @@ mod tests {
         if let Some(sha256) = sha256 {
             json["assets"][1]["digest"] = format!("sha256:{sha256}").into();
         }
-        pick(&json, "App-*x86_64.AppImage").unwrap()
+        pick(&json, Some("App-*x86_64.AppImage")).unwrap()
     }
 
     #[test]
@@ -287,7 +330,26 @@ mod tests {
         assert_eq!(r.sha256.as_deref(), Some("abc"));
         assert_eq!(release("v3.0", None, 7).sha256, None);
         let json = serde_json::json!({ "tag_name": "v4.0", "assets": [] });
-        assert!(pick(&json, "Other-*").unwrap_err().contains("no file named like"));
+        assert!(pick(&json, Some("Other-*")).unwrap_err().contains("no file named like"));
+    }
+
+    #[test]
+    fn without_a_pattern_its_the_appimage_for_this_computer() {
+        let release = |names: &[&str]| {
+            let assets: Vec<serde_json::Value> = names
+                .iter()
+                .enumerate()
+                .map(|(id, name)| serde_json::json!({ "id": id, "name": name, "browser_download_url": "https://example.org/f" }))
+                .collect();
+            serde_json::json!({ "tag_name": "v1.0", "assets": assets })
+        };
+        let picked = |names: &[&str]| pick(&release(names), None).map(|r| r.file_name);
+        assert_eq!(picked(&["App.AppImage", "App.tar.gz", "SHA256SUMS"]).unwrap(), "App.AppImage", "the only one");
+        if std::env::consts::ARCH == "x86_64" {
+            assert_eq!(picked(&["App-arm64.AppImage", "App-amd64.AppImage"]).unwrap(), "App-amd64.AppImage", "this computer's");
+        }
+        assert!(picked(&["App.tar.gz"]).unwrap_err().contains("no AppImage"));
+        assert!(picked(&["App-a.AppImage", "App-b.AppImage"]).unwrap_err().contains("several"));
     }
 
     #[test]

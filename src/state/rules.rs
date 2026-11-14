@@ -17,6 +17,15 @@ pub const VERSIONS: &str = "versions";
 /// ...and the folder for files the app makes or keeps, shared by all its
 /// versions (and kept through updates).
 pub const DATA: &str = "data";
+/// ...and the folder for what Entwine keeps for the app. In the app's
+/// folder, for every version: the icon the user chose, which overrides
+/// the versions' own. In a version's folder, for that version: the icon it
+/// came with.
+pub const ASSETS: &str = "assets";
+/// In a version's folder: the folder holding exactly what was added (an
+/// AppImage, say, or everything from a folder), kept apart from Entwine's
+/// `assets` so neither can clash with or be mistaken for the other.
+pub const CORE: &str = "core";
 
 /// What adding a dropped file to the library will do (or did).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +61,9 @@ pub enum Outcome {
 /// What a dropped file is meant to be, which is where it was dropped:
 /// onto the Library, a new app; onto an app's page, a new version of it.
 /// Nothing is ever guessed from a name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Target {
+    #[default]
     NewApp,
     /// A new version of the app with this name.
     VersionOf(String),
@@ -70,8 +80,10 @@ pub struct Plan {
     /// The app's own settings to apply when it's committed, also to an app
     /// already in the library (see [`Details::overrides`]).
     pub overrides: Option<Overrides>,
-    /// Likewise, the folder to run the app in.
+    /// Likewise, the folder to run the app in...
     pub run_in: Option<RunIn>,
+    /// ...and its launch options.
+    pub launch_options: Option<String>,
     pub target: Target,
 }
 
@@ -80,11 +92,38 @@ impl Plan {
         &self.entry.versions[0]
     }
 
-    /// The folder the version will be in: `destination`, without the
-    /// program's path within it.
-    pub fn version_folder(&self) -> PathBuf {
+    /// The folder the version's files will be in (its `core` folder):
+    /// `destination`, without the program's path within it.
+    pub fn core_folder(&self) -> PathBuf {
         let mut folder = self.destination.clone();
         for _ in Path::new(&self.version().file_name).components() {
+            folder.pop();
+        }
+        folder
+    }
+
+    /// The version's folder: its `core` folder's, and its `assets`.
+    pub fn version_folder(&self) -> PathBuf {
+        let mut folder = self.core_folder();
+        folder.pop();
+        folder
+    }
+
+    /// The app's data folder (see `DATA`), next to its `versions` folder.
+    pub fn data_folder(&self) -> PathBuf {
+        let mut folder = self.version_folder();
+        // `<app>/versions/<version>`
+        folder.pop();
+        folder.pop();
+        folder.join(DATA)
+    }
+
+    /// The folder the app's folder is in: the library folder, or the app's
+    /// own location (see `Overrides::install_location`).
+    pub fn location(&self) -> PathBuf {
+        let mut folder = self.version_folder();
+        // `<location>/<app>/versions/<version>`
+        for _ in 0..3 {
             folder.pop();
         }
         folder
@@ -94,7 +133,7 @@ impl Plan {
 /// What the Add to Library form shows for a dropped file, and lets the user
 /// change before it's added: everything about the new library entry that
 /// isn't simply a fact about the file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Details {
     /// Also the app's folder name.
     pub name: String,
@@ -114,6 +153,8 @@ pub struct Details {
     pub overrides: Option<Overrides>,
     /// The folder to run the app in; `None` like `overrides`.
     pub run_in: Option<RunIn>,
+    /// Its launch options (see `launch`); `None` like `overrides`.
+    pub launch_options: Option<String>,
 }
 
 impl Details {
@@ -135,6 +176,7 @@ impl Details {
             executable,
             overrides: None,
             run_in: None,
+            launch_options: None,
         }
     }
 }
@@ -169,6 +211,7 @@ impl State {
         // An update leaves the app's settings as they are.
         details.overrides = None;
         details.run_in = None;
+        details.launch_options = None;
         self.plan_with(info, &details, &target)
     }
 
@@ -187,6 +230,7 @@ impl State {
         }
         details.overrides = Some(app.map(|exe| exe.overridable.clone()).unwrap_or_default());
         details.run_in = Some(app.map(|exe| exe.run_in).unwrap_or_default());
+        details.launch_options = Some(app.map(|exe| exe.launch_options.clone()).unwrap_or_default());
         details
     }
 
@@ -229,13 +273,26 @@ impl State {
             },
         };
         let version = &entry.versions[0];
-        let destination = self.install_location_of(&entry.display_name, &version.version_name).join(&version.file_name);
+        // A new app goes where the form says; a new version, wherever its
+        // app is (it's only ever moved as a whole).
+        let location = match target {
+            Target::NewApp => details.overrides.as_ref().and_then(|o| o.install_location.clone()),
+            Target::VersionOf(name) => Some(self.location_of(name).to_path_buf()),
+        };
+        let location = location.unwrap_or_else(|| self.overridable.install_location.clone());
+        let destination = location
+            .join(&entry.display_name)
+            .join(VERSIONS)
+            .join(&version.version_name)
+            .join(CORE)
+            .join(&version.file_name);
         Some(Plan {
             entry,
             outcome,
             destination,
             overrides: details.overrides.clone(),
             run_in: details.run_in,
+            launch_options: details.launch_options.clone(),
             target: target.clone(),
         })
     }
@@ -245,23 +302,20 @@ impl State {
     /// the current library, since other drops may have finished since the
     /// plan was made.
     pub fn commit_plan(&mut self, plan: Plan) -> Committed {
-        let Plan { mut entry, overrides, run_in, target, .. } = plan;
+        let Plan { mut entry, overrides, run_in, launch_options, target, destination, .. } = plan;
         let version = entry.versions.remove(0);
-        // Not added after all: retire just the installed file. (Its folder
-        // may be another app's.)
-        let refuse = |state: &State, outcome| {
-            let file = state.version_folder(&entry.display_name, &version.version_name).map(|f| f.join(&version.file_name));
-            Committed { outcome, retired: file.into_iter().collect() }
-        };
+        // Not added after all: retire just the installed file, where it was
+        // installed. (Its folder may be another app's.)
+        let refuse = |outcome| Committed { outcome, retired: vec![destination.clone()] };
         // Find by index rather than holding a reference: Rust won't let us
         // keep a `&mut` into `executables` while also reading `self`.
         let index = match &target {
             Target::NewApp => {
                 if let Some(existing) = self.find_app(&entry) {
-                    return refuse(self, Outcome::BelongsTo { app: existing.display_name.clone() });
+                    return refuse(Outcome::BelongsTo { app: existing.display_name.clone() });
                 }
                 if self.app(&entry.display_name).is_some() {
-                    return refuse(self, Outcome::NameTaken);
+                    return refuse(Outcome::NameTaken);
                 }
                 entry.versions = vec![version];
                 if let Some(overrides) = overrides {
@@ -270,12 +324,15 @@ impl State {
                 if let Some(run_in) = run_in {
                     entry.run_in = run_in;
                 }
+                if let Some(options) = launch_options {
+                    entry.launch_options = options;
+                }
                 self.executables.push(entry);
                 return Committed { outcome: Outcome::NewExecutable, retired: Vec::new() };
             }
             Target::VersionOf(name) => match self.executables.iter().position(|exe| exe.display_name == *name) {
                 Some(index) => index,
-                None => return refuse(self, Outcome::AppGone),
+                None => return refuse(Outcome::AppGone),
             },
         };
         let existing = &self.executables[index];
@@ -304,10 +361,15 @@ impl State {
         exe.homepage_url = exe.homepage_url.take().or(entry.homepage_url);
         exe.last_updated = Some(added);
         if let Some(overrides) = overrides {
-            exe.overridable = overrides;
+            // Where it is changes only by moving it.
+            let install_location = exe.overridable.install_location.take();
+            exe.overridable = Overrides { install_location, ..overrides };
         }
         if let Some(run_in) = run_in {
             exe.run_in = run_in;
+        }
+        if let Some(options) = launch_options {
+            exe.launch_options = options;
         }
 
         let retired = removed.iter().filter_map(|v| self.version_folder(&display_name, &v.version_name)).collect();
@@ -351,6 +413,9 @@ impl State {
     /// making room would mean removing the pinned version or a newer one.
     /// (Versions older than the pinned one are removed to make room.)
     pub fn update_blocked(&self, exe: &Executable) -> Option<String> {
+        if let Some(problem) = self.location_problem(&exe.display_name) {
+            return Some(problem);
+        }
         let limit = self.version_limit(exe).limit()?;
         let pinned = exe.pinned_version.as_ref()?;
         let oldest = exe.versions.first()?;
@@ -386,9 +451,25 @@ impl State {
         most.max().unwrap_or(1).max(1) as u32
     }
 
+    /// The folder an app's folder is in: its own location, if it has one,
+    /// else the library folder. (The library folder, too, for an app that
+    /// isn't in the library.)
+    pub fn location_of(&self, name: &str) -> &Path {
+        let own = self.app(name).and_then(|exe| exe.overridable.install_location.as_deref());
+        own.unwrap_or(&self.overridable.install_location)
+    }
+
+    /// Why an app's location can't be used, if it can't: one of its own
+    /// that isn't there (on a drive that isn't connected, say). The library
+    /// folder is always usable: it's made when it's first needed.
+    pub fn location_problem(&self, name: &str) -> Option<String> {
+        let location = self.app(name)?.overridable.install_location.as_deref()?;
+        (!location.is_dir()).then(|| unavailable(location))
+    }
+
     /// The executable's folder, if its name is a plain folder name.
     pub fn app_folder(&self, name: &str) -> Option<PathBuf> {
-        is_plain(name).then(|| self.overridable.install_location.join(name))
+        is_plain(name).then(|| self.location_of(name).join(name))
     }
 
     /// The app's data folder (see `DATA`), if its name is a plain folder name.
@@ -399,12 +480,12 @@ impl State {
     /// Where a version's folder is, whether or not the names are safe (for
     /// planning; see `version_folder`).
     fn install_location_of(&self, name: &str, version: &str) -> PathBuf {
-        self.overridable.install_location.join(name).join(VERSIONS).join(version)
+        self.location_of(name).join(name).join(VERSIONS).join(version)
     }
 
     /// The installed program of an app's version, if all the names are safe.
     pub fn version_file(&self, name: &str, version: &Version) -> Option<PathBuf> {
-        let folder = self.version_folder(name, &version.version_name)?;
+        let folder = self.core_folder(name, &version.version_name)?;
         is_inside(&version.file_name).then(|| folder.join(&version.file_name))
     }
 
@@ -502,9 +583,10 @@ impl State {
             return Ok(new);
         }
         let from = self.app_folder(old).ok_or("The app's current folder name isn't safe to rename")?;
-        let to = self.app_folder(&new).ok_or("That name can't be used as a folder name")?;
+        // Next to where it is now (not wherever an app named `new` would go).
+        let to = from.with_file_name(&new);
         if to.exists() {
-            return Err(format!("There's already a folder named “{new}” in the library folder"));
+            return Err(format!("There's already a folder named “{new}” in {}", self.location_of(old).display()));
         }
         // An app whose folder is missing (e.g. deleted by hand) is just renamed.
         if from.exists() {
@@ -522,6 +604,17 @@ impl State {
     pub fn version_folder(&self, display_name: &str, version_name: &str) -> Option<PathBuf> {
         (is_plain(display_name) && is_plain(version_name)).then(|| self.install_location_of(display_name, version_name))
     }
+
+    /// The folder holding a version's own files, in its version folder (see
+    /// `CORE`). `None` as for `version_folder`.
+    pub fn core_folder(&self, display_name: &str, version_name: &str) -> Option<PathBuf> {
+        Some(self.version_folder(display_name, version_name)?.join(CORE))
+    }
+}
+
+/// Why a folder chosen for apps can't be used right now.
+pub fn unavailable(location: &Path) -> String {
+    format!("{} isn't there. Is its drive connected?", location.display())
 }
 
 /// Is `name` a single, ordinary file or folder name (no `/`, not `..`, ...)?
@@ -644,6 +737,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<Executable> {
         },
         last_updated: Some(timestamp),
         run_in: details.run_in.unwrap_or_default(),
+        launch_options: details.launch_options.clone().unwrap_or_default(),
     })
 }
 

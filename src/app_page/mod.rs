@@ -12,7 +12,7 @@ use gtk::{gdk, gio, glib};
 use crate::library::{app_icon, grid_icon_size, summary};
 use crate::state::{Executable, Outcome, RunIn, State, Target};
 use crate::widgets::{self, IconEditor, choose_icon_image};
-use crate::{Ctx, files, recent};
+use crate::{Ctx, files, ops, recent};
 
 pub use updates::Updates;
 use updates::updates_group;
@@ -26,19 +26,46 @@ pub fn open_app(ctx: &Ctx, name: &str) {
     fill_app_page(ctx, name, &toolbar);
     let page = adw::NavigationPage::builder().title(name).child(&toolbar).build();
     // The page's title is the app's name, kept up to date on a rename.
-    take_versions(
-        ctx,
-        &page,
-        &header,
-        glib::clone!(#[weak] page, #[upgrade_or_default] move || page.title().to_string()),
-        Rc::new(glib::clone!(
-            #[strong] ctx,
-            #[weak] page,
-            #[weak] toolbar,
-            move || rebuild_later(&ctx, &page.title(), &toolbar)
-        )),
-    );
+    let reload: Rc<dyn Fn()> = Rc::new(glib::clone!(
+        #[strong] ctx,
+        #[weak] page,
+        #[weak] toolbar,
+        move || rebuild_later(&ctx, &page.title(), &toolbar)
+    ));
+    add_reload_action(&page, reload.clone());
+    take_versions(ctx, &page, &header, glib::clone!(#[weak] page, #[upgrade_or_default] move || page.title().to_string()), reload);
     ctx.nav.push(&page);
+}
+
+/// Give a page a `page.reload` action, so `refresh_open` can rebuild it.
+fn add_reload_action(page: &adw::NavigationPage, reload: Rc<dyn Fn()>) {
+    let action = gio::SimpleAction::new("reload", None);
+    action.connect_activate(move |_, _| reload());
+    let group = gio::SimpleActionGroup::new();
+    group.add_action(&action);
+    page.insert_action_group("page", Some(&group));
+}
+
+/// Show changes made to the library some other way than in the window
+/// (on the command line): rebuild the open app pages, and the library.
+/// `renamed`: an app that was renamed (from, to), so its page follows it.
+pub fn refresh_open(ctx: &Ctx, renamed: Option<(&str, &str)>) {
+    let pages = || -> Vec<adw::NavigationPage> {
+        let stack = ctx.nav.navigation_stack();
+        stack.iter::<adw::NavigationPage>().filter_map(Result::ok).filter(|page| page.tag().as_deref() != Some("main")).collect()
+    };
+    // An app's page is titled with its name; its All Versions page (on
+    // top of it, if open) is closed, as it can't be renamed.
+    if let Some((old, new)) = renamed
+        && let Some(page) = pages().into_iter().find(|page| page.title() == old)
+    {
+        page.set_title(new);
+        ctx.nav.pop_to_page(&page);
+    }
+    for page in pages() {
+        let _ = page.activate_action("page.reload", None);
+    }
+    ctx.library.refresh(ctx);
 }
 
 /// Files added on an app's page (or its All Versions page) are new
@@ -229,71 +256,21 @@ fn launch_button(ctx: &Ctx, state: &State, exe: &Executable) -> gtk::Button {
         .margin_top(12)
         .css_classes(["pill", "suggested-action"])
         .build();
-    let path = match exe.active() {
-        None => {
-            button.set_sensitive(false);
-            button.set_tooltip_text(Some("It has no versions"));
-            return button;
-        }
-        Some(version) if version.missing => {
-            button.set_sensitive(false);
-            button.set_tooltip_text(Some("The active version's file isn't in the library folder"));
-            return button;
-        }
-        Some(version) => state.version_file(&exe.display_name, version).zip(match exe.run_in {
-            RunIn::Home => Some(glib::home_dir()),
-            RunIn::Data => state.data_folder(&exe.display_name),
-            RunIn::Version => state.version_folder(&exe.display_name, &version.version_name),
-        }),
-    };
-    let Some((path, folder)) = path else {
+    if let Err(why) = ops::launch_command(state, exe, &[]) {
         button.set_sensitive(false);
+        button.set_tooltip_text(Some(&why));
         return button;
-    };
+    }
     button.set_tooltip_text(Some(&format!("Run {}", exe.active().map_or("", |v| v.version_name.as_str()))));
     let name = exe.display_name.clone();
-    button.connect_clicked(glib::clone!(#[strong] ctx, move |_| launch(&ctx, &name, &path, &folder)));
+    button.connect_clicked(glib::clone!(#[strong] ctx, move |_| {
+        let quit_early = glib::clone!(#[strong] ctx, move |why: String| ctx.toast(&why));
+        match ops::launch(&ctx.store(), &name, &[], quit_early) {
+            Ok(done) => ctx.toast(&done.message),
+            Err(why) => ctx.toast(&why),
+        }
+    }));
     button
-}
-
-/// Start a program on its own, the way the desktop starts apps, but in
-/// `folder` (see `RunIn`), and still running if this app quits. Reports a
-/// failure to start, or the program quitting with an error straight away
-/// (an AppImage that needs FUSE, say), as a toast.
-fn launch(ctx: &Ctx, name: &str, path: &std::path::Path, folder: &std::path::Path) {
-    // The data folder is only made when it's first needed.
-    if let Err(e) = std::fs::create_dir_all(folder) {
-        ctx.toast(&format!("Couldn't make {}: {e}", folder.display()));
-        return;
-    }
-    let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::NONE);
-    launcher.set_cwd(folder);
-    let process = match launcher.spawn(&[path.as_os_str()]) {
-        Ok(process) => process,
-        Err(e) => {
-            ctx.toast(&format!("Couldn't launch {name}: {}", e.message()));
-            return;
-        }
-    };
-    ctx.toast(&format!("Launching {name}…"));
-    let started = std::time::Instant::now();
-    // Waiting also collects the process when it ends, so it doesn't linger
-    // as a zombie while this app is open.
-    glib::spawn_future_local(glib::clone!(
-        #[strong] ctx,
-        #[to_owned] name,
-        async move {
-            if process.wait_future().await.is_err() {
-                return;
-            }
-            let quick = started.elapsed() < std::time::Duration::from_secs(5);
-            if quick && process.has_exited() && process.exit_status() != 0 {
-                ctx.toast(&format!("{name} quit straight away with exit code {}", process.exit_status()));
-            } else if quick && process.has_signaled() {
-                ctx.toast(&format!("{name} crashed straight away (signal {})", process.term_sig()));
-            }
-        }
-    ));
 }
 
 /// The app's name and whether it may run: things about the app itself,
@@ -309,10 +286,10 @@ fn general_group(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw
         #[strong] name,
         #[weak] toolbar,
         move |row| {
-            let result = ctx.state.borrow_mut().rename_app(&name, &row.text());
+            let result = ops::rename_app(&mut ctx.state.borrow_mut(), &name, &row.text());
             match result {
-                Ok(new) => {
-                    ctx.save();
+                Ok((new, done)) => {
+                    ctx.report(Ok(done));
                     rebuild_later(&ctx, &new, &toolbar);
                 }
                 Err(message) => {
@@ -323,6 +300,7 @@ fn general_group(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw
         }
     ));
     group.add(&name_row);
+    group.add(&location_row(ctx, exe, toolbar));
 
     let executable = adw::SwitchRow::builder()
         .title("Executable")
@@ -333,20 +311,8 @@ fn general_group(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw
         #[strong] ctx,
         #[strong] name,
         move |row| {
-            let on = row.is_active();
-            let paths = ctx.state.borrow().version_files(&name);
-            let errors: Vec<String> = paths
-                .iter()
-                .filter_map(|path| files::set_executable(path, on).err().map(|e| format!("{}: {e}", path.display())))
-                .collect();
-            if !errors.is_empty() {
-                ctx.toast(&format!("Couldn't change permissions: {}", errors.join("; ")));
-            }
-            ctx.update(|s| {
-                if let Some(exe) = s.app_mut(&name) {
-                    exe.executable = on;
-                }
-            });
+            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::Executable(row.is_active()));
+            ctx.report(result);
         }
     ));
     group.add(&executable);
@@ -358,19 +324,83 @@ fn general_group(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw
         #[weak] toolbar,
         #[upgrade_or] false,
         move |i| {
-            ctx.update(|s| {
-                if let Some(exe) = s.app_mut(&name) {
-                    exe.run_in = RunIn::ALL[i];
-                }
-            });
+            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::RunIn(RunIn::ALL[i]));
+            ctx.report(result);
             // The Launch button starts it there.
             rebuild_later(&ctx, &name, &toolbar);
             true
         }
     ));
     group.add(&run_in);
-    group.set_description(Some("“Run in” is the folder it's started in: where it finds, and makes, files it's given without a full path."));
+
+    // Like the name: saved with the ✓ button (or Enter), once it's right.
+    let launch_options = adw::EntryRow::builder()
+        .title("Launch options")
+        .text(&exe.launch_options)
+        .show_apply_button(true)
+        .build();
+    // (Checked from the start too: `entwine.json` may have been edited by hand.)
+    widgets::mark(&launch_options, crate::launch::check(&exe.launch_options).is_ok());
+    launch_options.connect_changed(|row| widgets::mark(row, crate::launch::check(&row.text()).is_ok()));
+    launch_options.connect_apply(glib::clone!(
+        #[strong] ctx,
+        #[strong] name,
+        #[weak] toolbar,
+        move |row| {
+            let options = row.text().trim().to_string();
+            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::LaunchOptions(options));
+            // The Launch button starts it this way.
+            if ctx.report(result) {
+                rebuild_later(&ctx, &name, &toolbar);
+            }
+        }
+    ));
+    group.add(&launch_options);
+    group.set_description(Some(widgets::RUN_IN_AND_LAUNCH_OPTIONS));
     group
+}
+
+/// Where the app's folder is: in the library folder, or a folder of its
+/// own (another drive, say), with buttons to move it.
+fn location_row(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw::ActionRow {
+    let state = ctx.state.borrow();
+    let name = exe.display_name.clone();
+    let own = exe.overridable.install_location.as_deref();
+    let subtitle = match own {
+        Some(location) => widgets::home_relative(location),
+        None => format!("Library folder ({})", widgets::home_relative(&state.overridable.install_location)),
+    };
+    let row = adw::ActionRow::builder().title("Location").subtitle(subtitle).use_markup(false).build();
+    let problem = state.location_problem(&name);
+    if let Some(problem) = &problem {
+        row.set_subtitle(problem);
+        row.add_css_class("warning");
+    }
+    // Rebuilt once it's moved, to show where it is now.
+    let rebuild = || glib::clone!(#[strong] ctx, #[to_owned] name, #[weak] toolbar, move || rebuild_later(&ctx, &name, &toolbar));
+    if own.is_some() {
+        let back = gtk::Button::builder()
+            .icon_name("edit-undo-symbolic")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .tooltip_text("Move Back to the Library Folder")
+            // Its files can't be moved while they can't be reached.
+            .sensitive(problem.is_none())
+            .build();
+        let done = rebuild();
+        back.connect_clicked(glib::clone!(#[strong] ctx, #[strong] name, move |_| crate::moving::back_to_library(&ctx, &name, done.clone())));
+        row.add_suffix(&back);
+    }
+    let change = gtk::Button::builder()
+        .label("Move…")
+        .valign(gtk::Align::Center)
+        .tooltip_text("Keep it in another folder")
+        .sensitive(problem.is_none())
+        .build();
+    let done = rebuild();
+    change.connect_clicked(glib::clone!(#[strong] ctx, #[strong] name, move |_| crate::moving::choose_for_app(&ctx, &name, done.clone())));
+    row.add_suffix(&change);
+    row
 }
 
 /// Links to where the app comes from, if we know.
@@ -416,7 +446,32 @@ fn folder_group(ctx: &Ctx, name: &str) -> adw::PreferencesGroup {
     if data.is_some() {
         group.add(&open("Open Data Folder", data));
     }
+    // Only for an app with releases to download (see `recipe`).
+    if let Some(recipe) = state.app(name).and_then(crate::recipe::Recipe::of) {
+        let export = adw::ButtonRow::builder().title("Export Recipe…").start_icon_name("document-save-symbolic").build();
+        let name = name.to_string();
+        export.connect_activated(glib::clone!(#[strong] ctx, move |_| export_recipe(&ctx, &name, &recipe)));
+        group.add(&export);
+    }
     group
+}
+
+/// Save a recipe for the app, to share: anyone can add it from that.
+fn export_recipe(ctx: &Ctx, name: &str, recipe: &crate::recipe::Recipe) {
+    let json = recipe.to_json();
+    let chooser = gtk::FileDialog::builder().title(format!("Export Recipe for {name}")).initial_name(format!("{name}.json")).build();
+    glib::spawn_future_local(glib::clone!(
+        #[strong] ctx,
+        async move {
+            // Cancelling the chooser counts as an error: nothing to do then.
+            let Ok(file) = chooser.save_future(Some(&ctx.window)).await else { return };
+            let Some(path) = file.path() else { return };
+            match std::fs::write(&path, json) {
+                Ok(()) => ctx.toast(&format!("Saved its recipe to {}", widgets::home_relative(&path))),
+                Err(e) => ctx.toast(&format!("Couldn't save its recipe: {e}")),
+            }
+        }
+    ));
 }
 
 fn remove_group(ctx: &Ctx, name: &str) -> adw::PreferencesGroup {
@@ -440,14 +495,9 @@ fn confirm_remove(ctx: &Ctx, name: &str) {
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
     dialog.connect_response(Some("remove"), glib::clone!(#[strong] ctx, #[to_owned] name, move |_, _| {
-        let folder = ctx.state.borrow_mut().remove_app(&name);
-        if let Some(folder) = folder
-            && let Err(e) = files::trash(&folder)
-        {
-            ctx.toast(&format!("Couldn't move {} to Trash: {}", folder.display(), e.message()));
-        }
-        ctx.save();
-        ctx.nav.pop();
+        let result = ops::remove_app(&mut ctx.state.borrow_mut(), &name);
+        ctx.report(result);
+        ctx.nav.pop_to_tag("main");
         ctx.library.refresh(&ctx);
     }));
     dialog.present(Some(&ctx.window));

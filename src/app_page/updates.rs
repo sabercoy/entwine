@@ -1,7 +1,6 @@
 //! The Updates group on an app's page: Auto update, and checking for and
 //! installing the latest release (see `releases` for the GitHub side).
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -10,8 +9,8 @@ use gtk::glib;
 
 use crate::widgets::override_row;
 use crate::releases::{self, Found, Release};
-use crate::state::{DropAction, Executable, Outcome, State, UpdateStrategy};
-use crate::{Ctx, files, inspect};
+use crate::state::{Executable, Outcome, State, UpdateStrategy};
+use crate::{Ctx, ops};
 
 /// Each app's update check or install, by app name: kept here rather than
 /// on its page, so they carry on (and still show) however often the page
@@ -46,8 +45,8 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, exe: &Executable, reload: 
         UpdateStrategy::ALL.iter().map(|s| (*s, s.label().to_string())).collect(),
         exe.overridable.update_strategy,
         glib::clone!(#[strong] ctx, #[strong] name, move |value| {
-            ctx.update(|s| if let Some(exe) = s.app_mut(&name) { exe.overridable.update_strategy = value });
-            true
+            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::AutoUpdate(value));
+            ctx.report(result)
         }),
     );
     group.add(&auto);
@@ -152,16 +151,15 @@ fn set_update_state(ctx: &Ctx, name: &str, update: UpdateState) {
 }
 
 fn check_for_update(ctx: &Ctx, name: &str) {
-    let source = match ctx.state.borrow().app(name).map(releases::Source::of) {
-        Some(Ok(source)) => source,
-        _ => return,
-    };
+    if !matches!(ctx.state.borrow().app(name).map(releases::Source::of), Some(Ok(_))) {
+        return;
+    }
     set_update_state(ctx, name, UpdateState::Checking);
     glib::spawn_future_local(glib::clone!(
         #[strong] ctx,
         #[to_owned] name,
         async move {
-            let update = match check(&ctx, &name, &source).await {
+            let update = match ops::check_update(&ctx.store(), &name).await {
                 Ok(found) => UpdateState::Found(found),
                 Err(why) => UpdateState::Failed(format!("Couldn't check: {why}")),
             };
@@ -170,43 +168,7 @@ fn check_for_update(ctx: &Ctx, name: &str) {
     ));
 }
 
-/// Get the latest release's file details from GitHub (not the file), and
-/// compare them with what's installed.
-async fn check(ctx: &Ctx, name: &str, source: &releases::Source) -> Result<Found, String> {
-    let release = releases::latest(source).await?;
-    hash_installed(ctx, name, &release).await;
-    let state = ctx.state.borrow();
-    let exe = state.app(name).ok_or("It's no longer in the library")?;
-    Ok(releases::decide(release, exe))
-}
-
-/// Work out (and save) the SHA-256 of installed files that don't have one
-/// yet, if comparing them with `release` needs it. Only ever once per
-/// file: dropped files don't get one until the first check.
-async fn hash_installed(ctx: &Ctx, name: &str, release: &Release) {
-    let to_hash: Vec<(String, std::path::PathBuf)> = {
-        let state = ctx.state.borrow();
-        let Some(exe) = state.app(name).filter(|exe| releases::needs_hashing(release, exe)) else { return };
-        exe.versions
-            .iter()
-            .filter(|v| v.sha256.is_none() && !v.missing)
-            .filter_map(|v| Some((v.version_name.clone(), state.version_file(name, v)?)))
-            .collect()
-    };
-    for (version, path) in to_hash {
-        match files::sha256(&path).await {
-            Ok(sha256) => ctx.update(|s| {
-                if let Some(v) = s.app_mut(name).and_then(|exe| exe.versions.iter_mut().find(|v| v.version_name == version)) {
-                    v.sha256 = Some(sha256);
-                }
-            }),
-            Err(e) => eprintln!("Couldn't read {}: {e}", path.display()),
-        }
-    }
-}
-
-/// Download a release and add it to the library like a dropped file
-/// (moved, not copied: the download is only a temporary file).
+/// Download a release and add it to the library (see `ops::install_update`).
 fn install_update(ctx: &Ctx, name: &str, release: Release, reload: &Rc<dyn Fn()>) {
     set_update_state(ctx, name, UpdateState::Installing("Downloading…".into()));
     glib::spawn_future_local(glib::clone!(
@@ -215,69 +177,17 @@ fn install_update(ctx: &Ctx, name: &str, release: Release, reload: &Rc<dyn Fn()>
         #[to_owned] name,
         async move {
             let status = |status: &str| set_update_state(&ctx, &name, UpdateState::Installing(status.to_string()));
-            let progress = |fraction: f64| status(&format!("Downloading… {:.0}%", fraction * 100.0));
-            let result = match releases::download(&release, progress).await {
-                Ok(path) => {
-                    let result = install_download(&ctx, &name, &release, &path, status).await;
-                    let _ = std::fs::remove_file(&path); // still there if it wasn't installed
-                    result
-                }
-                Err(why) => Err(format!("Couldn't download {}: {why}", release.version)),
-            };
-            match result {
-                Ok(version) => {
-                    set_update_state(&ctx, &name, UpdateState::Found(Found::UpToDate(version)));
+            match ops::install_update(&ctx.store(), &name, &release, status).await {
+                Ok(updated) => {
+                    if let Outcome::NotActive { active } = &updated.outcome {
+                        ctx.toast(&format!("“{name}” {} was added, but {active} is still the active version", updated.version));
+                    }
+                    ctx.report(Ok(updated.done));
+                    set_update_state(&ctx, &name, UpdateState::Found(Found::UpToDate(updated.version)));
                     reload();
                 }
                 Err(why) => set_update_state(&ctx, &name, UpdateState::Failed(why)),
             }
         }
     ));
-}
-
-/// Add a downloaded release file to the library. Returns the version name
-/// it went in under.
-async fn install_download(ctx: &Ctx, name: &str, release: &Release, path: &std::path::Path, status: impl Fn(&str)) -> Result<String, String> {
-    status("Checking the download…");
-    let sha256 = files::sha256(path).await.map_err(|e| format!("Couldn't read the download: {e}"))?;
-    if release.sha256.as_ref().is_some_and(|expected| *expected != sha256) {
-        return Err("The download was damaged (it doesn't match GitHub's checksum); try again".into());
-    }
-    let mut info = inspect::inspect(path).map_err(|e| format!("Couldn't read the download: {e}"))?;
-    // Named after the release's tag (not whatever the file says), like
-    // every version that came from a release.
-    let version = {
-        let state = ctx.state.borrow();
-        releases::version_name(release, state.app(name).ok_or("It's no longer in the library")?)
-    };
-    info.meta.version = Some(version.clone());
-    let mut plan = ctx.state.borrow().plan_update(&info, name).ok_or("The downloaded file isn't a program")?;
-    // So later checks know this file without reading it again.
-    plan.entry.versions[0].sha256 = Some(sha256);
-    plan.entry.versions[0].asset_id = Some(release.asset_id);
-    match &plan.outcome {
-        Outcome::DifferentApp { .. } | Outcome::DifferentType { .. } | Outcome::BelongsTo { .. } | Outcome::NameTaken => {
-            return Err("The downloaded file seems to be a different app".into());
-        }
-        Outcome::AppGone => return Err("It's no longer in the library".into()),
-        Outcome::AlreadyKnown => return Ok(version),
-        Outcome::AtLimit { .. } => {
-            let state = ctx.state.borrow();
-            let why = state.app(name).and_then(|exe| state.update_blocked(exe));
-            return Err(why.unwrap_or_else(|| "The version limit is reached".into()));
-        }
-        Outcome::NewExecutable | Outcome::Active | Outcome::NotActive { .. } => {}
-    }
-    // Whatever went wrong was already passed to `status`; keep it.
-    let last = RefCell::new(String::new());
-    let items = [files::Item { from: info.path.clone(), to: plan.destination.clone() }];
-    let outcome = crate::recent::install(ctx, &info, plan, &items, DropAction::Move, |s| {
-        last.replace(s.to_string());
-        status(s);
-    })
-    .await;
-    match outcome {
-        Some(Outcome::Active | Outcome::NotActive { .. }) => Ok(version),
-        _ => Err(last.into_inner()),
-    }
 }

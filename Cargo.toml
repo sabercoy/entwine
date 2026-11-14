@@ -6,11 +6,13 @@ edition = "2024"
 [dependencies]
 adw = { version = "0.9.2", package = "libadwaita", features = ["v1_6"] }
 backhand = "0.25.5"
+clap = { version = "4.6.7", features = ["derive"] }
 futures-util = { version = "0.3.34", default-features = false }
-gio = { version = "0.22", features = ["v2_72"] }
+gio = { version = "0.22", features = ["v2_80"] }
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_12"] }
+libc = "0.2"
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
 quick-xml = "0.42.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
 soup3 = "0.9"

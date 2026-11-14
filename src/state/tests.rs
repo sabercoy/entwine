@@ -186,7 +186,7 @@ fn destination_uses_existing_folder_name() {
     drop_file(&mut state, "1.0");
     state.executables[0].display_name = "My Photo Editor".into();
     let plan = plan(&state, &appimage("2.0"), &target(&state));
-    assert!(plan.destination.ends_with("Entwine/My Photo Editor/versions/2.0/photocraft-2.0.AppImage"));
+    assert!(plan.destination.ends_with("Entwine/My Photo Editor/versions/2.0/core/photocraft-2.0.AppImage"));
 }
 
 #[test]
@@ -208,8 +208,13 @@ fn json_round_trip_and_defaults() {
     assert!(json.contains(r#""gridIconSize": 64"#));
     assert!(json.contains(r#""pinnedVersion": null"#));
     assert!(json.contains(r#""sha256": null"#));
+    assert!(!json.contains("launchOptions"), "left out while empty");
     let back: State = serde_json::from_str(&json).unwrap();
     assert_eq!(back.executables[0].versions.len(), 1);
+    state.executables[0].launch_options = "-v".into();
+    let json = serde_json::to_string(&state).unwrap();
+    assert!(json.contains(r#""launchOptions":"-v""#));
+    assert_eq!(serde_json::from_str::<State>(&json).unwrap().executables[0].launch_options, "-v");
 
     let partial: State = serde_json::from_str(r#"{ "overridable": { "updateStrategy": "off" } }"#).unwrap();
     assert_eq!(partial.overridable.update_strategy, UpdateStrategy::Off);
@@ -233,7 +238,7 @@ fn library_operations() {
     assert!(folder.ends_with("Entwine/PhotoCraft/versions/2.0"));
     assert_eq!(versions(&state), ["1.0"]);
     assert_eq!(active(&state), "1.0");
-    assert!(state.version_files("PhotoCraft")[0].ends_with("PhotoCraft/versions/1.0/photocraft-1.0.AppImage"));
+    assert!(state.version_files("PhotoCraft")[0].ends_with("PhotoCraft/versions/1.0/core/photocraft-1.0.AppImage"));
     assert_eq!(state.remove_version("PhotoCraft", "1.0").unwrap_err(), "This is the app's only version; remove the app instead");
 
     // Removing the pinned version unpins.
@@ -271,7 +276,7 @@ fn different_app_with_the_same_name_is_refused() {
     // installed file is retired, never the other app's folder.
     let committed = state.commit_plan(plan(&state, &other, &Target::NewApp));
     assert_eq!(committed.outcome, Outcome::NameTaken);
-    assert!(committed.retired[0].ends_with("Entwine/PhotoCraft/versions/2.0/photocraft-2.0.AppImage"));
+    assert!(committed.retired[0].ends_with("Entwine/PhotoCraft/versions/2.0/core/photocraft-2.0.AppImage"));
     assert_eq!(state.executables.len(), 1);
 }
 
@@ -287,7 +292,7 @@ fn clashing_app_can_be_added_under_another_name() {
     details.name = "Other Editor".into();
     let plan = state.plan_with(&other, &details, &Target::NewApp).unwrap();
     assert_eq!(plan.outcome, Outcome::NewExecutable);
-    assert!(plan.destination.ends_with("Entwine/Other Editor/versions/2.0/photocraft-2.0.AppImage"));
+    assert!(plan.destination.ends_with("Entwine/Other Editor/versions/2.0/core/photocraft-2.0.AppImage"));
     state.commit_plan(plan);
     assert_eq!(state.executables.len(), 2);
 }
@@ -479,7 +484,9 @@ fn form_changes_are_planned() {
     details.version = "2.0-beta".into();
     let plan = state.plan_with(&info, &details, &target).unwrap();
     assert_eq!(plan.outcome, Outcome::Active);
-    assert!(plan.destination.ends_with("Entwine/PhotoCraft/versions/2.0-beta/photocraft-2.0.AppImage"));
+    assert!(plan.destination.ends_with("Entwine/PhotoCraft/versions/2.0-beta/core/photocraft-2.0.AppImage"));
+    assert!(plan.core_folder().ends_with("Entwine/PhotoCraft/versions/2.0-beta/core"));
+    assert!(plan.version_folder().ends_with("Entwine/PhotoCraft/versions/2.0-beta"));
 
     // Typing the version that's already there.
     details.version = "1.0".into();
@@ -583,7 +590,7 @@ fn commit_after_the_app_is_removed() {
     state.remove_app("PhotoCraft");
     let committed = state.commit_plan(plan);
     assert_eq!(committed.outcome, Outcome::AppGone);
-    assert!(committed.retired[0].ends_with("Entwine/PhotoCraft/versions/2.0/photocraft-2.0.AppImage"));
+    assert!(committed.retired[0].ends_with("Entwine/PhotoCraft/versions/2.0/core/photocraft-2.0.AppImage"));
     assert!(state.executables.is_empty());
 }
 
@@ -601,12 +608,15 @@ fn form_settings_go_with_a_new_app() {
     let info = appimage("1.0");
     let mut details = state.details(&info, &Target::NewApp);
     assert_eq!(details.overrides, Some(Overrides::default()), "a new app starts with the global settings");
-    details.overrides = Some(Overrides { update_strategy: Some(UpdateStrategy::Off), version_limit: Some(VersionLimit::Keep(5)) });
+    assert_eq!(details.launch_options.as_deref(), Some(""));
+    details.overrides = Some(Overrides { update_strategy: Some(UpdateStrategy::Off), version_limit: Some(VersionLimit::Keep(5)), ..Default::default() });
+    details.launch_options = Some("--port 6333".into());
     let plan = state.plan_with(&info, &details, &Target::NewApp).unwrap();
     state.commit_plan(plan);
     let exe = state.app("PhotoCraft").unwrap();
     assert_eq!(exe.overridable.update_strategy, Some(UpdateStrategy::Off));
     assert_eq!(exe.overridable.version_limit, Some(VersionLimit::Keep(5)));
+    assert_eq!(exe.launch_options, "--port 6333");
 }
 
 #[test]
@@ -638,12 +648,106 @@ fn form_can_raise_the_limit_to_make_room() {
 fn form_starts_with_an_existing_apps_settings_and_updates_keep_them() {
     let mut state = State::default();
     drop_file(&mut state, "1.0");
-    let own = Overrides { update_strategy: Some(UpdateStrategy::Hourly), version_limit: Some(VersionLimit::Unlimited) };
+    let own = Overrides { update_strategy: Some(UpdateStrategy::Hourly), version_limit: Some(VersionLimit::Unlimited), ..Default::default() };
     state.app_mut("PhotoCraft").unwrap().overridable = own.clone();
-    assert_eq!(state.details(&appimage("2.0"), &Target::VersionOf("PhotoCraft".into())).overrides, Some(own.clone()));
+    state.app_mut("PhotoCraft").unwrap().launch_options = "%command% -f".into();
+    let details = state.details(&appimage("2.0"), &Target::VersionOf("PhotoCraft".into()));
+    assert_eq!(details.overrides, Some(own.clone()));
+    assert_eq!(details.launch_options.as_deref(), Some("%command% -f"));
 
     // An update (which plans without the form) leaves them as they are.
     let plan = state.plan_update(&appimage("2.0"), "PhotoCraft").unwrap();
     state.commit_plan(plan);
     assert_eq!(state.app("PhotoCraft").unwrap().overridable, own);
+    assert_eq!(state.app("PhotoCraft").unwrap().launch_options, "%command% -f");
+}
+
+#[test]
+fn an_app_kept_elsewhere_is_found_and_added_to_there() {
+    let mut state = State::default();
+    drop_file(&mut state, "1.0");
+    let elsewhere = PathBuf::from("/mnt/no-such-drive/Apps");
+    state.app_mut("PhotoCraft").unwrap().overridable.install_location = Some(elsewhere.clone());
+
+    assert_eq!(state.location_of("PhotoCraft"), elsewhere);
+    assert_eq!(state.app_folder("PhotoCraft"), Some(elsewhere.join("PhotoCraft")));
+    let version = &state.app("PhotoCraft").unwrap().versions[0];
+    assert_eq!(state.version_file("PhotoCraft", version), Some(elsewhere.join("PhotoCraft/versions/1.0/core/photocraft-1.0.AppImage")));
+    // Not there (a drive that isn't connected): no updates, and says why.
+    assert!(state.location_problem("PhotoCraft").unwrap().contains("Is its drive connected?"));
+    assert!(state.update_blocked(state.app("PhotoCraft").unwrap()).is_some());
+    // An app not in the library would go in the library folder.
+    assert_eq!(state.location_of("Unknown"), state.overridable.install_location);
+
+    // A new version goes with it, and keeps it there.
+    let plan = plan(&state, &appimage("2.0"), &target(&state));
+    assert_eq!(plan.destination, elsewhere.join("PhotoCraft/versions/2.0/core/photocraft-2.0.AppImage"));
+    assert_eq!(plan.location(), elsewhere);
+    assert_eq!(plan.data_folder(), elsewhere.join("PhotoCraft/data"));
+    state.commit_plan(plan);
+    assert_eq!(state.app("PhotoCraft").unwrap().overridable.install_location, Some(elsewhere.clone()));
+    // Even if the form had said otherwise: only moving it changes where it is.
+    let info = appimage("3.0");
+    let mut details = state.details(&info, &target(&state));
+    details.overrides.as_mut().unwrap().install_location = None;
+    let plan = state.plan_with(&info, &details, &target(&state)).unwrap();
+    assert!(plan.destination.starts_with(&elsewhere));
+    state.commit_plan(plan);
+    assert_eq!(state.app("PhotoCraft").unwrap().overridable.install_location, Some(elsewhere));
+}
+
+#[test]
+fn a_new_app_can_go_elsewhere() {
+    let mut state = State::default();
+    let info = appimage("1.0");
+    let elsewhere = PathBuf::from("/mnt/big");
+    let mut details = state.details(&info, &Target::NewApp);
+    details.overrides.as_mut().unwrap().install_location = Some(elsewhere.clone());
+    let planned = state.plan_with(&info, &details, &Target::NewApp).unwrap();
+    assert_eq!(planned.destination, elsewhere.join("PhotoCraft/versions/1.0/core/photocraft-1.0.AppImage"));
+    assert_eq!(planned.data_folder(), elsewhere.join("PhotoCraft/data"));
+    state.commit_plan(planned);
+    assert_eq!(state.app_folder("PhotoCraft"), Some(elsewhere.join("PhotoCraft")));
+
+    // A different app with that name, into the library folder: refused,
+    // and only the file it installed is retired, not the other app's.
+    let mut other = appimage("1.0");
+    other.meta.app_id = Some("com.example.other".into());
+    other.meta.source_url = None;
+    let plan = plan(&state, &other, &Target::NewApp);
+    assert_eq!(plan.outcome, Outcome::NameTaken);
+    let installed = plan.destination.clone();
+    assert!(installed.starts_with(&state.overridable.install_location));
+    assert_eq!(state.commit_plan(plan).retired, [installed]);
+}
+
+#[test]
+fn rename_stays_where_the_app_is_kept() {
+    let base = std::env::temp_dir().join(format!("entwine-rename-elsewhere-{}", std::process::id()));
+    let (library, elsewhere) = (base.join("library"), base.join("elsewhere"));
+    let mut state = State { overridable: Overridable { install_location: library.clone(), ..Default::default() }, ..Default::default() };
+    drop_file(&mut state, "1.0");
+    state.app_mut("PhotoCraft").unwrap().overridable.install_location = Some(elsewhere.clone());
+    fs::create_dir_all(elsewhere.join("PhotoCraft/versions")).unwrap();
+
+    assert_eq!(state.rename_app("PhotoCraft", "Photo Editor"), Ok("Photo Editor".into()));
+    assert!(elsewhere.join("Photo Editor/versions").is_dir());
+    assert!(!library.join("Photo Editor").exists());
+    assert_eq!(state.app_folder("Photo Editor"), Some(elsewhere.join("Photo Editor")));
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn an_apps_own_location_is_saved_relative_to_home() {
+    let mut state = State::default();
+    drop_file(&mut state, "1.0");
+    let json = |state: &State| serde_json::to_value(state).unwrap()["executables"][0]["overridable"]["installLocation"].clone();
+    assert_eq!(json(&state), serde_json::Value::Null, "none: the library folder");
+    state.executables[0].overridable.install_location = Some(glib::home_dir().join("Big/Apps"));
+    assert_eq!(json(&state), "~/Big/Apps");
+    let back: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+    assert_eq!(back.executables[0].overridable.install_location, Some(glib::home_dir().join("Big/Apps")));
+    // From before there was one: none.
+    let old: State = serde_json::from_str(r#"{ "executables": [{ "displayName": "A", "type": "appImage", "overridable": { "versionLimit": 2 } }] }"#).unwrap();
+    assert_eq!(old.executables[0].overridable.install_location, None);
 }

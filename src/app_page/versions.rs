@@ -6,7 +6,7 @@ use adw::prelude::*;
 use gtk::glib;
 
 use crate::state::{Executable, State, VersionLimit};
-use crate::{Ctx, files, widgets};
+use crate::{Ctx, ops, widgets};
 
 /// How many of the newest versions the app's page shows. The rest are on
 /// its All Versions page.
@@ -56,7 +56,8 @@ pub(super) fn versions_group(ctx: &Ctx, exe: &Executable, reload: &Rc<dyn Fn()>,
         #[strong] name,
         move |radio| {
             if radio.is_active() {
-                ctx.update(|s| s.pin_version(&name, None));
+                let result = ops::pin(&mut ctx.state.borrow_mut(), &name, None);
+                ctx.report(result);
                 reload();
             }
         }
@@ -69,7 +70,7 @@ pub(super) fn versions_group(ctx: &Ctx, exe: &Executable, reload: &Rc<dyn Fn()>,
         let pinned = is_pinned(version);
         let added = version.added.split('T').next().unwrap_or_default();
         let mut subtitle = if version.missing {
-            format!("Missing: {} isn't in the library folder", version.file_name)
+            format!("Missing: {} isn't in its folder", version.file_name)
         } else {
             format!("{} · {:.1} MB · added {added}", version.file_name, version.size as f64 / 1_048_576.0)
         };
@@ -101,7 +102,8 @@ pub(super) fn versions_group(ctx: &Ctx, exe: &Executable, reload: &Rc<dyn Fn()>,
             #[strong] reload,
             move |radio| {
                 if radio.is_active() {
-                    ctx.update(|s| s.pin_version(&name, Some(&version_name)));
+                    let result = ops::pin(&mut ctx.state.borrow_mut(), &name, Some(&version_name));
+                    ctx.report(result);
                     reload();
                 }
             }
@@ -126,29 +128,9 @@ pub(super) fn versions_group(ctx: &Ctx, exe: &Executable, reload: &Rc<dyn Fn()>,
             #[strong] ctx,
             #[strong] reload,
             move |_| {
-                let result = ctx.state.borrow_mut().remove_version(&name, &version_name);
-                match result {
-                    Ok(folder) => {
-                        if let Err(e) = files::trash(&folder) {
-                            ctx.toast(&format!("Couldn't move {} to Trash: {}", folder.display(), e.message()));
-                        }
-                        // That was its last version, so the app is gone too:
-                        // don't leave its chosen icon behind for a future
-                        // app with the same name. Its folders then go if
-                        // nothing else is in them. (Its data stays: that's
-                        // only ever removed along with the app, on asking.)
-                        let app_folder = ctx.state.borrow().app_folder(&name);
-                        if ctx.state.borrow().app(&name).is_none()
-                            && let Some(app_folder) = app_folder
-                        {
-                            let _ = files::remove_icon(&app_folder);
-                            let _ = std::fs::remove_dir(app_folder.join(crate::state::VERSIONS));
-                            let _ = std::fs::remove_dir(&app_folder);
-                        }
-                        ctx.save();
-                        reload();
-                    }
-                    Err(message) => ctx.toast(message),
+                let result = ops::remove_version(&mut ctx.state.borrow_mut(), &name, &version_name);
+                if ctx.report(result) {
+                    reload();
                 }
             }
         ));
@@ -180,22 +162,18 @@ fn open_versions(ctx: &Ctx, name: &str, app_reload: &Rc<dyn Fn()>) {
     let page = adw::NavigationPage::builder().title(format!("{name} Versions")).child(&toolbar).build();
     // (No renaming from here, so the name stays the same while it's open.)
     let app_name = name.to_string();
-    super::take_versions(
-        ctx,
-        &page,
-        &header,
-        move || app_name.clone(),
-        Rc::new(glib::clone!(
-            #[strong] ctx,
-            #[weak] toolbar,
-            #[strong] app_reload,
-            #[to_owned] name,
-            move || {
-                app_reload();
-                fill_versions_page(&ctx, &name, &toolbar, &app_reload);
-            }
-        )),
-    );
+    let reload: Rc<dyn Fn()> = Rc::new(glib::clone!(
+        #[strong] ctx,
+        #[weak] toolbar,
+        #[strong] app_reload,
+        #[to_owned] name,
+        move || {
+            app_reload();
+            fill_versions_page(&ctx, &name, &toolbar, &app_reload);
+        }
+    ));
+    super::add_reload_action(&page, reload.clone());
+    super::take_versions(ctx, &page, &header, move || app_name.clone(), reload);
     ctx.nav.push(&page);
 }
 
@@ -245,16 +223,10 @@ pub(super) fn version_limit_rows(ctx: &Ctx, state: &State, exe: &Executable, ref
         move |wanted| {
             // Not below the number of versions it already has: the user
             // has to choose which ones to remove.
-            let problem = {
-                let state = ctx.state.borrow();
-                let Some(exe) = state.app(&name) else { return Ok(()) };
-                state.limit_problem(exe, wanted.unwrap_or(state.overridable.version_limit)).map(|p| (p, exe.versions.len()))
-            };
-            if let Some((problem, count)) = problem {
-                ctx.toast(&problem);
-                return Err(count as u32);
+            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::VersionLimit(wanted));
+            if !ctx.report(result) {
+                return Err(ctx.state.borrow().app(&name).map_or(1, |exe| exe.versions.len() as u32));
             }
-            ctx.update(|s| if let Some(exe) = s.app_mut(&name) { exe.overridable.version_limit = wanted });
             // The limit decides whether updates have room.
             refresh_updates();
             Ok(())

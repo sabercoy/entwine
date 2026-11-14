@@ -3,7 +3,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
@@ -13,10 +12,10 @@ use gtk::{gdk, gdk_pixbuf, gio, glib};
 
 use crate::app_page::open_app;
 use crate::state::{
-    DEFAULT_GRID_ICON_SIZE, Executable, ExecutableType, GRID_ICON_SIZES, ICON_PIXELS, LibraryLayout, MAX_GRID_ICON_SIZE, Outcome, State,
+    DEFAULT_GRID_ICON_SIZE, Executable, ExecutableType, GRID_ICON_SIZES, ICON_PIXELS, LibraryLayout, MAX_GRID_ICON_SIZE, State,
 };
-use crate::sync::{self, Unknown};
-use crate::{Ctx, files, inspect};
+use crate::sync::Unknown;
+use crate::{Ctx, files, ops};
 
 /// The list of executables. Cheap to clone: it only holds handles.
 #[derive(Clone)]
@@ -152,6 +151,14 @@ impl Library {
 
     /// Rebuild the list or grid from the state. Call after anything
     /// changes, including the layout.
+    /// Show the banner about files in the library folder that aren't in
+    /// the library (found by `ops::rescan`), or hide it if there are none.
+    pub fn show_unknown(&self, unknown: Vec<Unknown>) {
+        self.banner.set_title(&ops::unknown_message(&unknown));
+        self.banner.set_revealed(!unknown.is_empty());
+        *self.unknown.borrow_mut() = unknown;
+    }
+
     pub fn refresh(&self, ctx: &Ctx) {
         self.list.remove_all();
         self.grid.remove_all();
@@ -280,94 +287,33 @@ impl Library {
 
 fn missing_warning() -> gtk::Image {
     let warning = gtk::Image::from_icon_name("dialog-warning-symbolic");
-    warning.set_tooltip_text(Some("The active version's file isn't in the library folder"));
+    warning.set_tooltip_text(Some("The active version's file isn't in its folder"));
     warning.add_css_class("warning");
     warning
 }
 
-/// Compare the library folder with the library, repair what's safe, and
-/// report the rest (see `sync`). Run at startup and from "Rescan Library
-/// Folder".
+/// Compare the library folders with the library, repair what's safe, and
+/// report the rest (see `ops::rescan`). Run at startup and from "Rescan
+/// Library Folder".
 pub fn check_library(ctx: &Ctx) {
-    let root = ctx.state.borrow().overridable.install_location.clone();
-    match sync::migrate_layout(&root) {
-        Ok(0) => {}
-        Ok(moved) => eprintln!("Moved {moved} version folders into their apps' versions folders"),
-        Err(e) => ctx.toast(&format!("Couldn't move the library into its new layout: {e}")),
+    let scanned = ops::rescan(&mut ctx.state.borrow_mut(), ctx.installing.get() > 0);
+    for note in &scanned.notes {
+        ctx.toast(note);
     }
-    // Only while nothing is being installed: an install's `.part` file looks
-    // just like one left over from a crash.
-    if ctx.installing.get() == 0
-        && let Err(e) = sync::clean_up(&root)
-    {
-        eprintln!("Couldn't clean up {}: {e}", root.display());
+    if let Some(message) = ops::missing_message(&scanned.missing) {
+        ctx.toast(&message);
     }
-    let disk = match sync::scan(&root) {
-        Ok(disk) => disk,
-        Err(e) => {
-            ctx.toast(&format!("Couldn't read the library folder: {e}"));
-            return;
-        }
-    };
-    let report = sync::reconcile(&mut ctx.state.borrow_mut(), &disk);
-
-    if !report.renamed.is_empty() {
-        ctx.save();
-    }
-    for (old, new) in &report.renamed {
-        ctx.toast(&format!("“{old}” was renamed to “{new}” in the library folder; the library follows it"));
-    }
-    match &report.missing[..] {
-        [] => {}
-        [one] => ctx.toast(&format!("{one} is missing: its file isn't in the library folder")),
-        many => ctx.toast(&format!("{} versions are missing: their files aren't in the library folder", many.len())),
-    }
-
-    let banner = &ctx.library.banner;
-    banner.set_title(&match report.unknown.len() {
-        1 => "1 file in the library folder isn't in the library".to_string(),
-        n => format!("{n} files in the library folder aren't in the library"),
-    });
-    banner.set_revealed(!report.unknown.is_empty());
-    *ctx.library.unknown.borrow_mut() = report.unknown;
+    ctx.library.show_unknown(scanned.unknown);
     ctx.library.refresh(ctx);
 }
 
 /// Add the files the banner is about to the library, where they are.
 fn add_unknown(ctx: &Ctx) {
     let unknown = ctx.library.unknown.take();
-    let (mut added, mut skipped) = (0, 0);
-    for found in &unknown {
-        let Some(folder) = ctx.state.borrow().version_folder(&found.app, &found.version) else {
-            skipped += 1;
-            continue;
-        };
-        let path = folder.join(&found.file);
-        let executable = std::fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
-        let Ok(info) = inspect::inspect(&path) else {
-            skipped += 1;
-            continue;
-        };
-        let outcome = ctx.state.borrow_mut().adopt(&info, &found.app, &found.version, executable);
-        match outcome {
-            Some(Outcome::NewExecutable | Outcome::Active | Outcome::NotActive { .. }) => {
-                added += 1;
-                if let Some(icon) = &info.meta.icon
-                    && files::find_version_icon(&folder).is_none()
-                {
-                    let _ = files::save_version_icon(&folder, &icon.0);
-                }
-            }
-            _ => skipped += 1,
-        }
-    }
-    ctx.save();
+    let done = ops::add_unknown(&mut ctx.state.borrow_mut(), &unknown);
     check_library(ctx);
-    let mut message = format!("Added {added} to the library");
-    if skipped > 0 {
-        message += &format!("; {skipped} weren't programs and were left as they are");
-    }
-    ctx.toast(&message);
+    ctx.toast(&done.message);
+    ctx.report(Ok(done));
 }
 
 /// "0.16.0 · 3 versions · AppImage", or "0.15.2 (pinned) · ..."

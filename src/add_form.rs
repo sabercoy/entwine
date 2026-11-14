@@ -8,7 +8,7 @@
 //! always says what pressing "Add to Library" will do, or why it can't.
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -18,11 +18,14 @@ use crate::adding::{Addition, Place};
 use crate::files::Item;
 use crate::inspect::{Inspection, Kind, github_repo};
 use crate::library::grid_icon_size;
+use crate::recipe::Recipe;
 use crate::state::{
     Details, DropAction, Outcome, Overrides, Plan, RunIn, Target, UpdateStrategy, VersionLimit, check_folder_name,
 };
-use crate::widgets::{IconEditor, choose_icon_image, combo_row, override_row, show_icon, shown_version_limit, version_limit_rows};
-use crate::{Ctx, files};
+use crate::widgets::{
+    IconEditor, choose_icon_image, combo_row, home_relative, override_row, show_icon, shown_version_limit, version_limit_rows,
+};
+use crate::{Ctx, files, widgets};
 
 /// The choices of the "When added" drop-down, in order.
 const ACTIONS: [DropAction; 2] = [DropAction::Copy, DropAction::Move];
@@ -33,6 +36,17 @@ struct Job {
     addition: Rc<Addition>,
     info: RefCell<Rc<Inspection>>,
     target: Target,
+    /// A folder of its own chosen for a new app, instead of the library folder.
+    location: RefCell<Option<OwnLocation>>,
+    /// The recipe it was downloaded for (see `recipe`).
+    recipe: Option<Rc<Recipe>>,
+}
+
+/// A folder chosen to keep a new app in, and whether programs can run from
+/// it (checked once, when it's chosen: see `files::can_run_programs`).
+struct OwnLocation {
+    path: PathBuf,
+    runs_programs: Result<bool, String>,
 }
 
 impl Job {
@@ -40,7 +54,7 @@ impl Job {
         self.info.borrow().clone()
     }
 
-    /// The program, as a path within the version folder.
+    /// The program, as a path within the version's `core` folder.
     fn program(&self) -> String {
         self.info.borrow().file_name.clone()
     }
@@ -76,7 +90,12 @@ pub struct Form {
     pattern: adw::EntryRow,
     auto_update: adw::ComboRow,
     executable: adw::SwitchRow,
+    location: adw::ActionRow,
+    /// "Change…" and "Use the Library Folder", on `location`.
+    choose_location: gtk::Button,
+    reset_location: gtk::Button,
     run_in: adw::ComboRow,
+    launch: adw::EntryRow,
     limit: adw::ComboRow,
     /// The number for a Custom version limit.
     keep: adw::SpinRow,
@@ -97,12 +116,16 @@ pub fn show(
     addition: Rc<Addition>,
     info: Rc<Inspection>,
     target: Target,
+    recipe: Option<Rc<Recipe>>,
     on_add: impl Fn(Chosen) + 'static,
     on_closed: impl Fn(bool) + 'static,
 ) {
     let state = ctx.state.borrow();
-    let details = state.details(&info, &target);
-    let job = Rc::new(Job { addition: addition.clone(), info: RefCell::new(info.clone()), target });
+    let mut details = state.details(&info, &target);
+    if let Some(recipe) = &recipe {
+        recipe.apply(&mut details);
+    }
+    let job = Rc::new(Job { addition: addition.clone(), info: RefCell::new(info.clone()), target, location: RefCell::new(None), recipe });
     let own = details.overrides.clone().unwrap_or_default();
     let entry = |title: &str, text: Option<&str>| {
         adw::EntryRow::builder().title(title).text(text.unwrap_or_default()).build()
@@ -151,6 +174,15 @@ pub fn show(
             RunIn::ALL.iter().position(|r| *r == run_in).unwrap_or(0),
             |_| true,
         ),
+        launch: entry("Launch options", details.launch_options.as_deref()),
+        location: adw::ActionRow::builder().title("Location").use_markup(false).build(),
+        choose_location: gtk::Button::builder().label("Change…").valign(gtk::Align::Center).build(),
+        reset_location: gtk::Button::builder()
+            .icon_name("edit-undo-symbolic")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .tooltip_text("Use the Library Folder")
+            .build(),
         limit,
         keep,
         action: combo_row(
@@ -173,12 +205,19 @@ pub fn show(
     let chosen_icon: Rc<RefCell<Option<Vec<u8>>>> = Rc::default();
     let page = adw::PreferencesPage::new();
     page.add(&hero(ctx, &job, &chosen_icon));
+    if let Some(recipe) = &job.recipe {
+        page.add(&recipe_group(recipe));
+        // Downloaded into the cache: always moved from there, never copied.
+        form.action.set_visible(false);
+    }
 
     let is_appimage = matches!(info.kind, Kind::AppImage | Kind::AppImageLegacy);
     let guessed_from = if addition.folder { "the folder's name" } else { "the file name" };
     let app = adw::PreferencesGroup::builder()
         .title("App")
-        .description(if is_appimage {
+        .description(if job.recipe.is_some() {
+            format!("From the recipe, where it says. Anything else is guessed from {guessed_from}.")
+        } else if is_appimage {
             format!("Read from inside the AppImage, where it had them. Anything else is guessed from {guessed_from}.")
         } else {
             format!("Programs and scripts don't carry details about themselves, so these are guessed from {guessed_from}.")
@@ -214,10 +253,15 @@ pub fn show(
 
     let options = adw::PreferencesGroup::builder()
         .title("Options")
-        .description("“Run in” is the folder it's started in: where it finds, and makes, files it's given without a full path.")
+        .description(widgets::RUN_IN_AND_LAUNCH_OPTIONS)
         .build();
+    form.location.add_suffix(&form.reset_location);
+    form.location.add_suffix(&form.choose_location);
+    form.show_location(ctx, &job);
+    options.add(&form.location);
     options.add(&form.executable);
     options.add(&form.run_in);
+    options.add(&form.launch);
     options.add(&form.limit);
     options.add(&form.keep);
     options.add(&form.action);
@@ -270,6 +314,40 @@ pub fn show(
             }
         ));
     }
+    form.choose_location.connect_clicked(glib::clone!(
+        #[weak] form,
+        #[strong] ctx,
+        #[strong] job,
+        move |_| {
+            glib::spawn_future_local(glib::clone!(
+                #[strong] ctx,
+                #[strong] job,
+                async move {
+                    let start = match &*job.location.borrow() {
+                        Some(own) => own.path.clone(),
+                        None => ctx.state.borrow().overridable.install_location.clone(),
+                    };
+                    let Some(path) = crate::moving::choose_folder(&ctx, "Keep It In", &start).await else { return };
+                    let runs_programs = files::can_run_programs(&path).map_err(|e| e.to_string());
+                    let library = ctx.state.borrow().overridable.install_location.clone();
+                    // The library folder chosen this way is just the library folder.
+                    job.location.replace((path != library).then_some(OwnLocation { path, runs_programs }));
+                    form.show_location(&ctx, &job);
+                    form.refresh(&ctx, &job);
+                }
+            ));
+        }
+    ));
+    form.reset_location.connect_clicked(glib::clone!(
+        #[weak] form,
+        #[strong] ctx,
+        #[strong] job,
+        move |_| {
+            job.location.replace(None);
+            form.show_location(&ctx, &job);
+            form.refresh(&ctx, &job);
+        }
+    ));
     form.program.connect_selected_notify(glib::clone!(
         #[weak] form,
         #[strong] ctx,
@@ -295,8 +373,7 @@ pub fn show(
         #[strong] added,
         move || {
             let (Some(plan), _, true) = form.evaluate(&ctx, &job) else { return };
-            let Some(data_folder) = ctx.state.borrow().data_folder(&plan.entry.display_name) else { return };
-            let items = job.addition.items(&job.program(), &form.places(), &plan.version_folder(), &data_folder);
+            let items = job.addition.items(&job.program(), &form.places(), &plan.core_folder(), &plan.data_folder());
             added.set(true);
             let icon = chosen_icon.borrow().clone();
             on_add(Chosen { plan, info: job.info(), action: form.drop_action(), icon, items });
@@ -341,8 +418,8 @@ fn extras_group(form: &Form, addition: &Addition) -> adw::PreferencesGroup {
 }
 
 impl Form {
-    fn entries(&self) -> [&adw::EntryRow; 6] {
-        [&self.name, &self.version, &self.app_id, &self.homepage, &self.source, &self.pattern]
+    fn entries(&self) -> [&adw::EntryRow; 7] {
+        [&self.name, &self.version, &self.app_id, &self.homepage, &self.source, &self.pattern, &self.launch]
     }
 
     fn extra_rows(&self) -> Vec<adw::ComboRow> {
@@ -367,6 +444,9 @@ impl Form {
     fn details(&self) -> Result<Details, String> {
         let name = check_field(&self.name, "Name");
         let version = check_field(&self.version, "Version");
+        let launch_options = self.launch.text().trim().to_string();
+        let launch_check = crate::launch::check(&launch_options).map_err(|e| format!("Launch options: {e}"));
+        widgets::mark(&self.launch, launch_check.is_ok());
         // Index 0 is "Default"; the strategies start at 1.
         let update_strategy = (self.auto_update.selected() as usize).checked_sub(1).and_then(|i| UpdateStrategy::ALL.get(i)).copied();
         Ok(Details {
@@ -379,12 +459,22 @@ impl Form {
             asset_pattern: optional(&self.pattern),
             homepage_url: optional(&self.homepage),
             executable: self.executable.is_active(),
-            overrides: Some(Overrides { update_strategy, version_limit: shown_version_limit(&self.limit, &self.keep) }),
+            overrides: Some(Overrides {
+                // Set by `evaluate`, from the job.
+                install_location: None,
+                update_strategy,
+                version_limit: shown_version_limit(&self.limit, &self.keep),
+            }),
             run_in: RunIn::ALL.get(self.run_in.selected() as usize).copied(),
+            launch_options: launch_check.map(|()| Some(launch_options))?,
         })
     }
 
     fn drop_action(&self) -> DropAction {
+        // (Hidden, and moving, for a download: see `show`.)
+        if !self.action.is_visible() {
+            return DropAction::Move;
+        }
         ACTIONS.get(self.action.selected() as usize).copied().unwrap_or_default()
     }
 
@@ -392,19 +482,34 @@ impl Form {
     /// can be used), what adding it will do or why it can't be added, and
     /// whether it can.
     fn evaluate(&self, ctx: &Ctx, job: &Job) -> (Option<Plan>, String, bool) {
-        let details = match self.details() {
+        let mut details = match self.details() {
             Ok(details) => details,
             Err(problem) => return (None, problem, false),
         };
+        let own = job.location.borrow();
+        if let (Some(own), Some(overrides)) = (own.as_ref(), details.overrides.as_mut()) {
+            overrides.install_location = Some(own.path.clone());
+        }
         let state = ctx.state.borrow();
         let info = job.info();
         let Some(plan) = state.plan_with(&info, &details, &job.target) else {
             return (None, "It isn't a program".into(), false);
         };
         let places = job.addition.places(&job.program(), &self.places());
-        let (text, ok) = describe(&plan, self.drop_action(), &places);
+        let (mut text, ok) = describe(&plan, self.drop_action(), &places);
         if !ok {
             return (Some(plan), text, false);
+        }
+        if let Some(own) = own.as_ref() {
+            let shown = home_relative(&own.path);
+            if !own.path.is_dir() {
+                return (Some(plan), crate::state::unavailable(&own.path), false);
+            }
+            match &own.runs_programs {
+                Err(e) => return (Some(plan), format!("Nothing can be saved in {shown}: {e}"), false),
+                Ok(false) => text += &format!(" Programs can't run from {shown} (its drive doesn't allow it), so it won't launch."),
+                Ok(true) => {}
+            }
         }
         // For a new version, the limit chosen here is its app's new limit.
         // Like on its page, that can't be below the versions it has: which
@@ -418,8 +523,7 @@ impl Form {
             return (Some(plan), problem, false);
         }
         // Nothing already in the app's data folder is ever replaced.
-        let data_folder = state.data_folder(&plan.entry.display_name).unwrap_or_default();
-        let clashes = job.addition.clashes(&job.program(), &self.places(), &data_folder);
+        let clashes = job.addition.clashes(&job.program(), &self.places(), &plan.data_folder());
         if !clashes.is_empty() {
             let names = clashes.iter().map(|name| format!("“{name}”")).collect::<Vec<_>>().join(", ");
             let problem = format!(
@@ -431,6 +535,26 @@ impl Form {
             return (Some(plan), problem, false);
         }
         (Some(plan), text, true)
+    }
+
+    /// Where it will go: the library folder, a folder chosen for it, or
+    /// (for a new version) wherever its app is.
+    fn show_location(&self, ctx: &Ctx, job: &Job) {
+        let state = ctx.state.borrow();
+        let library = || format!("Library folder ({})", home_relative(&state.overridable.install_location));
+        let subtitle = match (&job.target, &*job.location.borrow()) {
+            (Target::VersionOf(name), _) => match state.app(name).and_then(|exe| exe.overridable.install_location.as_deref()) {
+                Some(location) => format!("With {name}'s other versions, in {}", home_relative(location)),
+                None => format!("With {name}'s other versions, in the library folder"),
+            },
+            (Target::NewApp, Some(own)) => home_relative(&own.path),
+            (Target::NewApp, None) => library(),
+        };
+        self.location.set_subtitle(&subtitle);
+        // A new version goes with its app: moving that is on its page.
+        let new_app = job.target == Target::NewApp;
+        self.choose_location.set_visible(new_app);
+        self.reset_location.set_visible(new_app && job.location.borrow().is_some());
     }
 
     /// Say what adding will do now, and enable "Add to Library" only if it can.
@@ -481,12 +605,21 @@ fn hero(ctx: &Ctx, job: &Job, chosen: &Rc<RefCell<Option<Vec<u8>>>>) -> adw::Pre
     } else {
         format!("{facts} · {}", glib::format_size(info.size))
     };
+    // What was dropped, by its name; from a recipe, the app, by the
+    // recipe's name, then the file that was downloaded for it.
+    let title = match &job.recipe {
+        Some(recipe) => {
+            facts = format!("{} · {facts}", job.addition.name());
+            recipe.title()
+        }
+        None => job.addition.name(),
+    };
 
     let hero = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
     hero.append(&icon_editor(ctx, &info, &job.target, chosen));
     hero.append(
         &gtk::Label::builder()
-            .label(job.addition.name())
+            .label(title)
             .css_classes(["title-2"])
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar) // long names without spaces
@@ -566,12 +699,29 @@ fn default_icon(ctx: &Ctx, info: &Inspection, target: &Target) -> Option<Vec<u8>
 /// A field that's also a folder name, checked; marked as wrong if it is.
 fn check_field(row: &adw::EntryRow, label: &str) -> Result<String, String> {
     let result = check_folder_name(&row.text()).map_err(|e| format!("{label}: {e}"));
-    if result.is_ok() {
-        row.remove_css_class("error");
-    } else {
-        row.add_css_class("error");
-    }
+    widgets::mark(row, result.is_ok());
     result
+}
+
+
+/// Where the form's details came from, for an app added from a recipe, and
+/// what it sets that changes how the app runs, to look at before adding.
+fn recipe_group(recipe: &Recipe) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder()
+        .title("From a Recipe")
+        .description(format!(
+            "Its latest release was downloaded from {}, and these details are filled in from the recipe. Check \
+             them before adding it.",
+            recipe.source_url
+        ))
+        .build();
+    for (setting, value) in recipe.to_review() {
+        let row = adw::ActionRow::builder().title(setting).subtitle(value).use_markup(false).subtitle_selectable(true).build();
+        row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+        row.add_css_class("warning");
+        group.add(&row);
+    }
+    group
 }
 
 /// A field that may be left empty.
@@ -589,7 +739,7 @@ fn describe(plan: &Plan, action: DropAction, places: &[Place]) -> (String, bool)
         DropAction::Copy => "copied",
         DropAction::Move => "moved",
     };
-    let folder = home_relative(&plan.version_folder());
+    let folder = home_relative(&plan.core_folder());
     let count = |place| places.iter().filter(|p| **p == place).count();
     let (to_version, to_data) = (count(Place::Version), count(Place::Data));
     let what = if to_version > 0 || plan.version().file_name.contains('/') { "Its files" } else { "Its file" };
@@ -687,10 +837,3 @@ pub fn refusal_text(outcome: &Outcome, name: &str, version: &str) -> String {
     }
 }
 
-/// `/home/sam/Entwine/App/1.0` -> `~/Entwine/App/1.0`.
-fn home_relative(path: &Path) -> String {
-    match path.strip_prefix(glib::home_dir()) {
-        Ok(rest) => Path::new("~").join(rest).display().to_string(),
-        Err(_) => path.display().to_string(),
-    }
-}

@@ -12,7 +12,7 @@ use futures_util::future::{Either, select};
 use gtk::prelude::*;
 use gtk::{gdk_pixbuf, gio, glib};
 
-use crate::state::DropAction;
+use crate::state::{ASSETS, DropAction};
 
 /// Files and folders still being copied have this added to their name, so
 /// a copy cut short (e.g. by a crash) never looks finished. Distinctive,
@@ -32,14 +32,25 @@ enum Done {
     Copied,
 }
 
+/// What a cancelled copy fails with. (Check `Cancellable::is_cancelled`
+/// to tell it from other failures.)
+const CANCELLED: &str = "Cancelled";
+
 /// Copy or move each item into place, reporting progress over all of them
 /// (0.0 to 1.0), then make `program` executable, if given.
 ///
 /// All or nothing: each item only appears under its own name once it's
-/// complete; if one fails, those already done are undone (copies removed,
-/// moves put back); and when moving to another drive, the originals are
-/// only deleted once everything is in place. Never replaces anything.
-pub async fn install(items: &[Item], action: DropAction, program: Option<&Path>, progress: impl Fn(f64)) -> Result<(), Box<dyn Error>> {
+/// complete; if one fails, or `cancel` is cancelled, those already done
+/// are undone (copies removed, moves put back); and when moving to another
+/// drive, the originals are only deleted once everything is in place.
+/// Never replaces anything.
+pub async fn install(
+    items: &[Item],
+    action: DropAction,
+    program: Option<&Path>,
+    progress: impl Fn(f64),
+    cancel: &gio::Cancellable,
+) -> Result<(), Box<dyn Error>> {
     if let Some(taken) = items.iter().find(|item| item.to.symlink_metadata().is_ok()) {
         return Err(format!("{} already exists", taken.to.display()).into());
     }
@@ -48,6 +59,9 @@ pub async fn install(items: &[Item], action: DropAction, program: Option<&Path>,
     let mut done: Vec<(&Item, Done)> = Vec::new();
     let result = async {
         for item in items {
+            if cancel.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
             if let Some(folder) = item.to.parent() {
                 std::fs::create_dir_all(folder)?;
             }
@@ -63,7 +77,7 @@ pub async fn install(items: &[Item], action: DropAction, program: Option<&Path>,
                 let partial = PathBuf::from(partial);
                 remove_any(&partial); // left over from a crash
                 let base = finished;
-                let copied = copy_tree(&item.from, &partial, |bytes| progress((base + bytes) as f64 / total as f64)).await;
+                let copied = copy_tree(&item.from, &partial, |bytes| progress((base + bytes) as f64 / total as f64), cancel).await;
                 // Fail rather than replace something that appeared meanwhile.
                 let placed = copied.and_then(|()| {
                     if item.to.symlink_metadata().is_ok() {
@@ -115,6 +129,80 @@ pub async fn install(items: &[Item], action: DropAction, program: Option<&Path>,
     Ok(())
 }
 
+/// How `move_folder` moved a folder.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// On the same drive: renamed, so it's only in its new place.
+    Renamed,
+    /// To another drive: copied, and the original is still there, for the
+    /// caller to delete (`remove_folder`) once it has recorded where the
+    /// copy is. Then a crash in between leaves two copies, never none.
+    Copied,
+}
+
+/// Move a folder to `to`, which mustn't exist yet: renamed if it's on the
+/// same drive (instant), else copied, reporting progress (0.0 to 1.0), and
+/// all or nothing (see `install`).
+pub async fn move_folder(from: &Path, to: &Path, progress: impl Fn(f64), cancel: &gio::Cancellable) -> Result<Moved, Box<dyn Error>> {
+    if to.symlink_metadata().is_ok() {
+        return Err(format!("{} already exists", to.display()).into());
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::rename(from, to) {
+        Ok(()) => return Ok(Moved::Renamed),
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
+        Err(e) => return Err(e.into()),
+    }
+    install(&[Item { from: from.to_path_buf(), to: to.to_path_buf() }], DropAction::Copy, None, progress, cancel).await?;
+    Ok(Moved::Copied)
+}
+
+/// Delete a folder and everything in it, on a worker thread (a big one
+/// takes a while).
+pub async fn remove_folder(path: &Path) -> io::Result<()> {
+    let path = path.to_path_buf();
+    gio::spawn_blocking(move || std::fs::remove_dir_all(path)).await.unwrap_or_else(|_| Err(io::Error::other("deleting failed")))
+}
+
+/// The room a file or folder takes on its drive. (Less than `tree_size`
+/// for sparse files; less than both on drives that share blocks between
+/// copies, but a copy to another drive can't share them.)
+pub fn disk_usage(path: &Path) -> u64 {
+    let Ok(meta) = path.symlink_metadata() else { return 0 };
+    if !meta.is_dir() {
+        return meta.blocks() * 512;
+    }
+    let inside: u64 = std::fs::read_dir(path).map(|entries| entries.filter_map(|e| e.ok()).map(|e| disk_usage(&e.path())).sum()).unwrap_or(0);
+    meta.blocks() * 512 + inside
+}
+
+/// The room left on the drive `folder` is on, if it can be told.
+pub fn free_space(folder: &Path) -> Option<u64> {
+    let info = gio::File::for_path(folder).query_filesystem_info("filesystem::free", gio::Cancellable::NONE).ok()?;
+    info.has_attribute("filesystem::free").then(|| info.attribute_uint64("filesystem::free"))
+}
+
+/// Whether two paths (that exist) are on the same drive.
+pub fn same_drive(a: &Path, b: &Path) -> bool {
+    matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if a.dev() == b.dev())
+}
+
+/// Whether programs can run from `folder`, found by trying: a drive
+/// formatted for Windows (exFAT, NTFS), or mounted `noexec`, often can't.
+/// `Err` if nothing can be written there at all.
+pub fn can_run_programs(folder: &Path) -> io::Result<bool> {
+    let test = folder.join(format!(".entwine-run-test-{}", std::process::id()));
+    std::fs::write(&test, "#!/bin/sh\nexit 0\n")?;
+    let ran = std::fs::set_permissions(&test, std::fs::Permissions::from_mode(0o755))
+        .ok()
+        .and_then(|()| std::process::Command::new(&test).status().ok())
+        .is_some_and(|status| status.success());
+    let _ = std::fs::remove_file(&test);
+    Ok(ran)
+}
+
 /// Delete a file or folder (with everything in it), if it's there.
 pub fn remove_any(path: &Path) {
     match path.symlink_metadata() {
@@ -130,7 +218,7 @@ pub fn remove_any(path: &Path) {
 
 /// The bytes in a file, or in all the files in a folder, as they'd read
 /// (for progress; a sparse file takes less room than this on disk).
-fn tree_size(path: &Path) -> u64 {
+pub fn tree_size(path: &Path) -> u64 {
     let Ok(meta) = path.symlink_metadata() else { return 0 };
     if !meta.is_dir() {
         return if meta.is_file() { meta.len() } else { 0 };
@@ -146,19 +234,36 @@ fn tree_size(path: &Path) -> u64 {
 /// links and times, keeps sparse files sparse (a database can be mostly
 /// holes: Qdrant's 2.7 GB of files take 294 MB, and a byte-by-byte copy
 /// fills them all in), and on drives that can (btrfs, XFS) shares the
-/// copy's blocks with the original instead of duplicating them. Its
-/// progress is only known once it's done.
-async fn copy_tree(from: &Path, to: &Path, progress: impl Fn(u64)) -> Result<(), Box<dyn Error>> {
+/// copy's blocks with the original instead of duplicating them. It
+/// doesn't say how far it's got, so that's measured as it goes.
+async fn copy_tree(from: &Path, to: &Path, progress: impl Fn(u64), cancel: &gio::Cancellable) -> Result<(), Box<dyn Error>> {
     let meta = from.symlink_metadata()?;
     let sparse = meta.is_file() && meta.blocks() * 512 < meta.len();
     if meta.is_file() && !sparse {
         let size = meta.len() as f64;
-        copy_with_progress(from, to, |fraction| progress((fraction * size) as u64)).await?;
+        copy_with_progress(from, to, |fraction| progress((fraction * size) as u64), cancel).await?;
         return Ok(());
     }
     let args: [&std::ffi::OsStr; 6] = ["cp".as_ref(), "-a".as_ref(), "--reflink=auto".as_ref(), "-T".as_ref(), from.as_os_str(), to.as_os_str()];
     let process = gio::Subprocess::newv(&args, gio::SubprocessFlags::STDERR_PIPE)?;
-    let (_, error) = process.communicate_utf8_future(None).await?;
+    let mut finished = process.communicate_utf8_future(None);
+    let (_, error) = loop {
+        let tick = glib::timeout_future(std::time::Duration::from_millis(250));
+        match select(&mut finished, tick).await {
+            Either::Left((result, _)) => break result?,
+            Either::Right(_) if cancel.is_cancelled() => {
+                process.force_exit();
+                let _ = finished.await;
+                remove_any(to);
+                return Err(CANCELLED.into());
+            }
+            Either::Right(_) => {
+                // Read on a worker thread: a big folder takes a moment.
+                let copy = to.to_path_buf();
+                progress(gio::spawn_blocking(move || tree_size(&copy)).await.unwrap_or(0));
+            }
+        }
+    };
     if !process.is_successful() {
         remove_any(to);
         let error = error.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
@@ -168,8 +273,9 @@ async fn copy_tree(from: &Path, to: &Path, progress: impl Fn(u64)) -> Result<(),
     Ok(())
 }
 
-/// Copy a file, reporting progress (0.0 to 1.0) as it goes.
-async fn copy_with_progress(source: &Path, destination: &Path, progress: impl Fn(f64)) -> Result<(), glib::Error> {
+/// Copy a file, reporting progress (0.0 to 1.0) as it goes. Cancelling
+/// stops it at its next progress report. (Dropping GIO's copy stops it.)
+async fn copy_with_progress(source: &Path, destination: &Path, progress: impl Fn(f64), cancel: &gio::Cancellable) -> Result<(), Box<dyn Error>> {
     let (from, to) = (gio::File::for_path(source), gio::File::for_path(destination));
     // (Copying keeps the file's permissions: a program stays runnable.)
     let (mut done, mut updates) = from.copy_future(&to, gio::FileCopyFlags::NOFOLLOW_SYMLINKS, glib::Priority::DEFAULT);
@@ -182,6 +288,7 @@ async fn copy_with_progress(source: &Path, destination: &Path, progress: impl Fn
                 result?;
                 break;
             }
+            Either::Right((Some(_), _)) if cancel.is_cancelled() => return Err(CANCELLED.into()),
             Either::Right((Some((current, total)), still_running)) => {
                 if total > 0 {
                     progress(current as f64 / total as f64);
@@ -234,41 +341,40 @@ pub fn trash(path: &Path) -> Result<(), glib::Error> {
     }
 }
 
-/// The name (before `.png` or `.svg`) of an icon the user chose for an
-/// app, kept in the app's folder: it covers every version, and moves with
-/// the folder on a rename.
-const APP_ICON: &str = "icon";
-/// The name of the icon a version came with, kept in its version folder so
-/// the library can show it without opening the program again, and so it
-/// goes to the Trash along with the version. Hidden, so it's never mistaken
-/// for one of the version's own files (which could be called `icon.png`).
-const VERSION_ICON: &str = ".icon";
+/// The name (before `.png` or `.svg`) of an icon, in an `assets` folder:
+/// - the app's (`<app>/assets/icon.png`): one the user chose, which covers
+///   every version and update, and moves with the app's folder on a rename;
+/// - a version's (`<version>/assets/icon.png`, next to its `core` folder):
+///   the one it came with, kept so the library can show it without opening
+///   the program again, and so it goes to the Trash along with the
+///   version. It's the fallback when the user hasn't chosen one.
+const ICON: &str = "icon";
 
-/// Save the icon the user chose for an app, in its folder.
+/// Save the icon the user chose for an app, in its `assets` folder.
 pub fn save_icon(app_folder: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_icon(app_folder, APP_ICON, bytes)
+    write_icon(&app_folder.join(ASSETS), bytes)
 }
 
-/// Save the icon a version came with, in its folder.
+/// Save the icon a version came with, in its `assets` folder.
 pub fn save_version_icon(version_folder: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_icon(version_folder, VERSION_ICON, bytes)
+    write_icon(&version_folder.join(ASSETS), bytes)
 }
 
-/// Write `<stem>.png` or `<stem>.svg` in `folder`, replacing either.
+/// Write `icon.png` or `icon.svg` in `folder`, replacing either.
 ///
 /// An image bigger than `ICON_PIXELS` is saved shrunk to that, so it's
 /// quick to load: see `ICON_PIXELS` for why. (SVGs are saved as they are:
 /// they're small, and sharp at any size.)
-fn write_icon(folder: &Path, stem: &str, bytes: &[u8]) -> io::Result<()> {
+fn write_icon(folder: &Path, bytes: &[u8]) -> io::Result<()> {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
     let ext = if head.contains("<svg") { "svg" } else { "png" };
     let shrunk = if ext == "png" { shrink_icon(bytes) } else { None };
     let bytes = shrunk.as_deref().unwrap_or(bytes);
-    for old in icon_paths(folder, stem) {
+    for old in icon_paths(folder, ICON) {
         let _ = std::fs::remove_file(old);
     }
     std::fs::create_dir_all(folder)?;
-    std::fs::write(folder.join(format!("{stem}.{ext}")), bytes)
+    std::fs::write(folder.join(format!("{ICON}.{ext}")), bytes)
 }
 
 fn icon_paths(folder: &Path, stem: &str) -> [PathBuf; 2] {
@@ -295,31 +401,41 @@ fn shrink_icon(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// The icon the user chose for an app, if there is one.
 pub fn find_icon(app_folder: &Path) -> Option<PathBuf> {
-    icon_paths(app_folder, APP_ICON).into_iter().find(|path| path.exists())
+    icon_paths(&app_folder.join(ASSETS), ICON).into_iter().find(|path| path.exists())
 }
 
 /// The icon a version came with, if it had one.
 pub fn find_version_icon(version_folder: &Path) -> Option<PathBuf> {
-    icon_paths(version_folder, VERSION_ICON).into_iter().find(|path| path.exists())
+    icon_paths(&version_folder.join(ASSETS), ICON).into_iter().find(|path| path.exists())
 }
 
-/// Remove the icon the user chose for an app, if there is one.
+/// Remove the icon the user chose for an app, if there is one, and its
+/// `assets` folder if that leaves it empty.
 pub fn remove_icon(app_folder: &Path) -> io::Result<()> {
-    for path in icon_paths(app_folder, APP_ICON) {
+    let assets = app_folder.join(ASSETS);
+    for path in icon_paths(&assets, ICON) {
         match std::fs::remove_file(path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
     }
+    let _ = std::fs::remove_dir(assets);
     Ok(())
 }
 
-/// The names a version's icon was saved under before it was hidden, for
-/// moving an old library's icons (see `sync::migrate_layout`).
-pub fn old_version_icon(version_folder: &Path) -> Option<(PathBuf, PathBuf)> {
-    let old = icon_paths(version_folder, APP_ICON).into_iter().find(|path| path.exists())?;
-    let ext = old.extension()?.to_string_lossy().into_owned();
-    Some((old, version_folder.join(format!("{VERSION_ICON}.{ext}"))))
+/// Move an icon saved as `<from>/icon.png` (or `.svg`) by an older
+/// Entwine into the `assets` folder `to`, for `sync::migrate_layout`.
+/// Nothing happens if there's no such icon, or one is already in its new
+/// place. Returns whether one was moved.
+pub fn move_old_icon(from: &Path, to: &Path) -> io::Result<bool> {
+    let Some(old) = icon_paths(from, ICON).into_iter().find(|path| path.is_file()) else { return Ok(false) };
+    if icon_paths(to, ICON).iter().any(|path| path.exists()) {
+        return Ok(false);
+    }
+    let ext = old.extension().unwrap_or_default().to_string_lossy().into_owned();
+    std::fs::create_dir_all(to)?;
+    std::fs::rename(old, to.join(format!("{ICON}.{ext}")))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -329,7 +445,7 @@ mod tests {
     /// Run an install to completion on the GLib main loop.
     fn run(items: &[Item], action: DropAction, program: Option<&Path>) -> Result<(), Box<dyn Error>> {
         // A main loop of its own: tests run at the same time, on other threads.
-        glib::MainContext::new().block_on(install(items, action, program, |_| {}))
+        glib::MainContext::new().block_on(install(items, action, program, |_| {}, &gio::Cancellable::new()))
     }
 
     fn item(from: &Path, to: &Path) -> Item {
@@ -371,12 +487,13 @@ mod tests {
         assert!(moved.exists());
 
         save_icon(&dir.join("lib/App"), b"<?xml version='1.0'?><svg/>").unwrap();
-        assert_eq!(find_icon(&dir.join("lib/App")), Some(dir.join("lib/App/icon.svg")));
+        assert_eq!(find_icon(&dir.join("lib/App")), Some(dir.join("lib/App/assets/icon.svg")));
         remove_icon(&dir.join("lib/App")).unwrap();
         assert_eq!(find_icon(&dir.join("lib/App")), None);
+        assert!(!dir.join("lib/App/assets").exists(), "an empty assets folder goes too");
         remove_icon(&dir.join("lib/App")).unwrap(); // already gone is fine
         save_version_icon(&dir.join("lib/App/versions/1.0"), b"<svg/>").unwrap();
-        assert_eq!(find_version_icon(&dir.join("lib/App/versions/1.0")), Some(dir.join("lib/App/versions/1.0/.icon.svg")));
+        assert_eq!(find_version_icon(&dir.join("lib/App/versions/1.0")), Some(dir.join("lib/App/versions/1.0/assets/icon.svg")));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -434,7 +551,7 @@ mod tests {
             image.save_to_bufferv("png", &[]).unwrap()
         };
         let saved_size = || {
-            let image = gdk_pixbuf::Pixbuf::from_file(dir.join("icon.png")).unwrap();
+            let image = gdk_pixbuf::Pixbuf::from_file(dir.join("assets/icon.png")).unwrap();
             (image.width(), image.height())
         };
 
@@ -444,13 +561,74 @@ mod tests {
         // Small enough: saved as it is, byte for byte.
         let small = png(64, 64);
         save_icon(&dir, &small).unwrap();
-        assert_eq!(std::fs::read(dir.join("icon.png")).unwrap(), small);
+        assert_eq!(std::fs::read(dir.join("assets/icon.png")).unwrap(), small);
         // SVGs are never touched.
         let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='9999' height='9999'/>";
         save_icon(&dir, svg).unwrap();
-        assert_eq!(std::fs::read(dir.join("icon.svg")).unwrap(), svg);
-        assert!(!dir.join("icon.png").exists());
+        assert_eq!(std::fs::read(dir.join("assets/icon.svg")).unwrap(), svg);
+        assert!(!dir.join("assets/icon.png").exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folders_move_within_and_across_drives() {
+        use std::cell::Cell;
+        fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+            glib::MainContext::new().block_on(future)
+        }
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/entwine-move-{}", std::process::id()));
+        let away = std::env::temp_dir().join(format!("entwine-move-{}", std::process::id()));
+        let app = here.join("library/App");
+        let write = |path: &Path, contents: &str, mode: u32| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write(&app.join("versions/1.0/core/app"), "#!/bin/sh\n", 0o755);
+        write(&app.join("data/db"), "data", 0o644);
+        assert!(can_run_programs(&here).unwrap());
+
+        // The same drive: a rename.
+        let mut to = here.join("elsewhere/App");
+        let moved = block_on(move_folder(&app, &to, |_| {}, &gio::Cancellable::new())).unwrap();
+        assert_eq!(moved, Moved::Renamed);
+        assert!(!app.exists() && to.join("data/db").exists());
+
+        // Somewhere already taken: refused, nothing changed.
+        std::fs::create_dir_all(&app).unwrap();
+        assert!(block_on(move_folder(&to, &app, |_| {}, &gio::Cancellable::new())).is_err());
+        assert!(to.join("data/db").exists());
+
+        // Another drive (where `/tmp` is one): a copy, the original kept.
+        if !same_drive(&here, &std::env::temp_dir()) {
+            std::fs::create_dir_all(&away).unwrap();
+            let copied = away.join("App");
+            let last = Cell::new(0.0);
+            let moved = block_on(move_folder(&to, &copied, |f| last.set(f), &gio::Cancellable::new())).unwrap();
+            assert_eq!(moved, Moved::Copied);
+            assert_eq!(last.get(), 1.0, "progress reaches the end");
+            assert_eq!(std::fs::read_to_string(copied.join("data/db")).unwrap(), "data");
+            let mode = std::fs::metadata(copied.join("versions/1.0/core/app")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "still a program");
+            assert!(to.join("data/db").exists(), "the original stays until it's deleted");
+            block_on(remove_folder(&to)).unwrap();
+            assert!(!to.exists());
+
+            // Cancelled: nothing at the destination, nothing half-copied.
+            let cancel = gio::Cancellable::new();
+            cancel.cancel();
+            to = here.join("back/App");
+            assert!(block_on(move_folder(&copied, &to, |_| {}, &cancel)).is_err());
+            assert!(!to.exists() && std::fs::read_dir(here.join("back")).unwrap().next().is_none());
+            assert!(copied.join("data/db").exists(), "and the original is untouched");
+            std::fs::remove_dir_all(&away).unwrap();
+        }
+        // (Tiny files can take no room of their own: btrfs keeps them with
+        // its own records. A megabyte can't.)
+        std::fs::write(here.join("big"), vec![1u8; 1 << 20]).unwrap();
+        assert!(disk_usage(&here) >= 1 << 20);
+        assert!(free_space(&here).is_some_and(|free| free > 0));
+        std::fs::remove_dir_all(&here).unwrap();
     }
 }

@@ -1,0 +1,265 @@
+//! Recipes: what an app's publisher (or anyone) can share so others can add
+//! it in one step. A recipe is JSON with the app's details, using the same
+//! names as `entwine.json`, so an app's entry copied out of that works too:
+//!
+//! ```json
+//! {
+//!   "schemaVersion": 1,
+//!   "displayName": "PhotoCraft",
+//!   "appId": "ai.storyteller.photocraft",
+//!   "sourceUrl": "https://github.com/storytold/photocraft",
+//!   "assetPattern": "photocraft-*-x86_64.AppImage",
+//!   "homepageUrl": "https://photocraft.example",
+//!   "runIn": "home",
+//!   "launchOptions": "--no-telemetry"
+//! }
+//! ```
+//!
+//! Only `sourceUrl`, a GitHub repository, is needed: adding from a recipe
+//! downloads its latest release, then opens the Add to Library form filled
+//! in from it. Anything only true on one computer (versions, pins, folders)
+//! or that's the user's own choice (how often to update, how many versions
+//! to keep) is ignored, and isn't exported.
+
+use serde::{Deserialize, Serialize};
+
+use crate::inspect::github_repo;
+use crate::releases::Release;
+use crate::state::{Details, Executable, RunIn, check_folder_name};
+
+/// The recipe format this Entwine writes, in `schemaVersion`. A recipe
+/// saying a later one is refused: it may mean something this one can't do.
+const FORMAT: u32 = 1;
+
+/// The most a recipe file is read: recipes are small, and anything bigger
+/// is something else.
+const MAX_SIZE: u64 = 1 << 20;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recipe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    /// The app's GitHub repository (always there in a recipe that's been read).
+    #[serde(default)]
+    pub source_url: String,
+    /// Which release file is the app. Without one, the release's only
+    /// AppImage (see `releases::pick`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_in: Option<RunIn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_options: Option<String>,
+    /// The release downloaded for it (not part of a recipe), with the
+    /// SHA-256 of what was downloaded.
+    #[serde(skip)]
+    pub release: Option<Release>,
+}
+
+impl Recipe {
+    /// Read a recipe from its JSON, or say why it can't be used.
+    pub fn parse(text: &str) -> Result<Recipe, String> {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("It isn't valid JSON: {e}"))?;
+        if !value.is_object() {
+            return Err("It isn't a recipe: a recipe is a JSON object, { … }".into());
+        }
+        // Each field read on its own, so one of the wrong type says which.
+        let mut recipe: Recipe = serde_json::from_value(value).map_err(|e| format!("It isn't a recipe Entwine can read: {e}"))?;
+        if recipe.schema_version.is_some_and(|format| format > FORMAT) {
+            return Err("It's a recipe for a newer version of Entwine".into());
+        }
+        if recipe.source_url.trim().is_empty() {
+            return Err("It doesn't say where the app's releases are published (its “sourceUrl”)".into());
+        }
+        recipe.source_url = github_repo(recipe.source_url.trim())
+            .ok_or("Its “sourceUrl” isn't a GitHub repository: only apps released on GitHub can be added from a recipe")?;
+        if let Some(options) = &recipe.launch_options {
+            crate::launch::check(options).map_err(|e| format!("Its launch options can't be used: {e}"))?;
+        }
+        Ok(recipe)
+    }
+
+    /// The recipe in a file, if it's one: `None` if it isn't JSON at all
+    /// (then it may be a program); `Err` if it's JSON, but not a recipe
+    /// that can be used. Any file name will do.
+    pub fn read_file(path: &std::path::Path) -> Option<Result<Recipe, String>> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_SIZE {
+            return None;
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        text.trim_start().starts_with('{').then(|| Recipe::parse(&text))
+    }
+
+    /// The recipe for an app in the library, to share: what anyone adding
+    /// it needs, and nothing that's only true on this computer. `None`
+    /// without a GitHub source (there'd be nothing to download).
+    pub fn of(exe: &Executable) -> Option<Recipe> {
+        let source_url = github_repo(exe.source_url.as_deref()?)?;
+        // The pattern updates use: the app's own, else its newest file's name
+        // with the version as `*`.
+        let asset_pattern = exe.asset_pattern.clone().or_else(|| {
+            let newest = exe.versions.last()?;
+            let pattern = newest.file_name.replacen(&newest.version_name, "*", 1);
+            (pattern.contains('*') && !pattern.contains('/')).then_some(pattern)
+        });
+        Some(Recipe {
+            schema_version: Some(FORMAT),
+            display_name: Some(exe.display_name.clone()),
+            app_id: exe.app_id.clone(),
+            source_url,
+            asset_pattern,
+            homepage_url: exe.homepage_url.clone(),
+            run_in: Some(exe.run_in),
+            launch_options: Some(exe.launch_options.clone()).filter(|options| !options.is_empty()),
+            release: None,
+        })
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default() + "\n"
+    }
+
+    /// What to call it before anything's downloaded: its name, else its
+    /// repository's (`owner/repo`).
+    pub fn title(&self) -> String {
+        self.display_name.clone().unwrap_or_else(|| self.source_url.trim_start_matches("https://github.com/").to_string())
+    }
+
+    /// Fill the Add to Library form's details in from the recipe: it knows
+    /// the app better than its file does.
+    pub fn apply(&self, details: &mut Details) {
+        if let Some(name) = self.display_name.as_deref().and_then(|name| check_folder_name(name).ok()) {
+            details.name = name;
+        }
+        details.app_id = self.app_id.clone().or(details.app_id.take());
+        details.source_url = Some(self.source_url.clone());
+        details.asset_pattern = self.asset_pattern.clone().or(details.asset_pattern.take());
+        details.homepage_url = self.homepage_url.clone().or(details.homepage_url.take());
+        if self.run_in.is_some() {
+            details.run_in = self.run_in;
+        }
+        if self.launch_options.is_some() {
+            details.launch_options = self.launch_options.clone();
+        }
+    }
+
+    /// What the form should point out before it's added, as (setting,
+    /// value): the settings that change how it runs. Empty if it sets none.
+    pub fn to_review(&self) -> Vec<(&'static str, String)> {
+        let mut review = Vec::new();
+        if let Some(options) = self.launch_options.as_deref().filter(|options| !options.trim().is_empty()) {
+            review.push(("Launch options", options.to_string()));
+        }
+        if let Some(run_in) = self.run_in.filter(|run_in| *run_in != RunIn::Home) {
+            review.push(("Run in", run_in.label().to_string()));
+        }
+        review
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_github_source_is_needed() {
+        let recipe = Recipe::parse(r#"{ "sourceUrl": "https://github.com/storytold/photocraft/releases" }"#).unwrap();
+        assert_eq!(recipe.source_url, "https://github.com/storytold/photocraft", "any page of the repository means it");
+        assert_eq!(recipe.title(), "storytold/photocraft");
+        assert!(recipe.to_review().is_empty());
+    }
+
+    #[test]
+    fn what_cant_be_used_says_why() {
+        let problem = |text: &str| Recipe::parse(text).unwrap_err();
+        assert!(problem("not json").contains("isn't valid JSON"));
+        assert!(problem("[1, 2]").contains("JSON object"));
+        assert!(problem(r#"{ "displayName": "PhotoCraft" }"#).contains("sourceUrl"));
+        assert!(problem(r#"{ "sourceUrl": "https://gitlab.com/a/b" }"#).contains("GitHub"));
+        assert!(problem(r#"{ "schemaVersion": 2, "sourceUrl": "https://github.com/a/b" }"#).contains("newer version"));
+        assert!(problem(r#"{ "sourceUrl": "https://github.com/a/b", "launchOptions": "--name \"oops" }"#).contains("launch options"));
+        assert!(problem(r#"{ "sourceUrl": "https://github.com/a/b", "runIn": "somewhere" }"#).contains("somewhere"));
+    }
+
+    #[test]
+    fn an_entry_from_entwine_json_works_and_only_shareable_parts_count() {
+        let entry = r#"{
+            "displayName": "Krokiet", "type": "elf", "appId": null, "pinnedVersion": "1.0", "executable": true,
+            "versions": [{ "versionName": "1.0", "fileName": "krokiet", "size": 1, "added": "" }],
+            "sourceUrl": "https://github.com/qarmin/czkawka", "assetPattern": "linux_krokiet_*", "runIn": "data",
+            "overridable": { "installLocation": "/mnt/mine", "updateStrategy": "off", "versionLimit": 9 }
+        }"#;
+        let recipe = Recipe::parse(entry).unwrap();
+        assert_eq!(recipe.display_name.as_deref(), Some("Krokiet"));
+        assert_eq!(recipe.asset_pattern.as_deref(), Some("linux_krokiet_*"));
+        assert_eq!(recipe.run_in, Some(RunIn::Data));
+        assert_eq!(recipe.to_review(), [("Run in", "App's data folder".to_string())]);
+        // Written back out, none of the rest is there.
+        let json = recipe.to_json();
+        for left_out in ["versions", "pinnedVersion", "overridable", "installLocation", "executable", "type"] {
+            assert!(!json.contains(left_out), "{left_out} isn't shared");
+        }
+    }
+
+    #[test]
+    fn a_library_app_exports_what_others_need() {
+        let exe: Executable = serde_json::from_value(serde_json::json!({
+            "displayName": "PhotoCraft", "type": "appImage", "appId": "ai.storyteller.photocraft",
+            "sourceUrl": "https://github.com/storytold/photocraft",
+            "versions": [{ "versionName": "2.0", "fileName": "photocraft-2.0-x86_64.AppImage", "size": 1, "added": "" }],
+            "launchOptions": "%command% --fast",
+            "overridable": { "installLocation": "/mnt/mine", "versionLimit": 9 }
+        }))
+        .unwrap();
+        let recipe = Recipe::of(&exe).unwrap();
+        assert_eq!(recipe.asset_pattern.as_deref(), Some("photocraft-*-x86_64.AppImage"), "the pattern updates would use");
+        assert_eq!(recipe.schema_version, Some(FORMAT));
+        let json = recipe.to_json();
+        assert!(json.contains(r#""schemaVersion": 1"#));
+        assert!(!json.contains("/mnt/mine") && !json.contains("versionLimit") && !json.contains("release\""));
+        assert_eq!(Recipe::parse(&json).unwrap(), recipe, "and reads back the same");
+
+        // Nothing to download from: no recipe.
+        let local: Executable = serde_json::from_value(serde_json::json!({ "displayName": "Tool", "type": "elf" })).unwrap();
+        assert!(Recipe::of(&local).is_none());
+    }
+
+    #[test]
+    fn it_fills_in_the_form() {
+        let mut details = Details { name: "photocraft-2.0-x86_64".into(), app_id: Some("from.the.file".into()), ..Default::default() };
+        let recipe = Recipe::parse(
+            r#"{ "displayName": "PhotoCraft", "sourceUrl": "https://github.com/a/b", "launchOptions": "--fast", "runIn": "version" }"#,
+        )
+        .unwrap();
+        recipe.apply(&mut details);
+        assert_eq!(details.name, "PhotoCraft");
+        assert_eq!(details.app_id.as_deref(), Some("from.the.file"), "kept where the recipe says nothing");
+        assert_eq!(details.source_url.as_deref(), Some("https://github.com/a/b"));
+        assert_eq!(details.launch_options.as_deref(), Some("--fast"));
+        assert_eq!(details.run_in, Some(RunIn::Version));
+        assert_eq!(recipe.to_review(), [("Launch options", "--fast".to_string()), ("Run in", "Version's folder".to_string())]);
+    }
+
+    #[test]
+    fn files_are_recipes_by_what_is_in_them() {
+        let dir = std::env::temp_dir().join(format!("entwine-recipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: &[u8]| {
+            std::fs::write(dir.join(name), text).unwrap();
+            Recipe::read_file(&dir.join(name))
+        };
+        assert!(file("anything.txt", br#"  { "sourceUrl": "https://github.com/a/b" }"#).unwrap().is_ok(), "any name");
+        assert!(file("broken.json", b"{ nope").unwrap().is_err(), "JSON-ish but broken: says why");
+        assert!(file("app.AppImage", b"\x7fELF\x02\x01").is_none(), "a program isn't one");
+        assert!(file("script.sh", b"#!/bin/sh\n").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
