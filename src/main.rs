@@ -17,6 +17,7 @@ mod recipe;
 mod recent;
 mod releases;
 mod state;
+mod schedule;
 mod sync;
 mod version;
 mod widgets;
@@ -413,4 +414,10 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     }
     // Bring the library in step with its folder (this also fills the list).
     library::check_library(&ctx);
+    // Updating in the background, while Auto update is on (see `schedule`).
+    match schedule::sync(schedule::wanted(&ctx.state.borrow())) {
+        Ok(Some(change)) => ctx.toast(&change),
+        Ok(None) => {}
+        Err(why) => ctx.toast(&format!("Couldn't set up updating in the background: {why}")),
+    }
 }

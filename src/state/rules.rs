@@ -710,7 +710,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<Executable> {
         Kind::Script => ExecutableType::Script,
         Kind::Archive(_) | Kind::Folder | Kind::Other => return None,
     };
-    let timestamp = now("%Y-%m-%dT%H:%M:%S%:z");
+    let timestamp = timestamp_now();
     Some(Executable {
         display_name: folder_name(&details.name),
         kind,
@@ -736,9 +736,24 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<Executable> {
             _ => None,
         },
         last_updated: Some(timestamp),
+        last_checked: None,
         run_in: details.run_in.unwrap_or_default(),
         launch_options: details.launch_options.clone().unwrap_or_default(),
     })
+}
+
+/// The local time, as the library records it: `2026-11-14T15:04:05-06:00`.
+pub fn timestamp_now() -> String {
+    now("%Y-%m-%dT%H:%M:%S%:z")
+}
+
+/// How long ago a time the library recorded (see `timestamp_now`) was.
+/// `None` if it can't be read.
+pub fn time_since(timestamp: &str) -> Option<std::time::Duration> {
+    let then = glib::DateTime::from_iso8601(timestamp, None).ok()?;
+    let now = glib::DateTime::now_utc().ok()?;
+    let microseconds = now.difference(&then).as_microseconds();
+    Some(std::time::Duration::from_micros(microseconds.max(0) as u64))
 }
 
 /// The local time, formatted with a `glib::DateTime` pattern.

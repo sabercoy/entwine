@@ -121,7 +121,7 @@ fn versions_group(ctx: &Ctx) -> adw::PreferencesGroup {
 fn updates_group(ctx: &Ctx) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Updates")
-        .description("Each app can override this on its page, which can also check for its latest version and install it. (Updating on a schedule isn't built yet; this choice is saved for when it is.)")
+        .description("Apps released on GitHub are checked for a newer release, and it's installed, in the background: also while Entwine is closed. Each app can override this on its page, which can also check and install now.")
         .build();
     let current = ctx.state.borrow().overridable.update_strategy;
     let labels: Vec<&str> = UpdateStrategy::ALL.iter().map(|s| s.label()).collect();

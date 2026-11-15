@@ -110,7 +110,10 @@ fn draw_updates(state: &State, exe: &Executable, update: Option<UpdateState>, au
             button.set_sensitive(false);
             format!("Can't check: {why}")
         }
-        (_, None) => "Not checked yet".into(),
+        (_, None) => match exe.last_checked.as_deref().and_then(|when| when.split('T').next()) {
+            Some(day) => format!("Last checked {day}"),
+            None => "Not checked yet".into(),
+        },
         (_, Some(UpdateState::Checking)) => {
             button.set_sensitive(false);
             "Checking…".into()

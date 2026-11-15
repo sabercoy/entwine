@@ -25,7 +25,7 @@ use gtk::glib;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use rules::{ASSETS, CORE, DATA, Details, Outcome, Plan, Target, VERSIONS, check_folder_name, is_plain, unavailable};
+pub use rules::{ASSETS, CORE, DATA, Details, Outcome, Plan, Target, VERSIONS, check_folder_name, is_plain, time_since, timestamp_now, unavailable};
 
 /// Bump this when the format changes in a way that needs migrating old files.
 const SCHEMA_VERSION: u32 = 1;
@@ -348,6 +348,10 @@ pub struct Executable {
     pub launch_options: String,
     #[serde(default)]
     pub last_updated: Option<String>,
+    /// When its latest release was last looked up (see `ops::check_update`),
+    /// so a scheduled update knows when it's next due (see `ops::due`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked: Option<String>,
 
     /// This executable's own values for the global `overridable` settings.
     #[serde(default)]

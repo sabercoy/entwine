@@ -492,6 +492,16 @@ pub async fn check_update(store: &Store, name: &str) -> Result<Found, String> {
         releases::Source::of(state.app(name).ok_or_else(|| not_in_library(name))?)?
     };
     let release = releases::latest(&source).await?;
+    // So a scheduled update knows when it's next due.
+    {
+        let mut state = store.state.borrow_mut();
+        if let Some(exe) = state.app_mut(name) {
+            exe.last_checked = Some(state::timestamp_now());
+        }
+        if let Err(e) = state.save() {
+            eprintln!("Couldn't save changes to {}: {e}", state::file_path().display());
+        }
+    }
     hash_installed(store, name, &release).await;
     let state = store.state.borrow();
     let exe = state.app(name).ok_or("It's no longer in the library")?;
@@ -589,11 +599,28 @@ async fn install_download(store: &Store, name: &str, release: &Release, path: &P
     }
 }
 
-/// Check an app for an update, and install it if there is one.
-pub async fn update(store: &Store, name: &str, status: impl Fn(&str)) -> Result<Done, String> {
+/// Whether a scheduled update should check this app now: its Auto
+/// update is on, its releases can be checked, a newer version would have
+/// room, and it was last checked long enough ago. (A little under an hour
+/// or a day: the timer that runs it isn't to the minute.)
+pub fn due(state: &State, exe: &crate::state::Executable) -> bool {
+    let every = match state.update_strategy(exe) {
+        UpdateStrategy::Off => return false,
+        UpdateStrategy::Hourly => std::time::Duration::from_secs(45 * 60),
+        UpdateStrategy::Daily => std::time::Duration::from_secs(23 * 60 * 60),
+    };
+    if releases::Source::of(exe).is_err() || state.update_blocked(exe).is_some() {
+        return false;
+    }
+    exe.last_checked.as_deref().and_then(state::time_since).is_none_or(|since| since >= every)
+}
+
+/// Check an app for an update, and install it if there is one. Returns
+/// how it went, and the version installed, if one was.
+pub async fn update(store: &Store, name: &str, status: impl Fn(&str)) -> Result<(Done, Option<String>), String> {
     status("Checking for its latest release…");
     let release = match check_update(store, name).await? {
-        Found::UpToDate(version) => return Ok(Done::new(format!("“{name}” is up to date: {version} is the latest release"))),
+        Found::UpToDate(version) => return Ok((Done::new(format!("“{name}” is up to date: {version} is the latest release")), None)),
         Found::Newer(release) => release,
     };
     {
@@ -607,7 +634,8 @@ pub async fn update(store: &Store, name: &str, status: impl Fn(&str)) -> Result<
     if let Outcome::Active = updated.outcome {
         done.message = format!("Updated “{name}” to {}", updated.version);
     }
-    Ok(done)
+    let installed = matches!(updated.outcome, Outcome::Active | Outcome::NotActive { .. }).then_some(updated.version);
+    Ok((done, installed))
 }
 
 /// Why apps can't be moved somewhere: a heading, and why.
@@ -886,6 +914,7 @@ pub fn set(state: &mut State, app: Option<&str>, setting: Setting) -> Result<Don
         return Err("That's one of the library's settings, for every app, not one app's".into());
     }
     let what = format!("{name}'s {}", setting.name());
+    let setting_kind = SettingKind::of(&setting);
     let exe = state.app(name).ok_or_else(|| not_in_library(name))?;
     let mut done = Done::new(match &setting {
         Setting::VersionLimit(None) => format!("{name} now has the library's version limit ({})", state.overridable.version_limit.label().to_lowercase()),
@@ -936,7 +965,36 @@ pub fn set(state: &mut State, app: Option<&str>, setting: Setting) -> Result<Don
         Setting::Homepage(url) => exe.homepage_url = url,
         Setting::DropAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) => unreachable!("not an app's"),
     }
-    Ok(done.saved(state))
+    let auto_update = matches!(setting_kind, SettingKind::AutoUpdate);
+    Ok(scheduled(done.saved(state), state, auto_update))
+}
+
+/// Which setting it was, once it's been used up.
+enum SettingKind {
+    AutoUpdate,
+    Other,
+}
+
+impl SettingKind {
+    fn of(setting: &Setting) -> SettingKind {
+        match setting {
+            Setting::AutoUpdate(_) => SettingKind::AutoUpdate,
+            _ => SettingKind::Other,
+        }
+    }
+}
+
+/// After Auto update changes: the timer that updates apps in the
+/// background is set up, or taken away, to match (see `schedule`).
+fn scheduled(mut done: Done, state: &State, auto_update: bool) -> Done {
+    if auto_update {
+        match crate::schedule::sync(crate::schedule::wanted(state)) {
+            Ok(Some(change)) => done.message += &format!(". {change}"),
+            Ok(None) => {}
+            Err(why) => done.problems.push(format!("Couldn't change updating in the background: {why}")),
+        }
+    }
+    done
 }
 
 fn set_library(state: &mut State, setting: Setting) -> Result<Done, String> {
@@ -948,6 +1006,7 @@ fn set_library(state: &mut State, setting: Setting) -> Result<Done, String> {
             _ => "That's one of an app's options: say which app".into(),
         });
     }
+    let setting_kind = SettingKind::of(&setting);
     let message = match &setting {
         Setting::VersionLimit(Some(limit)) => {
             if let Some(problem) = state.global_limit_problem(*limit) {
@@ -975,7 +1034,8 @@ fn set_library(state: &mut State, setting: Setting) -> Result<Done, String> {
         Setting::LibraryLayout(layout) => state.library_layout = layout,
         _ => unreachable!("checked by `for_library`"),
     }
-    Ok(Done::new(message).saved(state))
+    let auto_update = matches!(setting_kind, SettingKind::AutoUpdate);
+    Ok(scheduled(Done::new(message).saved(state), state, auto_update))
 }
 
 /// What launching an app runs (see `launch::command`), and the folder
@@ -1272,5 +1332,27 @@ mod tests {
         assert_eq!(store.state.borrow().overridable.install_location, library);
         assert_eq!(store.state.borrow().location_of("tool"), elsewhere);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn due_by_auto_update() {
+        let mut state = library(&[("Foo", &["1.0"]), ("Bar", &["1.0"])]);
+        state.app_mut("Foo").unwrap().source_url = Some("https://github.com/owner/foo".into());
+        let due = |state: &State, name: &str| due(state, state.app(name).unwrap());
+        assert!(due(&state, "Foo"), "never checked");
+        assert!(!due(&state, "Bar"), "can't be checked: no source");
+
+        let ago = |hours: i64| glib::DateTime::now_local().unwrap().add_hours(-hours as i32).unwrap().format_iso8601().unwrap().to_string();
+        state.app_mut("Foo").unwrap().last_checked = Some(ago(2));
+        assert!(!due(&state, "Foo"), "daily, by default");
+        state.app_mut("Foo").unwrap().overridable.update_strategy = Some(UpdateStrategy::Hourly);
+        assert!(due(&state, "Foo"));
+        state.app_mut("Foo").unwrap().last_checked = Some(state::timestamp_now());
+        assert!(!due(&state, "Foo"), "just checked");
+        state.app_mut("Foo").unwrap().overridable.update_strategy = None;
+        state.app_mut("Foo").unwrap().last_checked = Some(ago(24));
+        assert!(due(&state, "Foo"), "a day ago");
+        state.overridable.update_strategy = UpdateStrategy::Off;
+        assert!(!due(&state, "Foo"), "Auto update off");
     }
 }

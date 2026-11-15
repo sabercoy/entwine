@@ -136,7 +136,14 @@ enum Command {
     },
     /// Install the latest release of apps (with none given, every one that
     /// can be checked)
-    Update { apps: Vec<String> },
+    Update {
+        apps: Vec<String>,
+        /// Only the apps due by their Auto update setting, saying only what
+        /// was installed or went wrong: what the timer that updates apps in
+        /// the background runs, every hour
+        #[arg(long, conflicts_with = "apps")]
+        scheduled: bool,
+    },
     /// Compare the library folder with the library: report missing files,
     /// and files in the folder that aren't in the library
     Rescan {
@@ -423,7 +430,8 @@ async fn carry_out(store: &ops::Store, command: Command, out: &Out, cwd: Option<
             let done = move_apps(store, None, &to, anyway, out).await;
             out.done(done)
         }
-        Command::Update { apps } => update(store, &apps, out).await,
+        Command::Update { scheduled: true, .. } => scheduled_update(store, out).await,
+        Command::Update { apps, .. } => update(store, &apps, out).await,
         _ => unreachable!("only commands that take a while"),
     }
 }
@@ -498,7 +506,7 @@ async fn update(store: &ops::Store, apps: &[String], out: &Out) -> glib::ExitCod
     let mut status = glib::ExitCode::SUCCESS;
     for name in names {
         let result = ops::update(store, &name, out.progress(format!("{name}: "))).await;
-        if out.done(result.map_err(|why| format!("{name}: {why}"))) != glib::ExitCode::SUCCESS {
+        if out.done(result.map(|(done, _)| done).map_err(|why| format!("{name}: {why}"))) != glib::ExitCode::SUCCESS {
             status = glib::ExitCode::FAILURE;
         }
     }
@@ -666,6 +674,7 @@ fn show(state: &State, app: Option<&str>) -> String {
             format!("when-added:       {:?}", state.drop_action).to_lowercase(),
             format!("make-executable:  {}", if state.make_executable { "yes" } else { "no" }),
             format!("layout:           {:?}", state.library_layout).to_lowercase(),
+            format!("Updating in the background: {}", if crate::schedule::is_set_up() { "on, every hour" } else { "off" }),
         ]
         .join("\n");
     };
@@ -709,6 +718,9 @@ fn show(state: &State, app: Option<&str>) -> String {
     if let Err(why) = ops::launch_command(state, exe, &[]) {
         lines.push(format!("Can't launch:     {why}"));
     }
+    if let Some(when) = &exe.last_checked {
+        lines.push(format!("Last checked:     {when}"));
+    }
     if let Some(why) = state.update_blocked(exe) {
         lines.push(format!("Can't update:     {why}"));
     }
@@ -719,6 +731,35 @@ fn show(state: &State, app: Option<&str>) -> String {
 fn lowercase_first(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// What the timer runs (see `schedule`): update the apps that are due,
+/// saying only what was installed, or what went wrong. Each update
+/// installed gets a notification too.
+async fn scheduled_update(store: &ops::Store, out: &Out) -> glib::ExitCode {
+    let names: Vec<String> = {
+        let state = store.state.borrow();
+        state.executables.iter().filter(|exe| ops::due(&state, exe)).map(|exe| exe.display_name.clone()).collect()
+    };
+    let mut status = glib::ExitCode::SUCCESS;
+    for name in names {
+        match ops::update(store, &name, |_| {}).await {
+            Ok((done, Some(version))) => {
+                // Said already, unless a pinned version still runs.
+                let body = if done.message.starts_with("Updated") { String::new() } else { done.message.clone() };
+                crate::schedule::notify(&format!("{name} {version} installed"), &body).await;
+                if out.done(Ok(done)) != glib::ExitCode::SUCCESS {
+                    status = glib::ExitCode::FAILURE;
+                }
+            }
+            Ok((_, None)) => {}
+            Err(why) => {
+                out.err(&format!("{name}: {why}"));
+                status = glib::ExitCode::FAILURE;
+            }
+        }
+    }
+    status
 }
 
 /// For `--place NAME=WHERE`.
