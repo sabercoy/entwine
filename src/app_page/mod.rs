@@ -431,8 +431,8 @@ fn links_group(ctx: &Ctx, exe: &Executable) -> Option<adw::PreferencesGroup> {
 fn folder_group(ctx: &Ctx, name: &str) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::new();
     let open = |title: &str, folder: Option<std::path::PathBuf>| {
-        let row = adw::ButtonRow::builder().title(title).start_icon_name("folder-open-symbolic").build();
-        row.connect_activated(glib::clone!(#[strong] ctx, move |_| {
+        let row = widgets::button_row(title, Some("folder-open-symbolic"));
+        widgets::on_activated(&row, glib::clone!(#[strong] ctx, move || {
             if let Some(folder) = &folder {
                 gtk::FileLauncher::new(Some(&gio::File::for_path(folder))).launch(Some(&ctx.window), gio::Cancellable::NONE, |_| {});
             }
@@ -448,9 +448,9 @@ fn folder_group(ctx: &Ctx, name: &str) -> adw::PreferencesGroup {
     }
     // Only for an app with releases to download (see `recipe`).
     if let Some(recipe) = state.app(name).and_then(crate::recipe::Recipe::of) {
-        let export = adw::ButtonRow::builder().title("Export Recipe…").start_icon_name("document-save-symbolic").build();
+        let export = widgets::button_row("Export Recipe…", Some("document-save-symbolic"));
         let name = name.to_string();
-        export.connect_activated(glib::clone!(#[strong] ctx, move |_| export_recipe(&ctx, &name, &recipe)));
+        widgets::on_activated(&export, glib::clone!(#[strong] ctx, move || export_recipe(&ctx, &name, &recipe)));
         group.add(&export);
     }
     group
@@ -476,11 +476,9 @@ fn export_recipe(ctx: &Ctx, name: &str, recipe: &crate::recipe::Recipe) {
 
 fn remove_group(ctx: &Ctx, name: &str) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::new();
-    let remove = adw::ButtonRow::builder().title("Remove from Library").build();
-    // `add_css_class`, not the builder's `.css_classes(..)`: that would
-    // replace the row's own style classes instead of adding to them.
+    let remove = widgets::button_row("Remove from Library", None);
     remove.add_css_class("destructive-action");
-    remove.connect_activated(glib::clone!(#[strong] ctx, #[to_owned] name, move |_| confirm_remove(&ctx, &name)));
+    widgets::on_activated(&remove, glib::clone!(#[strong] ctx, #[to_owned] name, move || confirm_remove(&ctx, &name)));
     group.add(&remove);
     group
 }

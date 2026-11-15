@@ -104,7 +104,7 @@ pub struct Form {
     extras: gtk::ListBox,
     /// What adding will do, or why it can't.
     outcome: gtk::Label,
-    add: adw::ButtonRow,
+    add: adw::PreferencesRow,
 }
 
 /// Show the form for something dropped, as a new app or a new version of
@@ -193,11 +193,9 @@ pub fn show(
         ),
         extras: gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build(),
         outcome: gtk::Label::builder().wrap(true).xalign(0.0).margin_start(12).margin_end(12).build(),
-        add: adw::ButtonRow::builder().title("Add to Library").build(),
+        add: widgets::button_row("Add to Library", None),
     };
     drop(state);
-    // `add_css_class`, not the builder's `.css_classes(..)`: that would
-    // replace the row's own style classes instead of adding to them.
     form.add.add_css_class("suggested-action");
 
     // The icon chosen for the app, if one has been: shared by the icon's
@@ -380,7 +378,7 @@ pub fn show(
             form.dialog.close();
         }
     ));
-    form.add.connect_activated(glib::clone!(#[strong] submit, move |_| submit()));
+    widgets::on_activated(&form.add, glib::clone!(#[strong] submit, move || submit()));
     for row in form.entries() {
         row.connect_entry_activated(glib::clone!(#[strong] submit, move |_| submit()));
     }

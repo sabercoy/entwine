@@ -80,16 +80,32 @@ impl Shared {
 }
 
 /// The few styles the theme doesn't have.
+/// Colours are libadwaita's named ones (`@window_bg_color`), not its CSS
+/// variables (`var(--window-bg-color)`): those need libadwaita 1.6.
 fn load_css() {
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(
+    let mut css = String::from(
         // An opaque disc behind a button that sits on top of a picture, a
         // little bigger than the button, so the picture doesn't show
         // through it and there's a gap around it (as in GNOME Settings).
-        ".cutout-button { background-color: var(--window-bg-color); border-radius: 9999px; padding: 2px; }
+        ".cutout-button { background-color: @window_bg_color; border-radius: 9999px; padding: 2px; }
         /* The Library grid's tiles, as round as GNOME's app grid's. */
         flowbox.app-grid > flowboxchild { border-radius: 18px; }",
     );
+    // `widgets::button_row`: libadwaita 1.6 and later style it as their
+    // own button rows; before that, this does (as 1.6 does).
+    if adw::major_version() == 1 && adw::minor_version() < 6 {
+        css.push_str(
+            "row.button > box { margin-left: 12px; margin-right: 12px; min-height: 40px; }
+            row.button .title { font-weight: bold; }
+            .boxed-list > row.button.suggested-action { background-color: @accent_bg_color; color: @accent_fg_color; border-bottom: none; }
+            .boxed-list > row.button.suggested-action.activatable:hover { background-color: @accent_bg_color; background-image: image(alpha(currentColor, 0.1)); }
+            .boxed-list > row.button.suggested-action.activatable:active { background-color: @accent_bg_color; background-image: image(rgba(0, 0, 6, 0.2)); }
+            .boxed-list > row.button.suggested-action:disabled { opacity: 0.5; }
+            .boxed-list > row.button.destructive-action { color: @destructive_color; }",
+        );
+    }
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(&css);
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     }

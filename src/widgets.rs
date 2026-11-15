@@ -11,6 +11,54 @@ use crate::Ctx;
 use crate::inspect::Inspection;
 use crate::state::VersionLimit;
 
+/// A row that's a button: its title (after `icon`, if any) centered and in
+/// bold. What `adw::ButtonRow` is, which needs libadwaita 1.6; this works
+/// with 1.5 (Ubuntu 24.04's) too. It has ButtonRow's style class, so
+/// libadwaita 1.6 and later style it the same; for 1.5, see `load_css`.
+/// Add `suggested-action` or `destructive-action` as with a ButtonRow.
+/// `on_activated` runs something when it's pressed.
+pub fn button_row(title: &str, icon: Option<&str>) -> adw::PreferencesRow {
+    let content = gtk::Box::builder().spacing(6).halign(gtk::Align::Center).build();
+    if let Some(icon) = icon {
+        content.append(&gtk::Image::builder().icon_name(icon).valign(gtk::Align::Center).css_classes(["icon", "start"]).build());
+    }
+    let label = gtk::Label::builder().label(title).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["title"]).build();
+    content.append(&label);
+    // A PreferencesRow, not just a ListBoxRow: libadwaita 1.5's groups only
+    // put those in their list (others go below it, as plain widgets).
+    let row = adw::PreferencesRow::builder()
+        .title(title)
+        .child(&content)
+        .activatable(true)
+        .accessible_role(gtk::AccessibleRole::Button)
+        .build();
+    // (Not the builder's `css_classes`: that would replace the row's own.)
+    row.add_css_class("button");
+    row.upcast_ref::<gtk::Widget>().update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
+    row
+}
+
+/// Run `activated` when a row is pressed (clicked, or Enter): its list says
+/// so, once the row is in one. (As `adw::ActionRow` does it.)
+pub fn on_activated(row: &impl IsA<gtk::ListBoxRow>, activated: impl Fn() + 'static) {
+    let activated: Rc<dyn Fn()> = Rc::new(activated);
+    let connect = Rc::new(move |row: &gtk::ListBoxRow| {
+        let Some(list) = row.parent().and_downcast::<gtk::ListBox>() else { return };
+        list.connect_row_activated(glib::clone!(
+            #[weak] row,
+            #[strong] activated,
+            move |_, which| {
+                if which == &row {
+                    activated();
+                }
+            }
+        ));
+    });
+    let row = row.upcast_ref::<gtk::ListBoxRow>();
+    connect(row);
+    row.connect_parent_notify(move |row| connect(row));
+}
+
 /// The widget name of a page's "+" button, by which Ctrl+O finds it.
 const ADD_BUTTON: &str = "add-button";
 
