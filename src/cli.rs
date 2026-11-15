@@ -180,6 +180,11 @@ An app's options (entwine set APP SETTING VALUE):
 /// Check the arguments in the process they were typed into, before they're
 /// handed on. Returns the arguments to hand on, or the exit status if
 /// there's nothing more to do (help was printed, say).
+/// Whether a command line is a command, not just opening the window.
+pub fn has_command(args: &[String]) -> bool {
+    Cli::try_parse_from(args).is_ok_and(|cli| cli.command.is_some())
+}
+
 pub fn prepare() -> Result<Vec<String>, glib::ExitCode> {
     let args: Vec<OsString> = std::env::args_os().collect();
     // Prints help, the version, or what's wrong, and exits.
@@ -236,7 +241,7 @@ fn confirm(app: &str) -> bool {
 
 /// Carry out a command, in the process Entwine runs in (the window's, if
 /// it's open). With no command, open the window.
-pub fn run(app: &adw::Application, cmdline: &gio::ApplicationCommandLine, shared: &Shared) -> glib::ExitCode {
+pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared: &Shared) -> glib::ExitCode {
     let out = Out(cmdline.clone());
     // Already checked by `prepare`, unless something else started Entwine.
     let cli = match Cli::try_parse_from(cmdline.arguments()) {
@@ -247,6 +252,12 @@ pub fn run(app: &adw::Application, cmdline: &gio::ApplicationCommandLine, shared
         }
     };
     let Some(command) = cli.command else {
+        // Running without a display (see `main`), for a command: it can't
+        // open the window.
+        if !app.is::<adw::Application>() {
+            out.err("Entwine is busy with a command, without a display; open it again once that's done");
+            return glib::ExitCode::FAILURE;
+        }
         app.activate();
         return glib::ExitCode::SUCCESS;
     };

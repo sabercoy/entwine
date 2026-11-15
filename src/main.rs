@@ -46,13 +46,20 @@ fn main() -> glib::ExitCode {
     };
     // Every command line (even an empty one) goes to the one process
     // Entwine runs in, which carries it out or opens the window.
-    let app = adw::Application::builder()
-        .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
-        .build();
+    let flags = gio::ApplicationFlags::HANDLES_COMMAND_LINE;
     let shared = Shared::default();
-    app.connect_startup(|_| load_css());
-    app.connect_activate(glib::clone!(#[strong] shared, move |app| build_ui(app, &shared)));
+    // A command needs no window, and so no GTK: which won't start without
+    // a display (over SSH, say, or for the timer's run before the desktop
+    // has started). Then it's carried out without GTK. (If the window is
+    // open, it's still carried out there.)
+    let app: gio::Application = if cli::has_command(&args) && gtk::init().is_err() {
+        gio::Application::builder().application_id(APP_ID).flags(flags).build()
+    } else {
+        let app = adw::Application::builder().application_id(APP_ID).flags(flags).build();
+        app.connect_startup(|_| load_css());
+        app.connect_activate(glib::clone!(#[strong] shared, move |app| build_ui(app, &shared)));
+        app.upcast()
+    };
     app.connect_command_line(glib::clone!(#[strong] shared, move |app, cmdline| cli::run(app, cmdline, &shared)));
     let status = app.run_with_args(&args);
     shared.exit.get().unwrap_or(status)
