@@ -145,7 +145,8 @@ enum Command {
         scheduled: bool,
     },
     /// Compare the library folder with the library: report missing files,
-    /// and files in the folder that aren't in the library
+    /// and files in the folder that aren't in the library. Also sets up the
+    /// timer that updates apps in the background again, if it's stopped
     Rescan {
         /// Add the files that aren't in the library, where they are
         #[arg(long)]
@@ -309,13 +310,21 @@ pub fn run(app: &adw::Application, cmdline: &gio::ApplicationCommandLine, shared
         Command::Rescan { add } => {
             let state = &mut store.state.borrow_mut();
             out.out(&rescan_report(state, &scanned, add));
-            if add && !scanned.unknown.is_empty() {
+            let mut done = if add && !scanned.unknown.is_empty() {
                 let done = ops::add_unknown(state, &scanned.unknown);
                 scanned = ops::rescan(state, installing);
-                Ok(Some(done))
+                Some(done)
             } else {
-                Ok(None)
+                None
+            };
+            // And the timer: set up, and running, if it should be.
+            match crate::schedule::sync(crate::schedule::wanted(state)) {
+                Ok(Some(change)) => out.out(&change),
+                Ok(None) => {}
+                // (Nothing more to say, but that.)
+                Err(why) => done.get_or_insert_with(|| ops::Done { message: String::new(), problems: Vec::new() }).problems.push(format!("Couldn't set up updating in the background: {why}")),
             }
+            Ok(done)
         }
         command => change(&mut store.state.borrow_mut(), command, &mut renamed).map(Some),
     };
@@ -357,7 +366,9 @@ impl Out {
     fn done(&self, result: Result<ops::Done, String>) -> glib::ExitCode {
         match result {
             Ok(done) => {
-                self.out(&done.message);
+                if !done.message.is_empty() {
+                    self.out(&done.message);
+                }
                 for problem in &done.problems {
                     self.err(problem);
                 }
@@ -661,6 +672,26 @@ fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setti
     })
 }
 
+/// The timer that updates apps in the background, as systemd has it now:
+/// whether it's working, what it runs, and how its last run went.
+fn background(state: &State) -> String {
+    use crate::schedule;
+    let wanted = schedule::wanted(state);
+    let status = schedule::status();
+    let mut lines = vec![format!("Updating in the background: {}", lowercase_first(&status.summary(wanted)))];
+    if status.problem(wanted).is_some() {
+        lines.push("  Fix it with: entwine rescan (or by opening Entwine)".into());
+    }
+    if let Some(program) = &status.program {
+        lines.push(format!("  Runs:     {}", crate::widgets::home_relative(program)));
+    }
+    if let Some((how, output)) = status.last_run() {
+        lines.push(format!("  Last run: {how}"));
+        lines.extend(output.iter().map(|line| format!("            {line}")));
+    }
+    lines.join("\n")
+}
+
 /// The library's settings, or (`app`) an app's details and options.
 fn show(state: &State, app: Option<&str>) -> String {
     let home = |path: &std::path::Path| crate::widgets::home_relative(path);
@@ -674,7 +705,7 @@ fn show(state: &State, app: Option<&str>) -> String {
             format!("when-added:       {:?}", state.drop_action).to_lowercase(),
             format!("make-executable:  {}", if state.make_executable { "yes" } else { "no" }),
             format!("layout:           {:?}", state.library_layout).to_lowercase(),
-            format!("Updating in the background: {}", if crate::schedule::is_set_up() { "on, every hour" } else { "off" }),
+            background(state),
         ]
         .join("\n");
     };

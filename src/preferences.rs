@@ -3,10 +3,12 @@
 //! immediately; there's no Save or Apply button.
 
 
+use std::rc::Rc;
+
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::{Ctx, ops};
+use crate::{Ctx, ops, schedule};
 use crate::widgets::{combo_row, home_relative, version_limit_rows};
 use crate::state::{DropAction, LibraryLayout, UpdateStrategy, VersionLimit};
 
@@ -126,14 +128,73 @@ fn updates_group(ctx: &Ctx) -> adw::PreferencesGroup {
     let current = ctx.state.borrow().overridable.update_strategy;
     let labels: Vec<&str> = UpdateStrategy::ALL.iter().map(|s| s.label()).collect();
     let selected = UpdateStrategy::ALL.iter().position(|s| *s == current).unwrap_or(0);
+    let (background, last_run, refresh) = background_rows(ctx);
     group.add(&combo_row(
         "Auto update",
         &labels,
         selected,
-        glib::clone!(#[strong] ctx, move |i| {
+        glib::clone!(#[strong] ctx, #[strong] refresh, move |i| {
             let result = ops::set(&mut ctx.state.borrow_mut(), None, ops::Setting::AutoUpdate(Some(UpdateStrategy::ALL[i])));
-            ctx.report(result)
+            let made = ctx.report(result);
+            // (Which sets the timer up, or takes it away.)
+            refresh();
+            made
         }),
     ));
+    group.add(&background);
+    group.add(&last_run);
     group
+}
+
+/// The timer that updates apps in the background, as systemd has it (see
+/// `schedule::status`): whether it's working, with a button to fix it if
+/// it isn't, and how its last run went. With what refreshes them.
+fn background_rows(ctx: &Ctx) -> (adw::ActionRow, adw::ActionRow, Rc<dyn Fn()>) {
+    let background = adw::ActionRow::builder().title("In the background").use_markup(false).build();
+    let fix = gtk::Button::builder()
+        .label("Fix")
+        .valign(gtk::Align::Center)
+        .tooltip_text("Set it up again, and start it")
+        .build();
+    background.add_suffix(&fix);
+    let last_run = adw::ActionRow::builder().title("Last run").use_markup(false).build();
+    let refresh: Rc<dyn Fn()> = Rc::new(glib::clone!(
+        #[strong] ctx,
+        #[weak] background,
+        #[weak] fix,
+        #[weak] last_run,
+        move || {
+            let wanted = schedule::wanted(&ctx.state.borrow());
+            let status = schedule::status();
+            background.set_subtitle(&status.summary(wanted));
+            let problem = status.problem(wanted).is_some();
+            fix.set_visible(problem);
+            if problem {
+                background.add_css_class("warning");
+            } else {
+                background.remove_css_class("warning");
+            }
+            // What it printed: what it installed, or what went wrong.
+            match status.last_run() {
+                Some((how, output)) => {
+                    let lines: Vec<&str> = std::iter::once(how.as_str()).chain(output.iter().map(String::as_str)).collect();
+                    last_run.set_subtitle(&lines.join("\n"));
+                    last_run.set_visible(true);
+                }
+                None => last_run.set_visible(false),
+            }
+        }
+    ));
+    fix.connect_clicked(glib::clone!(
+        #[strong] ctx,
+        #[strong] refresh,
+        move |_| {
+            if let Err(why) = schedule::sync(schedule::wanted(&ctx.state.borrow())) {
+                ctx.toast(&why);
+            }
+            refresh();
+        }
+    ));
+    refresh();
+    (background, last_run, refresh)
 }
