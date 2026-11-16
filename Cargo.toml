@@ -16,3 +16,7 @@ quick-xml = "0.42.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 soup3 = "0.9"
+
+[profile.release]
+# Smaller to download. (Panics still say where in the code they happened.)
+strip = true

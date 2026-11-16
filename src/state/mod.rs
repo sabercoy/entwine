@@ -46,6 +46,9 @@ pub struct State {
     /// Icon size in the Library's grid (and on an app's page), in pixels.
     /// Changed by zooming.
     pub grid_icon_size: u32,
+    /// Keep a link to Entwine in `~/.local/bin`, so `entwine` can be typed
+    /// in a terminal (see `on_path`).
+    pub add_to_path: bool,
     pub executables: Vec<Executable>,
 }
 
@@ -209,6 +212,7 @@ impl Default for State {
             make_executable: true,
             library_layout: LibraryLayout::default(),
             grid_icon_size: DEFAULT_GRID_ICON_SIZE,
+            add_to_path: false,
             executables: Vec::new(),
         }
     }

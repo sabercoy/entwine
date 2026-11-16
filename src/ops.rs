@@ -868,6 +868,7 @@ pub enum Setting {
     DropAction(DropAction),
     MakeExecutable(bool),
     LibraryLayout(LibraryLayout),
+    AddToPath(bool),
     // An app's only.
     Executable(bool),
     RunIn(RunIn),
@@ -886,6 +887,7 @@ impl Setting {
             Setting::DropAction(_) => "what's done with a file when it's added",
             Setting::MakeExecutable(_) => "whether new apps are made executable",
             Setting::LibraryLayout(_) => "how the Library shows apps",
+            Setting::AddToPath(_) => "Add to PATH",
             Setting::Executable(_) => "whether its files may run as programs",
             Setting::RunIn(_) => "folder it runs in",
             Setting::LaunchOptions(_) => "launch options",
@@ -896,13 +898,18 @@ impl Setting {
     }
 
     fn for_app(&self) -> bool {
-        !matches!(self, Setting::DropAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_))
+        !matches!(self, Setting::DropAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_))
     }
 
     fn for_library(&self) -> bool {
         matches!(
             self,
-            Setting::VersionLimit(Some(_)) | Setting::AutoUpdate(Some(_)) | Setting::DropAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_)
+            Setting::VersionLimit(Some(_))
+                | Setting::AutoUpdate(Some(_))
+                | Setting::DropAction(_)
+                | Setting::MakeExecutable(_)
+                | Setting::LibraryLayout(_)
+                | Setting::AddToPath(_)
         )
     }
 }
@@ -933,7 +940,7 @@ pub fn set(state: &mut State, app: Option<&str>, setting: Setting) -> Result<Don
         Setting::LaunchOptions(options) => format!("{what} are now: {options}"),
         Setting::Source(Some(value)) | Setting::Pattern(Some(value)) | Setting::Homepage(Some(value)) => format!("{what} is now {value}"),
         Setting::Source(None) | Setting::Pattern(None) | Setting::Homepage(None) => format!("{name} has no {} now", setting.name()),
-        Setting::DropAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) => unreachable!("not an app's"),
+        Setting::DropAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     });
     // Checked before anything changes.
     match &setting {
@@ -963,7 +970,7 @@ pub fn set(state: &mut State, app: Option<&str>, setting: Setting) -> Result<Don
         Setting::Source(url) => exe.source_url = url.map(|url| inspect::github_repo(&url).unwrap_or(url)),
         Setting::Pattern(pattern) => exe.asset_pattern = pattern,
         Setting::Homepage(url) => exe.homepage_url = url,
-        Setting::DropAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) => unreachable!("not an app's"),
+        Setting::DropAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     }
     let auto_update = matches!(setting_kind, SettingKind::AutoUpdate);
     Ok(scheduled(done.saved(state), state, auto_update))
@@ -972,6 +979,7 @@ pub fn set(state: &mut State, app: Option<&str>, setting: Setting) -> Result<Don
 /// Which setting it was, once it's been used up.
 enum SettingKind {
     AutoUpdate,
+    AddToPath,
     Other,
 }
 
@@ -979,6 +987,7 @@ impl SettingKind {
     fn of(setting: &Setting) -> SettingKind {
         match setting {
             Setting::AutoUpdate(_) => SettingKind::AutoUpdate,
+            Setting::AddToPath(_) => SettingKind::AddToPath,
             _ => SettingKind::Other,
         }
     }
@@ -1024,6 +1033,8 @@ fn set_library(state: &mut State, setting: Setting) -> Result<Done, String> {
         Setting::MakeExecutable(false) => "New apps are no longer made executable".into(),
         Setting::LibraryLayout(LibraryLayout::List) => "The Library now shows apps as a list".into(),
         Setting::LibraryLayout(LibraryLayout::Grid) => "The Library now shows apps as a grid".into(),
+        Setting::AddToPath(true) => "Add to PATH is on".into(),
+        Setting::AddToPath(false) => "Add to PATH is off".into(),
         _ => unreachable!("checked by `for_library`"),
     };
     match setting {
@@ -1032,10 +1043,20 @@ fn set_library(state: &mut State, setting: Setting) -> Result<Done, String> {
         Setting::DropAction(action) => state.drop_action = action,
         Setting::MakeExecutable(on) => state.make_executable = on,
         Setting::LibraryLayout(layout) => state.library_layout = layout,
+        Setting::AddToPath(on) => state.add_to_path = on,
         _ => unreachable!("checked by `for_library`"),
     }
+    let mut done = Done::new(message).saved(state);
+    // The link in `~/.local/bin`, made or taken away to match.
+    if matches!(setting_kind, SettingKind::AddToPath) {
+        match crate::on_path::sync(state.add_to_path) {
+            Ok(Some(change)) => done.message = change,
+            Ok(None) => {}
+            Err(why) => done.problems.push(why),
+        }
+    }
     let auto_update = matches!(setting_kind, SettingKind::AutoUpdate);
-    Ok(scheduled(Done::new(message).saved(state), state, auto_update))
+    Ok(scheduled(done, state, auto_update))
 }
 
 /// What launching an app runs (see `launch::command`), and the folder

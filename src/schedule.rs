@@ -304,8 +304,9 @@ pub fn sync(wanted: bool) -> Result<Option<String>, String> {
     })
 }
 
-/// This program, for the timer to run.
-fn this_program() -> Result<PathBuf, String> {
+/// This program, for the timer to run (and the link in `~/.local/bin` to
+/// point at: see `on_path`).
+pub fn this_program() -> Result<PathBuf, String> {
     let path = std::env::current_exe().map_err(|e| format!("Couldn't tell where Entwine is: {e}"))?;
     if path.exists() {
         return Ok(path);

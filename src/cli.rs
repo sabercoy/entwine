@@ -146,7 +146,8 @@ enum Command {
     },
     /// Compare the library folder with the library: report missing files,
     /// and files in the folder that aren't in the library. Also sets up the
-    /// timer that updates apps in the background again, if it's stopped
+    /// timer that updates apps in the background again, if it's stopped,
+    /// and Add to PATH's link, if it's gone
     Rescan {
         /// Add the files that aren't in the library, where they are
         #[arg(long)]
@@ -166,6 +167,8 @@ The library's settings (entwine set SETTING VALUE):
   when-added       copy or move: what's done with a file added to the library
   make-executable  yes or no: whether new apps' files may run as programs
   layout           list or grid: how the Library shows apps
+  add-to-path      yes or no: whether entwine can be typed in a terminal, from
+                   any folder (it's linked to from ~/.local/bin)
 
 An app's options (entwine set APP SETTING VALUE):
   version-limit    a number, none, or default (the library's)
@@ -177,14 +180,14 @@ An app's options (entwine set APP SETTING VALUE):
   pattern          which of a release's files is its, with * for the version (none for none)
   homepage         a link (none for none)";
 
-/// Check the arguments in the process they were typed into, before they're
-/// handed on. Returns the arguments to hand on, or the exit status if
-/// there's nothing more to do (help was printed, say).
 /// Whether a command line is a command, not just opening the window.
 pub fn has_command(args: &[String]) -> bool {
     Cli::try_parse_from(args).is_ok_and(|cli| cli.command.is_some())
 }
 
+/// Check the arguments in the process they were typed into, before they're
+/// handed on. Returns the arguments to hand on, or the exit status if
+/// there's nothing more to do (help was printed, say).
 pub fn prepare() -> Result<Vec<String>, glib::ExitCode> {
     let args: Vec<OsString> = std::env::args_os().collect();
     // Prints help, the version, or what's wrong, and exits.
@@ -334,6 +337,12 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
                 Ok(None) => {}
                 // (Nothing more to say, but that.)
                 Err(why) => done.get_or_insert_with(|| ops::Done { message: String::new(), problems: Vec::new() }).problems.push(format!("Couldn't set up updating in the background: {why}")),
+            }
+            // And the link in ~/.local/bin, if it's wanted.
+            match crate::on_path::sync(state.add_to_path) {
+                Ok(Some(change)) => out.out(&change),
+                Ok(None) => {}
+                Err(why) => done.get_or_insert_with(|| ops::Done { message: String::new(), problems: Vec::new() }).problems.push(format!("Add to PATH isn't working: {why}")),
             }
             Ok(done)
         }
@@ -663,6 +672,7 @@ fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setti
             _ => return Err(wrong("copy or move")),
         }),
         "make-executable" => Setting::MakeExecutable(yes_no()?),
+        "add-to-path" => Setting::AddToPath(yes_no()?),
         "layout" => Setting::LibraryLayout(match value {
             "list" => LibraryLayout::List,
             "grid" => LibraryLayout::Grid,
@@ -703,6 +713,17 @@ fn background(state: &State) -> String {
     lines.join("\n")
 }
 
+/// Add to PATH: whether `entwine` can be typed in a terminal, and if not,
+/// why not.
+fn terminal(state: &State) -> String {
+    let status = crate::on_path::status();
+    let mut lines = vec![format!("  {}", status.summary(state.add_to_path))];
+    if status.fixable(state.add_to_path) {
+        lines.push("  Fix it with: entwine rescan (or by opening Entwine)".into());
+    }
+    lines.join("\n")
+}
+
 /// The library's settings, or (`app`) an app's details and options.
 fn show(state: &State, app: Option<&str>) -> String {
     let home = |path: &std::path::Path| crate::widgets::home_relative(path);
@@ -716,6 +737,8 @@ fn show(state: &State, app: Option<&str>) -> String {
             format!("when-added:       {:?}", state.drop_action).to_lowercase(),
             format!("make-executable:  {}", if state.make_executable { "yes" } else { "no" }),
             format!("layout:           {:?}", state.library_layout).to_lowercase(),
+            format!("add-to-path:      {}", if state.add_to_path { "yes" } else { "no" }),
+            terminal(state),
             background(state),
         ]
         .join("\n");

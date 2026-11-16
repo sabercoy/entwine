@@ -8,7 +8,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::{Ctx, ops, schedule};
+use crate::{Ctx, on_path, ops, schedule};
 use crate::widgets::{combo_row, home_relative, version_limit_rows};
 use crate::state::{DropAction, LibraryLayout, UpdateStrategy, VersionLimit};
 
@@ -17,6 +17,7 @@ pub fn show(ctx: &Ctx) {
     page.add(&library_group(ctx));
     page.add(&versions_group(ctx));
     page.add(&updates_group(ctx));
+    page.add(&command_line_group(ctx));
 
     let dialog = adw::PreferencesDialog::builder().title("Preferences").build();
     dialog.add(&page);
@@ -143,6 +144,59 @@ fn updates_group(ctx: &Ctx) -> adw::PreferencesGroup {
     ));
     group.add(&background);
     group.add(&last_run);
+    group
+}
+
+fn command_line_group(ctx: &Ctx) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder()
+        .title("Command Line")
+        .description("Entwine can also be used from a terminal: entwine --help says how")
+        .build();
+    let add = adw::SwitchRow::builder()
+        .title("Add to PATH")
+        .subtitle("So entwine can be typed in a terminal, from any folder, without its full path")
+        .active(ctx.state.borrow().add_to_path)
+        .build();
+    let link = adw::ActionRow::builder().title("Link").use_markup(false).build();
+    let fix = gtk::Button::builder()
+        .label("Fix")
+        .valign(gtk::Align::Center)
+        .tooltip_text("Make the link again, to this copy of Entwine")
+        .build();
+    link.add_suffix(&fix);
+    let refresh: Rc<dyn Fn()> = Rc::new(glib::clone!(
+        #[strong] ctx,
+        #[weak] link,
+        #[weak] fix,
+        move || {
+            let wanted = ctx.state.borrow().add_to_path;
+            let status = on_path::status();
+            link.set_subtitle(&status.summary(wanted));
+            // Nothing to say while it's off, and nothing's left behind.
+            let problem = status.problem(wanted).is_some();
+            link.set_visible(wanted || problem);
+            fix.set_visible(status.fixable(wanted));
+            if problem {
+                link.add_css_class("warning");
+            } else {
+                link.remove_css_class("warning");
+            }
+        }
+    ));
+    add.connect_active_notify(glib::clone!(#[strong] ctx, #[strong] refresh, move |row| {
+        let result = ops::set(&mut ctx.state.borrow_mut(), None, ops::Setting::AddToPath(row.is_active()));
+        ctx.report(result);
+        refresh();
+    }));
+    fix.connect_clicked(glib::clone!(#[strong] ctx, #[strong] refresh, move |_| {
+        if let Err(why) = on_path::sync(ctx.state.borrow().add_to_path) {
+            ctx.toast(&why);
+        }
+        refresh();
+    }));
+    refresh();
+    group.add(&add);
+    group.add(&link);
     group
 }
 

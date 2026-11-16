@@ -10,6 +10,7 @@ mod files;
 mod inspect;
 mod launch;
 mod moving;
+mod on_path;
 mod library;
 mod ops;
 mod preferences;
@@ -442,5 +443,12 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
         Ok(Some(change)) => ctx.toast(&change),
         Ok(None) => {}
         Err(why) => ctx.toast(&format!("Couldn't set up updating in the background: {why}")),
+    }
+    // And the link that lets `entwine` be typed in a terminal, if it's wanted.
+    match on_path::sync(ctx.state.borrow().add_to_path) {
+        Ok(Some(change)) => ctx.toast(&change),
+        Ok(None) => {}
+        // (Too long for a toast, which shows one line: Preferences say it all.)
+        Err(_) => ctx.toast("Add to PATH isn't working: Preferences say why"),
     }
 }
