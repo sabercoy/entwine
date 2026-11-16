@@ -306,14 +306,6 @@ pub fn sync(wanted: bool) -> Result<Option<String>, String> {
 
 /// This program, for the timer to run.
 fn this_program() -> Result<PathBuf, String> {
-    // Run from an AppImage, this program is inside its mount, which is gone
-    // once Entwine closes: the AppImage's runtime says where the file is.
-    if let Some(appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from)
-        && appimage.is_absolute()
-        && appimage.is_file()
-    {
-        return Ok(appimage);
-    }
     let path = std::env::current_exe().map_err(|e| format!("Couldn't tell where Entwine is: {e}"))?;
     if path.exists() {
         return Ok(path);
@@ -381,7 +373,7 @@ mod tests {
 
     #[test]
     fn the_program_is_read_back_from_the_service() {
-        for path in ["/opt/My Apps/entwine", "/odd/100%/en\\twine", "/q/\"quoted\"/Entwine.AppImage"] {
+        for path in ["/opt/My Apps/entwine", "/odd/100%/en\\twine", "/q/\"quoted\"/entwine"] {
             assert_eq!(program_in(&service(Path::new(path))), Some(PathBuf::from(path)), "{path}");
         }
         assert_eq!(program_in("[Service]\nExecStart=entwine\n"), None);
@@ -400,8 +392,8 @@ mod tests {
         assert_eq!(fine.summary(true), "On, every hour");
         assert!(fine.problem(false).unwrap().contains("still set up"));
 
-        let gone = running("/nowhere/Entwine.AppImage");
-        assert!(gone.problem(true).unwrap().contains("/nowhere/Entwine.AppImage"));
+        let gone = running("/nowhere/entwine");
+        assert!(gone.problem(true).unwrap().contains("/nowhere/entwine"));
         let mut stopped = running(this.to_str().unwrap());
         stopped.systemd.as_mut().unwrap().running = false;
         assert_eq!(stopped.summary(true), "Not working: it's stopped in systemd");
