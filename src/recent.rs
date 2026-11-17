@@ -17,7 +17,7 @@ use crate::adding::Addition;
 use crate::files::Item;
 use crate::inspect::Inspection;
 use crate::recipe::Recipe;
-use crate::state::{DropAction, Outcome, Plan, Target};
+use crate::state::{AddAction, Outcome, Plan, Target};
 use crate::widgets::file_icon;
 use crate::{Ctx, add_form, files, ops, releases};
 
@@ -103,7 +103,7 @@ fn queue(ctx: &Ctx, path: &Path, target: Target, on_done: Option<OnDone>, recipe
     };
     // Downloaded for a recipe: named as it says, versioned like its release.
     if let Some(recipe) = &recipe {
-        info.meta.name = recipe.display_name.clone().or(info.meta.name.take());
+        info.meta.name = recipe.name.clone().or(info.meta.name.take());
         info.meta.version = recipe.release.as_ref().map(|release| release.version.clone()).or(info.meta.version.take());
     }
 
@@ -124,9 +124,9 @@ pub fn add_recipe(ctx: &Ctx, mut recipe: Recipe) {
         row.set_subtitle(&format!("{}\n{status}", recipe.source_url));
     });
     // Already in the library (from the same repository): nothing to download.
-    let existing = ctx.state.borrow().executables.iter().find(|exe| {
-        exe.source_url.as_deref().and_then(crate::inspect::github_repo).as_deref() == Some(recipe.source_url.as_str())
-    }).map(|exe| exe.display_name.clone());
+    let existing = ctx.state.borrow().apps.iter().find(|app| {
+        app.source_url.as_deref().and_then(crate::inspect::github_repo).as_deref() == Some(recipe.source_url.as_str())
+    }).map(|app| app.name.clone());
     if let Some(existing) = existing {
         let problem = format!("It's already in the library, as {existing}");
         status(&format!("Not added: {problem}"));
@@ -369,17 +369,17 @@ fn show_next(ctx: &Ctx) {
                             plan.entry.versions[0].sha256 = release.sha256.clone();
                             plan.entry.versions[0].asset_id = Some(release.asset_id);
                         }
-                        let name = plan.entry.display_name.clone();
+                        let name = plan.entry.name.clone();
                         let last = RefCell::new(String::new());
                         let status = |status: &str| {
                             row.set_status(status);
                             last.replace(status.to_string());
                         };
                         let outcome = install(&ctx, &info, plan, &items, action, status).await;
-                        if outcome.is_some() && action == DropAction::Move {
+                        if outcome.is_some() && action == AddAction::Move {
                             addition.tidy_up();
                         }
-                        if let Some(Outcome::NewExecutable | Outcome::Active | Outcome::NotActive { .. }) = outcome
+                        if let Some(Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. }) = outcome
                             && let Some(icon) = icon
                         {
                             save_chosen_icon(&ctx, &name, &icon);
@@ -435,8 +435,8 @@ fn offer_add(ctx: &Ctx, dropped: &Dropped) {
 /// it, the program included) into the library, and record it there (see
 /// `ops::install`). `status` hears how it's going and how it ended.
 /// Returns the outcome, or `None` if the files couldn't be copied or moved.
-pub async fn install(ctx: &Ctx, info: &Inspection, plan: Plan, items: &[Item], action: DropAction, status: impl Fn(&str)) -> Option<Outcome> {
-    let name = plan.entry.display_name.clone();
+pub async fn install(ctx: &Ctx, info: &Inspection, plan: Plan, items: &[Item], action: AddAction, status: impl Fn(&str)) -> Option<Outcome> {
+    let name = plan.entry.name.clone();
     let version = plan.version().version_name.clone();
     let result = ops::install(&ctx.store(), info, plan, items, action, &status).await;
     let (outcome, done) = match result {
@@ -456,7 +456,7 @@ pub async fn install(ctx: &Ctx, info: &Inspection, plan: Plan, items: &[Item], a
         Outcome::BelongsTo { .. } | Outcome::DifferentApp { .. } | Outcome::DifferentType { .. } | Outcome::AppGone => {
             ctx.toast(&add_form::refusal_text(&outcome, &name, &version));
         }
-        Outcome::NewExecutable | Outcome::Active | Outcome::AlreadyKnown => {}
+        Outcome::NewApp | Outcome::Active | Outcome::AlreadyKnown => {}
     }
     status(&done.message);
     ctx.report(Ok(done));

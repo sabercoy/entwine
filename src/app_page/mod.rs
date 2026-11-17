@@ -10,7 +10,7 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::library::{app_icon, grid_icon_size, summary};
-use crate::state::{Executable, Outcome, RunIn, State, Target};
+use crate::state::{App, Outcome, RunIn, State, Target};
 use crate::widgets::{self, IconEditor, choose_icon_image};
 use crate::{Ctx, files, ops, recent};
 
@@ -18,7 +18,7 @@ pub use updates::Updates;
 use updates::updates_group;
 use versions::{version_limit_rows, versions_group};
 
-/// Open an executable's page on top of the main view (with a back button).
+/// Open an app's page on top of the main view (with a back button).
 pub fn open_app(ctx: &Ctx, name: &str) {
     let toolbar = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
@@ -88,7 +88,7 @@ fn take_versions(
                 #[strong] reload,
                 move |outcome, status| {
                     // Other outcomes have had a toast of their own already.
-                    if matches!(outcome, None | Some(Outcome::NewExecutable | Outcome::Active)) {
+                    if matches!(outcome, None | Some(Outcome::NewApp | Outcome::Active)) {
                         ctx.toast(status);
                     }
                     reload();
@@ -155,7 +155,7 @@ fn rebuild_later(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
     ));
 }
 
-/// Build (or rebuild) the contents of an executable's page.
+/// Build (or rebuild) the contents of an app's page.
 fn fill_app_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
     // Called after every change, to show it.
     let reload: Rc<dyn Fn()> = Rc::new(glib::clone!(
@@ -166,30 +166,30 @@ fn fill_app_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
     ));
 
     let state = ctx.state.borrow();
-    let Some(exe) = state.app(name) else { return };
+    let Some(app) = state.app(name) else { return };
     let page = adw::PreferencesPage::new();
 
     // Big icon and name at the top.
     let hero = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
-    hero.append(&icon_editor(ctx, &state, exe, &reload));
+    hero.append(&icon_editor(ctx, &state, app, &reload));
     hero.append(&gtk::Label::builder().label(name).css_classes(["title-1"]).wrap(true).build());
-    hero.append(&gtk::Label::builder().label(summary(exe)).css_classes(["dim-label"]).wrap(true).build());
-    hero.append(&launch_button(ctx, &state, exe));
+    hero.append(&gtk::Label::builder().label(summary(app)).css_classes(["dim-label"]).wrap(true).build());
+    hero.append(&launch_button(ctx, &state, app));
     let hero_group = adw::PreferencesGroup::new();
     hero_group.add(&hero);
     page.add(&hero_group);
-    page.add(&general_group(ctx, exe, toolbar));
+    page.add(&general_group(ctx, app, toolbar));
 
     // Each override of a Preferences setting is in the group of the same
     // name there: Version limit in Versions, Auto update in Updates.
-    let (updates, refresh_updates) = updates_group(ctx, &state, exe, &reload);
-    let versions = versions_group(ctx, exe, &reload, false);
-    let (limit, keep) = version_limit_rows(ctx, &state, exe, &refresh_updates);
+    let (updates, refresh_updates) = updates_group(ctx, &state, app, &reload);
+    let versions = versions_group(ctx, app, &reload, false);
+    let (limit, keep) = version_limit_rows(ctx, &state, app, &refresh_updates);
     versions.add(&limit);
     versions.add(&keep);
     page.add(&versions);
     page.add(&updates);
-    if let Some(group) = links_group(ctx, exe) {
+    if let Some(group) = links_group(ctx, app) {
         page.add(&group);
     }
     page.add(&folder_group(ctx, name));
@@ -200,10 +200,10 @@ fn fill_app_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
 /// The app's big icon, with a pencil button on its corner for choosing a
 /// different one. Once one is chosen, the button opens a menu that can
 /// also go back to the app's own icon.
-fn icon_editor(ctx: &Ctx, state: &State, exe: &Executable, reload: &Rc<dyn Fn()>) -> gtk::Overlay {
+fn icon_editor(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn Fn()>) -> gtk::Overlay {
     // The same size as in the Library's grid.
-    let icon = app_icon(state, exe, grid_icon_size(state));
-    let Some(app_folder) = state.app_folder(&exe.display_name) else {
+    let icon = app_icon(state, app, grid_icon_size(state));
+    let Some(app_folder) = state.app_folder(&app.name) else {
         return gtk::Overlay::builder().child(&icon).halign(gtk::Align::Center).build();
     };
     let editor = IconEditor::new(&icon, files::find_icon(&app_folder).is_some());
@@ -249,20 +249,20 @@ fn icon_editor(ctx: &Ctx, state: &State, exe: &Executable, reload: &Rc<dyn Fn()>
 
 /// "Launch": runs the active version. Disabled, with the reason as its
 /// tooltip, when there's nothing to run.
-fn launch_button(ctx: &Ctx, state: &State, exe: &Executable) -> gtk::Button {
+fn launch_button(ctx: &Ctx, state: &State, app: &App) -> gtk::Button {
     let button = gtk::Button::builder()
         .label("Launch")
         .halign(gtk::Align::Center)
         .margin_top(12)
         .css_classes(["pill", "suggested-action"])
         .build();
-    if let Err(why) = ops::launch_command(state, exe, &[]) {
+    if let Err(why) = ops::launch_command(state, app, &[]) {
         button.set_sensitive(false);
         button.set_tooltip_text(Some(&why));
         return button;
     }
-    button.set_tooltip_text(Some(&format!("Run {}", exe.active().map_or("", |v| v.version_name.as_str()))));
-    let name = exe.display_name.clone();
+    button.set_tooltip_text(Some(&format!("Run {}", app.active().map_or("", |v| v.version_name.as_str()))));
+    let name = app.name.clone();
     button.connect_clicked(glib::clone!(#[strong] ctx, move |_| {
         let quit_early = glib::clone!(#[strong] ctx, move |why: String| ctx.toast(&why));
         match ops::launch(&ctx.store(), &name, &[], quit_early) {
@@ -275,9 +275,9 @@ fn launch_button(ctx: &Ctx, state: &State, exe: &Executable) -> gtk::Button {
 
 /// The app's name and whether it may run: things about the app itself,
 /// with no counterpart in Preferences.
-fn general_group(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw::PreferencesGroup {
+fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder().title("General").build();
-    let name = exe.display_name.clone();
+    let name = app.name.clone();
 
     // Editing the name shows a ✓ button; pressing it (or Enter) renames.
     let name_row = adw::EntryRow::builder().title("Name").text(&name).show_apply_button(true).build();
@@ -300,12 +300,12 @@ fn general_group(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw
         }
     ));
     group.add(&name_row);
-    group.add(&location_row(ctx, exe, toolbar));
+    group.add(&location_row(ctx, app, toolbar));
 
     let executable = adw::SwitchRow::builder()
         .title("Executable")
         .subtitle("Allow this app's files to run as programs")
-        .active(exe.executable)
+        .active(app.executable)
         .build();
     executable.connect_active_notify(glib::clone!(
         #[strong] ctx,
@@ -317,7 +317,7 @@ fn general_group(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw
     ));
     group.add(&executable);
 
-    let current = RunIn::ALL.iter().position(|r| *r == exe.run_in).unwrap_or(0);
+    let current = RunIn::ALL.iter().position(|r| *r == app.run_in).unwrap_or(0);
     let run_in = widgets::combo_row("Run in", &RunIn::ALL.map(RunIn::label), current, glib::clone!(
         #[strong] ctx,
         #[strong] name,
@@ -336,11 +336,11 @@ fn general_group(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw
     // Like the name: saved with the ✓ button (or Enter), once it's right.
     let launch_options = adw::EntryRow::builder()
         .title("Launch options")
-        .text(&exe.launch_options)
+        .text(&app.launch_options)
         .show_apply_button(true)
         .build();
     // (Checked from the start too: `entwine.json` may have been edited by hand.)
-    widgets::mark(&launch_options, crate::launch::check(&exe.launch_options).is_ok());
+    widgets::mark(&launch_options, crate::launch::check(&app.launch_options).is_ok());
     launch_options.connect_changed(|row| widgets::mark(row, crate::launch::check(&row.text()).is_ok()));
     launch_options.connect_apply(glib::clone!(
         #[strong] ctx,
@@ -362,13 +362,13 @@ fn general_group(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw
 
 /// Where the app's folder is: in the library folder, or a folder of its
 /// own (another drive, say), with buttons to move it.
-fn location_row(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw::ActionRow {
+fn location_row(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::ActionRow {
     let state = ctx.state.borrow();
-    let name = exe.display_name.clone();
-    let own = exe.overridable.install_location.as_deref();
+    let name = app.name.clone();
+    let own = app.overrides.library_location.as_deref();
     let subtitle = match own {
         Some(location) => widgets::home_relative(location),
-        None => format!("Library folder ({})", widgets::home_relative(&state.overridable.install_location)),
+        None => format!("Library folder ({})", widgets::home_relative(&state.defaults.library_location)),
     };
     let row = adw::ActionRow::builder().title("Location").subtitle(subtitle).use_markup(false).build();
     let problem = state.location_problem(&name);
@@ -404,8 +404,8 @@ fn location_row(ctx: &Ctx, exe: &Executable, toolbar: &adw::ToolbarView) -> adw:
 }
 
 /// Links to where the app comes from, if we know.
-fn links_group(ctx: &Ctx, exe: &Executable) -> Option<adw::PreferencesGroup> {
-    let links = [("Source", &exe.source_url), ("Homepage", &exe.homepage_url)];
+fn links_group(ctx: &Ctx, app: &App) -> Option<adw::PreferencesGroup> {
+    let links = [("Source", &app.source_url), ("Homepage", &app.homepage_url)];
     if links.iter().all(|(_, url)| url.is_none()) {
         return None;
     }

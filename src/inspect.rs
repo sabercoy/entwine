@@ -74,7 +74,7 @@ impl Kind {
     }
 }
 
-/// Everything we could find out about an executable. Every field is optional
+/// Everything we could find out about a program. Every field is optional
 /// because every source of information is.
 #[derive(Debug, Default)]
 pub struct Metadata {
@@ -231,12 +231,6 @@ pub fn github_repo(url: &str) -> Option<String> {
     Some(format!("https://github.com/{owner}/{repo}"))
 }
 
-/// `https://github.com/owner/repo` -> `https://github.com/owner.png` (their avatar).
-pub fn github_avatar(url: &str) -> Option<String> {
-    let repo = github_repo(url)?;
-    let owner = repo.trim_start_matches("https://github.com/").split('/').next()?;
-    Some(format!("https://github.com/{owner}.png"))
-}
 
 #[cfg(test)]
 mod tests {
@@ -255,7 +249,6 @@ mod tests {
     fn github_urls() {
         assert_eq!(github_repo("https://github.com/storytold/photocraft/issues").as_deref(), Some("https://github.com/storytold/photocraft"));
         assert_eq!(github_repo("https://example.com/x/y"), None);
-        assert_eq!(github_avatar("https://github.com/storytold/photocraft").as_deref(), Some("https://github.com/storytold.png"));
     }
 
     #[test]

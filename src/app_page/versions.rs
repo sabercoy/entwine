@@ -5,7 +5,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::state::{Executable, State, VersionLimit};
+use crate::state::{App, State, VersionLimit};
 use crate::{Ctx, ops, widgets};
 
 /// How many of the newest versions the app's page shows. The rest are on
@@ -16,7 +16,7 @@ const VERSIONS_SHOWN: usize = 3;
 /// button to pin it and a button to remove it. With `all` false (on the
 /// app's page), only the newest few and the pinned one, then a row that
 /// opens the rest. (The app's page then adds its Version limit rows.)
-pub(super) fn versions_group(ctx: &Ctx, exe: &Executable, reload: &Rc<dyn Fn()>, all: bool) -> adw::PreferencesGroup {
+pub(super) fn versions_group(ctx: &Ctx, app: &App, reload: &Rc<dyn Fn()>, all: bool) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Versions")
         .description("The pinned version is the one that runs; with none pinned, the latest does.")
@@ -24,9 +24,9 @@ pub(super) fn versions_group(ctx: &Ctx, exe: &Executable, reload: &Rc<dyn Fn()>,
 
     // Hiding just one version would save no room: the row that opens it
     // takes as much as the version's own.
-    let show_all = all || exe.versions.len() <= VERSIONS_SHOWN + 1;
-    let is_pinned = |v: &crate::state::Version| exe.pinned_version.as_deref() == Some(v.version_name.as_str());
-    let shown: Vec<_> = exe
+    let show_all = all || app.versions.len() <= VERSIONS_SHOWN + 1;
+    let is_pinned = |v: &crate::state::Version| app.pinned_version.as_deref() == Some(v.version_name.as_str());
+    let shown: Vec<_> = app
         .versions
         .iter()
         .rev()
@@ -34,14 +34,14 @@ pub(super) fn versions_group(ctx: &Ctx, exe: &Executable, reload: &Rc<dyn Fn()>,
         .filter(|(i, v)| show_all || *i < VERSIONS_SHOWN || is_pinned(v))
         .map(|(_, v)| v)
         .collect();
-    let hidden = exe.versions.len() - shown.len();
-    let active = exe.active().map(|v| v.version_name.as_str());
-    let name = exe.display_name.clone();
+    let hidden = app.versions.len() - shown.len();
+    let active = app.active().map(|v| v.version_name.as_str());
+    let name = app.name.clone();
 
     // Radio buttons: check buttons that share a group, so only one is on.
     // The first one unpins.
     let latest_radio = gtk::CheckButton::builder()
-        .active(exe.pinned_version.is_none())
+        .active(app.pinned_version.is_none())
         .valign(gtk::Align::Center)
         .build();
     let latest = adw::ActionRow::builder()
@@ -65,7 +65,7 @@ pub(super) fn versions_group(ctx: &Ctx, exe: &Executable, reload: &Rc<dyn Fn()>,
     group.add(&latest);
 
     // The last version that isn't missing can't be removed: that's removing the app.
-    let only_one = exe.versions.iter().filter(|v| !v.missing).count() == 1;
+    let only_one = app.versions.iter().filter(|v| !v.missing).count() == 1;
     for version in shown {
         let pinned = is_pinned(version);
         let added = version.added.split('T').next().unwrap_or_default();
@@ -96,7 +96,7 @@ pub(super) fn versions_group(ctx: &Ctx, exe: &Executable, reload: &Rc<dyn Fn()>,
         radio.set_group(Some(&latest_radio));
         row.add_prefix(&radio);
         row.set_activatable_widget(Some(&radio));
-        let (name, version_name) = (exe.display_name.clone(), version.version_name.clone());
+        let (name, version_name) = (app.name.clone(), version.version_name.clone());
         radio.connect_toggled(glib::clone!(
             #[strong] ctx,
             #[strong] reload,
@@ -123,7 +123,7 @@ pub(super) fn versions_group(ctx: &Ctx, exe: &Executable, reload: &Rc<dyn Fn()>,
         } else if pinned {
             remove.set_tooltip_text(Some("Move to Trash and unpin, so the latest version runs"));
         }
-        let (name, version_name) = (exe.display_name.clone(), version.version_name.clone());
+        let (name, version_name) = (app.name.clone(), version.version_name.clone());
         remove.connect_clicked(glib::clone!(
             #[strong] ctx,
             #[strong] reload,
@@ -145,7 +145,7 @@ pub(super) fn versions_group(ctx: &Ctx, exe: &Executable, reload: &Rc<dyn Fn()>,
             .activatable(true)
             .build();
         more.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-        let name = exe.display_name.clone();
+        let name = app.name.clone();
         more.connect_activated(glib::clone!(#[strong] ctx, #[strong] reload, move |_| open_versions(&ctx, &name, &reload)));
         group.add(&more);
     }
@@ -199,24 +199,24 @@ fn fill_versions_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView, app_rel
     ));
     let state = ctx.state.borrow();
     // Gone (its last version was removed): `app_reload` goes back to the library.
-    let Some(exe) = state.app(name) else { return };
+    let Some(app) = state.app(name) else { return };
     let page = adw::PreferencesPage::new();
-    page.add(&versions_group(ctx, exe, &reload, true));
+    page.add(&versions_group(ctx, app, &reload, true));
     toolbar.set_content(Some(&page));
 }
 
 /// This app's own version limit (see `widgets::version_limit_rows`).
-pub(super) fn version_limit_rows(ctx: &Ctx, state: &State, exe: &Executable, refresh_updates: &Rc<dyn Fn()>) -> (adw::ComboRow, adw::SpinRow) {
-    let name = exe.display_name.clone();
-    let own = exe.overridable.version_limit;
-    let count = exe.versions.len().max(1) as u32;
+pub(super) fn version_limit_rows(ctx: &Ctx, state: &State, app: &App, refresh_updates: &Rc<dyn Fn()>) -> (adw::ComboRow, adw::SpinRow) {
+    let name = app.name.clone();
+    let own = app.overrides.version_limit;
+    let count = app.versions.len().max(1) as u32;
     // The number before one is first chosen: the default limit, if it is
     // one, but never below what the app already has (that would be refused).
-    let start = match own.unwrap_or(state.overridable.version_limit) {
+    let start = match own.unwrap_or(state.defaults.version_limit) {
         VersionLimit::Keep(n) => n.max(count),
         VersionLimit::Unlimited => count.max(3),
     };
-    let default = Some(state.overridable.version_limit);
+    let default = Some(state.defaults.version_limit);
     widgets::version_limit_rows(default, own, start, glib::clone!(
         #[strong] ctx,
         #[strong] refresh_updates,
@@ -225,7 +225,7 @@ pub(super) fn version_limit_rows(ctx: &Ctx, state: &State, exe: &Executable, ref
             // has to choose which ones to remove.
             let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::VersionLimit(wanted));
             if !ctx.report(result) {
-                return Err(ctx.state.borrow().app(&name).map_or(1, |exe| exe.versions.len() as u32));
+                return Err(ctx.state.borrow().app(&name).map_or(1, |app| app.versions.len() as u32));
             }
             // The limit decides whether updates have room.
             refresh_updates();

@@ -16,7 +16,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use soup::prelude::*;
 
-use crate::state::Executable;
+use crate::state::App;
 use crate::version;
 
 /// The latest release's file for an app.
@@ -57,15 +57,15 @@ pub struct Source {
 
 impl Source {
     /// `Err`: why this app's releases can't be checked.
-    pub fn of(exe: &Executable) -> Result<Source, &'static str> {
-        let url = exe.source_url.as_deref().ok_or("It doesn't say where its releases are published")?;
+    pub fn of(app: &App) -> Result<Source, &'static str> {
+        let url = app.source_url.as_deref().ok_or("It doesn't say where its releases are published")?;
         let repo = crate::inspect::github_repo(url).ok_or("Only apps released on GitHub can be checked")?;
-        let newest = exe.versions.last().ok_or("It has no versions")?;
+        let newest = app.versions.last().ok_or("It has no versions")?;
         // A release is one file; this app's versions are folders of them.
         if newest.file_name.contains('/') {
             return Err("Apps added as a folder can't be updated from releases yet");
         }
-        let pattern = match &exe.asset_pattern {
+        let pattern = match &app.asset_pattern {
             Some(pattern) => pattern.clone(),
             None => newest.file_name.replacen(&newest.version_name, "*", 1),
         };
@@ -151,15 +151,15 @@ fn pick(release: &serde_json::Value, pattern: Option<&str>) -> Result<Release, S
 ///
 /// Only compares the SHA-256s of installed files that have one worked out:
 /// the caller does that first (see [`needs_hashing`]).
-pub fn decide(release: Release, exe: &Executable) -> Found {
-    let same_file = exe.versions.iter().find(|v| match &release.sha256 {
+pub fn decide(release: Release, app: &App) -> Found {
+    let same_file = app.versions.iter().find(|v| match &release.sha256 {
         Some(sha256) => v.sha256.as_ref() == Some(sha256),
         None => v.asset_id == Some(release.asset_id),
     });
     if let Some(v) = same_file {
         return Found::UpToDate(v.version_name.clone());
     }
-    let same_or_newer = exe
+    let same_or_newer = app
         .versions
         .iter()
         .rev()
@@ -172,16 +172,16 @@ pub fn decide(release: Release, exe: &Executable) -> Found {
 
 /// Whether `decide` needs the SHA-256 of any installed file that doesn't
 /// have one yet. (Not when GitHub has none for the release's file.)
-pub fn needs_hashing(release: &Release, exe: &Executable) -> bool {
-    release.sha256.is_some() && exe.versions.iter().any(|v| v.sha256.is_none() && !v.missing)
+pub fn needs_hashing(release: &Release, app: &App) -> bool {
+    release.sha256.is_some() && app.versions.iter().any(|v| v.sha256.is_none() && !v.missing)
 }
 
 /// The version name to install a release under: its tag, unless the app
 /// already has a version by that name (a rebuilt release under the same
 /// tag), then with when it was published added, e.g.
 /// `continuous-2026-11-06-004833`.
-pub fn version_name(release: &Release, exe: &Executable) -> String {
-    if !exe.versions.iter().any(|v| v.version_name == release.version) {
+pub fn version_name(release: &Release, app: &App) -> String {
+    if !app.versions.iter().any(|v| v.version_name == release.version) {
         return release.version.clone();
     }
     let digits: String = release.published.chars().filter(char::is_ascii_digit).collect();
@@ -286,9 +286,9 @@ mod tests {
     use super::*;
 
     /// An app with these versions: `(name, sha256, asset id)`.
-    fn app(versions: &[(&str, Option<&str>, Option<u64>)]) -> Executable {
+    fn sample(versions: &[(&str, Option<&str>, Option<u64>)]) -> App {
         serde_json::from_value(serde_json::json!({
-            "displayName": "App",
+            "name": "App",
             "type": "appImage",
             "versions": versions.iter().map(|(name, sha256, asset_id)| serde_json::json!({
                 "versionName": name, "fileName": format!("App-{name}.AppImage"), "size": 1, "added": "",
@@ -355,38 +355,38 @@ mod tests {
     #[test]
     fn same_file_is_up_to_date_whatever_its_name() {
         // A dropped file, named by date, that's the same file as release 11.0.
-        let exe = app(&[("unversioned-2026-11-10-223055", Some("aaa"), None)]);
-        assert_eq!(decide(release("11.0", Some("aaa"), 5), &exe), Found::UpToDate("unversioned-2026-11-10-223055".into()));
-        assert!(matches!(decide(release("11.0", Some("bbb"), 5), &exe), Found::Newer(_)));
+        let app = sample(&[("unversioned-2026-11-10-223055", Some("aaa"), None)]);
+        assert_eq!(decide(release("11.0", Some("aaa"), 5), &app), Found::UpToDate("unversioned-2026-11-10-223055".into()));
+        assert!(matches!(decide(release("11.0", Some("bbb"), 5), &app), Found::Newer(_)));
         // Without GitHub's SHA-256, the release file's id tells.
-        let exe = app(&[("11.0", None, Some(5))]);
-        assert_eq!(decide(release("v11.0", None, 5), &exe), Found::UpToDate("11.0".into()));
+        let app = sample(&[("11.0", None, Some(5))]);
+        assert_eq!(decide(release("v11.0", None, 5), &app), Found::UpToDate("11.0".into()));
     }
 
     #[test]
     fn a_rebuilt_rolling_release_is_new() {
-        let exe = app(&[("continuous", Some("aaa"), Some(5))]);
-        assert_eq!(decide(release("continuous", Some("aaa"), 5), &exe), Found::UpToDate("continuous".into()));
+        let app = sample(&[("continuous", Some("aaa"), Some(5))]);
+        assert_eq!(decide(release("continuous", Some("aaa"), 5), &app), Found::UpToDate("continuous".into()));
         let rebuilt = release("continuous", Some("bbb"), 6);
-        assert_eq!(decide(rebuilt.clone(), &exe), Found::Newer(rebuilt.clone()));
+        assert_eq!(decide(rebuilt.clone(), &app), Found::Newer(rebuilt.clone()));
         // The name "continuous" is taken, so it goes in under when it was published.
-        assert_eq!(version_name(&rebuilt, &exe), "continuous-2026-11-06-004833");
-        assert_eq!(version_name(&release("12.0", None, 6), &exe), "12.0");
+        assert_eq!(version_name(&rebuilt, &app), "continuous-2026-11-06-004833");
+        assert_eq!(version_name(&release("12.0", None, 6), &app), "12.0");
     }
 
     #[test]
     fn versions_guard_against_downgrades_and_other_builds() {
-        let exe = app(&[("2.0", Some("aaa"), None), ("2.1-rc1", None, None)]);
+        let app = sample(&[("2.0", Some("aaa"), None), ("2.1-rc1", None, None)]);
         // Older than an installed pre-release, or another build of 2.0.
-        assert_eq!(decide(release("2.0", Some("bbb"), 5), &exe), Found::UpToDate("2.1-rc1".into()));
-        assert!(matches!(decide(release("2.1", Some("ccc"), 5), &exe), Found::Newer(_)));
+        assert_eq!(decide(release("2.0", Some("bbb"), 5), &app), Found::UpToDate("2.1-rc1".into()));
+        assert!(matches!(decide(release("2.1", Some("ccc"), 5), &app), Found::Newer(_)));
     }
 
     #[test]
     fn hashing_is_only_needed_when_github_has_a_hash() {
-        let exe = app(&[("1.0", None, None)]);
-        assert!(needs_hashing(&release("2.0", Some("aaa"), 5), &exe));
-        assert!(!needs_hashing(&release("2.0", None, 5), &exe));
-        assert!(!needs_hashing(&release("2.0", Some("aaa"), 5), &app(&[("1.0", Some("bbb"), None)])));
+        let app = sample(&[("1.0", None, None)]);
+        assert!(needs_hashing(&release("2.0", Some("aaa"), 5), &app));
+        assert!(!needs_hashing(&release("2.0", None, 5), &app));
+        assert!(!needs_hashing(&release("2.0", Some("aaa"), 5), &sample(&[("1.0", Some("bbb"), None)])));
     }
 }

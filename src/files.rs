@@ -12,7 +12,7 @@ use futures_util::future::{Either, select};
 use gtk::prelude::*;
 use gtk::{gdk_pixbuf, gio, glib};
 
-use crate::state::{ASSETS, DropAction};
+use crate::state::{ASSETS, AddAction};
 
 /// Files and folders still being copied have this added to their name, so
 /// a copy cut short (e.g. by a crash) never looks finished. Distinctive,
@@ -46,7 +46,7 @@ const CANCELLED: &str = "Cancelled";
 /// Never replaces anything.
 pub async fn install(
     items: &[Item],
-    action: DropAction,
+    action: AddAction,
     program: Option<&Path>,
     progress: impl Fn(f64),
     cancel: &gio::Cancellable,
@@ -67,7 +67,7 @@ pub async fn install(
             }
             let size = tree_size(&item.from);
             // Moving within the same drive is a rename: instant, and atomic.
-            if action == DropAction::Move && std::fs::rename(&item.from, &item.to).is_ok() {
+            if action == AddAction::Move && std::fs::rename(&item.from, &item.to).is_ok() {
                 done.push((item, Done::Renamed));
             } else {
                 // Otherwise copy to a temporary name, then rename it into
@@ -113,7 +113,7 @@ pub async fn install(
         return Err(e);
     }
     // A move to another drive: everything's copied, so remove the originals.
-    if action == DropAction::Move {
+    if action == AddAction::Move {
         for (item, how) in &done {
             if let Done::Copied = how {
                 let removed = match item.from.symlink_metadata() {
@@ -155,7 +155,7 @@ pub async fn move_folder(from: &Path, to: &Path, progress: impl Fn(f64), cancel:
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
         Err(e) => return Err(e.into()),
     }
-    install(&[Item { from: from.to_path_buf(), to: to.to_path_buf() }], DropAction::Copy, None, progress, cancel).await?;
+    install(&[Item { from: from.to_path_buf(), to: to.to_path_buf() }], AddAction::Copy, None, progress, cancel).await?;
     Ok(Moved::Copied)
 }
 
@@ -423,27 +423,12 @@ pub fn remove_icon(app_folder: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Move an icon saved as `<from>/icon.png` (or `.svg`) by an older
-/// Entwine into the `assets` folder `to`, for `sync::migrate_layout`.
-/// Nothing happens if there's no such icon, or one is already in its new
-/// place. Returns whether one was moved.
-pub fn move_old_icon(from: &Path, to: &Path) -> io::Result<bool> {
-    let Some(old) = icon_paths(from, ICON).into_iter().find(|path| path.is_file()) else { return Ok(false) };
-    if icon_paths(to, ICON).iter().any(|path| path.exists()) {
-        return Ok(false);
-    }
-    let ext = old.extension().unwrap_or_default().to_string_lossy().into_owned();
-    std::fs::create_dir_all(to)?;
-    std::fs::rename(old, to.join(format!("{ICON}.{ext}")))?;
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Run an install to completion on the GLib main loop.
-    fn run(items: &[Item], action: DropAction, program: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    fn run(items: &[Item], action: AddAction, program: Option<&Path>) -> Result<(), Box<dyn Error>> {
         // A main loop of its own: tests run at the same time, on other threads.
         glib::MainContext::new().block_on(install(items, action, program, |_| {}, &gio::Cancellable::new()))
     }
@@ -462,7 +447,7 @@ mod tests {
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
 
         let copied = dir.join("lib/App/versions/1.0/App-1.0.AppImage");
-        run(&[item(&source, &copied)], DropAction::Copy, Some(&copied)).unwrap();
+        run(&[item(&source, &copied)], AddAction::Copy, Some(&copied)).unwrap();
         assert!(source.exists(), "copy keeps the original");
         assert_eq!(std::fs::metadata(&copied).unwrap().len(), 5_000_000);
         assert_eq!(mode(&copied), 0o755, "made executable");
@@ -472,17 +457,17 @@ mod tests {
         assert_eq!(mode(&copied), 0o644, "executable bits removed");
 
         let plain = dir.join("lib/App/versions/1.0-plain/App-1.0.AppImage");
-        run(&[item(&source, &plain)], DropAction::Copy, None).unwrap();
+        run(&[item(&source, &plain)], AddAction::Copy, None).unwrap();
         assert_eq!(mode(&plain), 0o644, "left as it was");
 
-        assert!(run(&[item(&source, &copied)], DropAction::Copy, None).is_err(), "never overwrites");
+        assert!(run(&[item(&source, &copied)], AddAction::Copy, None).is_err(), "never overwrites");
 
         let failed = dir.join("lib/App/versions/9.9/App-9.9.AppImage");
-        assert!(run(&[item(&dir.join("no-such-file"), &failed)], DropAction::Copy, None).is_err());
+        assert!(run(&[item(&dir.join("no-such-file"), &failed)], AddAction::Copy, None).is_err());
         assert_eq!(std::fs::read_dir(failed.parent().unwrap()).unwrap().count(), 0, "a failed copy leaves nothing behind");
 
         let moved = dir.join("lib/App/versions/1.0-moved/App-1.0.AppImage");
-        run(&[item(&source, &moved)], DropAction::Move, None).unwrap();
+        run(&[item(&source, &moved)], AddAction::Move, None).unwrap();
         assert!(!source.exists(), "move removes the original");
         assert!(moved.exists());
 
@@ -524,7 +509,7 @@ mod tests {
             item(&dir.join("Tool/lib"), &version.join("lib")),
             item(&dir.join("Tool/storage"), &dir.join("lib/Tool/data/storage")),
         ];
-        run(&items, DropAction::Copy, Some(&version.join("bin/tool"))).unwrap();
+        run(&items, AddAction::Copy, Some(&version.join("bin/tool"))).unwrap();
         assert_eq!(mode(&version.join("bin/tool")), 0o755, "permissions kept");
         assert_eq!(std::fs::read_link(version.join("lib/libtool.so.1")).unwrap(), Path::new("libtool.so"), "links kept");
         assert_eq!(std::fs::read(dir.join("lib/Tool/data/storage/db")).unwrap(), dir.join("Tool/storage/db").to_string_lossy().as_bytes());
@@ -535,7 +520,7 @@ mod tests {
         // The last item fails (its source is gone): the others are undone.
         let again = dir.join("lib/Tool/versions/2.0");
         let items = [item(&dir.join("Tool/bin"), &again.join("bin")), item(&dir.join("Tool/nothing"), &again.join("nothing"))];
-        assert!(run(&items, DropAction::Copy, None).is_err());
+        assert!(run(&items, AddAction::Copy, None).is_err());
         assert!(!again.join("bin").exists(), "a failed install takes back what it put in place");
         assert!(dir.join("Tool/bin/tool").exists(), "and never touches the originals");
 

@@ -1,5 +1,5 @@
 //! [`State`]: everything Entwine keeps (its settings, and its library of
-//! executables), saved in one file, `~/.local/share/entwine/entwine.json`.
+//! apps), saved in one file, `~/.local/share/entwine/entwine.json`.
 //!
 //! It's in the data folder (XDG_DATA_HOME), not the config folder, because
 //! it's mostly the library, which the app keeps up to date itself. (And a
@@ -7,8 +7,8 @@
 //! without its files.)
 //!
 //! `serde` generates the JSON conversion from the struct definitions below:
-//! field names are turned into camelCase (`install_location` ->
-//! `installLocation`), and fields missing from an older file fall back to
+//! field names are turned into camelCase (`library_location` ->
+//! `libraryLocation`), and fields missing from an older file fall back to
 //! their defaults instead of failing.
 //!
 //! The rules for changing the library are in `rules`.
@@ -34,12 +34,12 @@ const SCHEMA_VERSION: u32 = 1;
 #[serde(rename_all = "camelCase", default)]
 pub struct State {
     pub schema_version: u32,
-    /// The settings each executable can override with its own value.
-    pub overridable: Overridable,
-    /// Whether dropping a file copies it into `installLocation` or moves it there.
-    pub drop_action: DropAction,
+    /// The settings each app can override with its own value.
+    pub defaults: Defaults,
+    /// Whether dropping a file copies it into `libraryLocation` or moves it there.
+    pub add_action: AddAction,
     /// Make installed files executable (downloads usually aren't). Only the
-    /// starting value of each new executable's own `executable` flag.
+    /// starting value of each new app's own `executable` flag.
     pub make_executable: bool,
     /// How the Library shows its apps.
     pub library_layout: LibraryLayout,
@@ -49,29 +49,29 @@ pub struct State {
     /// Keep a link to Entwine in `~/.local/bin`, so `entwine` can be typed
     /// in a terminal (see `on_path`).
     pub add_to_path: bool,
-    pub executables: Vec<Executable>,
+    pub apps: Vec<App>,
 }
 
-/// The global settings an executable can override: the defaults behind
-/// each executable's [`Overrides`], which has the same fields.
+/// The global settings an app can override: the defaults behind
+/// each app's [`Overrides`], which has the same fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct Overridable {
+pub struct Defaults {
     /// Where apps' folders are kept, unless an app has its own location:
-    /// `<installLocation>/<displayName>/versions/<versionName>/core/<file>`.
+    /// `<libraryLocation>/<name>/versions/<versionName>/core/<file>`.
     #[serde(with = "home_relative")]
-    pub install_location: PathBuf,
+    pub library_location: PathBuf,
     /// How often to check for and install new versions on their own.
-    pub update_strategy: UpdateStrategy,
+    pub auto_update: AutoUpdate,
     /// How many versions to keep in total, counting the active one.
     pub version_limit: VersionLimit,
 }
 
-impl Default for Overridable {
+impl Default for Defaults {
     fn default() -> Self {
-        Overridable {
-            install_location: glib::home_dir().join(crate::DISPLAY_NAME),
-            update_strategy: UpdateStrategy::default(),
+        Defaults {
+            library_location: glib::home_dir().join(crate::DISPLAY_NAME),
+            auto_update: AutoUpdate::default(),
             version_limit: VersionLimit::Keep(3),
         }
     }
@@ -130,7 +130,7 @@ mod home_relative {
     }
 }
 
-/// One executable's own values for the [`Overridable`] settings. `None`
+/// One app's own values for the [`Defaults`] settings. `None`
 /// (`null` in JSON) means "use the global one".
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -138,12 +138,12 @@ pub struct Overrides {
     /// The folder its folder is kept in, instead of the library folder (on
     /// another drive, say). Only changed by moving it there (see `moving`).
     #[serde(with = "home_relative::option")]
-    pub install_location: Option<PathBuf>,
-    pub update_strategy: Option<UpdateStrategy>,
+    pub library_location: Option<PathBuf>,
+    pub auto_update: Option<AutoUpdate>,
     pub version_limit: Option<VersionLimit>,
 }
 
-/// How many versions of an executable to keep. In JSON it's a number, or
+/// How many versions of an app to keep. In JSON it's a number, or
 /// the word `"unlimited"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "VersionLimitJson", into = "VersionLimitJson")]
@@ -207,13 +207,13 @@ impl Default for State {
     fn default() -> Self {
         State {
             schema_version: SCHEMA_VERSION,
-            overridable: Overridable::default(),
-            drop_action: DropAction::default(),
+            defaults: Defaults::default(),
+            add_action: AddAction::default(),
             make_executable: true,
             library_layout: LibraryLayout::default(),
             grid_icon_size: DEFAULT_GRID_ICON_SIZE,
             add_to_path: false,
-            executables: Vec::new(),
+            apps: Vec::new(),
         }
     }
 }
@@ -251,7 +251,7 @@ pub enum LibraryLayout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum DropAction {
+pub enum AddAction {
     #[default]
     Copy,
     Move,
@@ -259,7 +259,7 @@ pub enum DropAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum UpdateStrategy {
+pub enum AutoUpdate {
     /// Update automatically, every hour or every day.
     Hourly,
     #[default]
@@ -268,63 +268,63 @@ pub enum UpdateStrategy {
     Off,
 }
 
-impl UpdateStrategy {
-    pub const ALL: [UpdateStrategy; 3] = [UpdateStrategy::Hourly, UpdateStrategy::Daily, UpdateStrategy::Off];
+impl AutoUpdate {
+    pub const ALL: [AutoUpdate; 3] = [AutoUpdate::Hourly, AutoUpdate::Daily, AutoUpdate::Off];
 
     pub fn label(self) -> &'static str {
         match self {
-            UpdateStrategy::Hourly => "Every hour",
-            UpdateStrategy::Daily => "Every day",
-            UpdateStrategy::Off => "Off",
+            AutoUpdate::Hourly => "Every hour",
+            AutoUpdate::Daily => "Every day",
+            AutoUpdate::Off => "Off",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum ExecutableType {
+pub enum AppType {
     AppImage,
-    Elf,
+    Program,
     Script,
 }
 
-impl ExecutableType {
+impl AppType {
     /// As the Library names it: "AppImage", "Program" or "Script".
     pub fn label(self) -> &'static str {
         match self {
-            ExecutableType::AppImage => "AppImage",
-            ExecutableType::Elf => "Program",
-            ExecutableType::Script => "Script",
+            AppType::AppImage => "AppImage",
+            AppType::Program => "Program",
+            AppType::Script => "Script",
         }
     }
 
     /// For the middle of a sentence: "an AppImage", "a program", "a script".
     pub fn in_sentence(self) -> &'static str {
         match self {
-            ExecutableType::AppImage => "an AppImage",
-            ExecutableType::Elf => "a program",
-            ExecutableType::Script => "a script",
+            AppType::AppImage => "an AppImage",
+            AppType::Program => "a program",
+            AppType::Script => "a script",
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Executable {
-    /// Also the executable's folder name, so it never contains `/`.
-    pub display_name: String,
+pub struct App {
+    /// Also the app's folder name, so it never contains `/`.
+    pub name: String,
     // `type` is a reserved word in Rust, so the field is `kind` in code and `type` in JSON.
     #[serde(rename = "type")]
-    pub kind: ExecutableType,
+    pub kind: AppType,
     /// AppStream or .desktop id (e.g. `ai.storyteller.photocraft`). The most
     /// reliable way to recognise a new version of an app already in the library.
     #[serde(default)]
     pub app_id: Option<String>,
     /// The version to run, whatever newer ones are installed. `None`: run
-    /// the newest (see [`Executable::active`]).
+    /// the newest (see [`App::active`]).
     #[serde(default)]
     pub pinned_version: Option<String>,
-    /// Whether this executable's files may run as programs. New apps start
+    /// Whether this app's files may run as programs. New apps start
     /// with the global `makeExecutable`; changing it updates the files.
     #[serde(default = "yes")]
     pub executable: bool,
@@ -339,9 +339,6 @@ pub struct Executable {
     pub asset_pattern: Option<String>,
     #[serde(default)]
     pub homepage_url: Option<String>,
-    /// Fallback icon when the executable doesn't carry its own.
-    #[serde(default)]
-    pub icon_url: Option<String>,
     /// The folder it's started in, where it finds (and makes) files given
     /// without a full path.
     #[serde(default)]
@@ -350,16 +347,14 @@ pub struct Executable {
     /// command with `%command%` where the program goes (see `launch`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub launch_options: String,
-    #[serde(default)]
-    pub last_updated: Option<String>,
     /// When its latest release was last looked up (see `ops::check_update`),
     /// so a scheduled update knows when it's next due (see `ops::due`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked: Option<String>,
 
-    /// This executable's own values for the global `overridable` settings.
+    /// This app's own values for the library's `defaults`.
     #[serde(default)]
-    pub overridable: Overrides,
+    pub overrides: Overrides,
 }
 
 /// Which folder an app is started in. Programs look there for (and put

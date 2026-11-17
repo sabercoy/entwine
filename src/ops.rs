@@ -15,7 +15,7 @@ use crate::adding::{Addition, Place};
 use crate::files::Item;
 use crate::inspect::Inspection;
 use crate::releases::{self, Found, Release};
-use crate::state::{self, CORE, DropAction, LibraryLayout, Outcome, Plan, RunIn, State, Target, UpdateStrategy, VERSIONS, VersionLimit};
+use crate::state::{self, CORE, AddAction, LibraryLayout, Outcome, Plan, RunIn, State, Target, AutoUpdate, VERSIONS, VersionLimit};
 use crate::sync::{self, Unknown};
 use crate::widgets::home_relative;
 use crate::{files, inspect};
@@ -143,15 +143,15 @@ pub fn rename_app(state: &mut State, name: &str, new_name: &str) -> Result<(Stri
 /// Pin a version of an app, so it's the one that runs even once newer
 /// ones are added, or (`None`) unpin it, so the newest runs.
 pub fn pin(state: &mut State, name: &str, version: Option<&str>) -> Result<Done, String> {
-    let exe = state.app(name).ok_or_else(|| not_in_library(name))?;
+    let app = state.app(name).ok_or_else(|| not_in_library(name))?;
     let done = match version {
         Some(version) => {
-            if !exe.versions.iter().any(|v| v.version_name == version) {
+            if !app.versions.iter().any(|v| v.version_name == version) {
                 return Err(format!("“{name}” has no version {version}"));
             }
             Done::new(format!("Pinned {name} {version}: it's the version that runs, even once newer ones are added"))
         }
-        None if exe.pinned_version.is_none() => return Ok(Done::new(format!("“{name}” isn't pinned"))),
+        None if app.pinned_version.is_none() => return Ok(Done::new(format!("“{name}” isn't pinned"))),
         None => Done::new(format!("Unpinned “{name}”: its newest version runs")),
     };
     state.pin_version(name, version);
@@ -179,12 +179,7 @@ pub struct Scanned {
 /// own looks just like one left over from a crash).
 pub fn rescan(state: &mut State, installing: bool) -> Scanned {
     let mut scanned = Scanned::default();
-    let root = state.overridable.install_location.clone();
-    match sync::migrate_layout(&root) {
-        Ok(0) => {}
-        Ok(moved) => eprintln!("Moved {moved} version folders and icons into the library's new layout"),
-        Err(e) => scanned.notes.push(format!("Couldn't move the library into its new layout: {e}")),
-    }
+    let root = state.defaults.library_location.clone();
     if !installing && let Err(e) = sync::clean_up(&root) {
         eprintln!("Couldn't clean up {}: {e}", root.display());
     }
@@ -201,9 +196,9 @@ pub fn rescan(state: &mut State, installing: bool) -> Scanned {
     // it may be left from a move cut short.) Nothing else in the folders
     // they're in is ever looked at: those are the user's.
     let elsewhere: Vec<(String, PathBuf, Option<PathBuf>)> = state
-        .executables
+        .apps
         .iter()
-        .filter_map(|exe| Some((exe.display_name.clone(), exe.overridable.install_location.clone()?)))
+        .filter_map(|app| Some((app.name.clone(), app.overrides.library_location.clone()?)))
         .map(|(name, location)| {
             let folder = state.app_folder(&name);
             (name, location, folder)
@@ -258,7 +253,7 @@ pub fn add_unknown(state: &mut State, unknown: &[Unknown]) -> Done {
             continue;
         };
         match state.adopt(&info, &found.app, &found.version, executable) {
-            Some(Outcome::NewExecutable | Outcome::Active | Outcome::NotActive { .. }) => {
+            Some(Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. }) => {
                 added += 1;
                 if let Some(icon) = &info.meta.icon
                     && files::find_version_icon(&folder).is_none()
@@ -306,7 +301,7 @@ pub struct AddChoices {
     pub asset_pattern: Option<String>,
     /// Where things beside the program (or in its folder) go, by name.
     pub places: Vec<(String, Place)>,
-    pub action: Option<DropAction>,
+    pub action: Option<AddAction>,
 }
 
 /// Adding a file or folder, worked out (see [`plan_add`]), for `install`.
@@ -315,7 +310,7 @@ pub struct AddPlan {
     pub info: Inspection,
     pub plan: Plan,
     pub items: Vec<Item>,
-    pub action: DropAction,
+    pub action: AddAction,
 }
 
 /// Work out adding a file or folder to the library, as the Add to Library
@@ -373,7 +368,7 @@ pub fn plan_add(state: &State, path: &Path, choices: AddChoices) -> Result<AddPl
     }
 
     let plan = state.plan_with(&info, &details, &choices.target).ok_or_else(|| format!("{shown} isn't a program"))?;
-    if let Some(why) = refused(&plan.outcome, &plan.entry.display_name, &plan.version().version_name) {
+    if let Some(why) = refused(&plan.outcome, &plan.entry.name, &plan.version().version_name) {
         return Err(why);
     }
     let clashes = addition.clashes(&program, &places, &plan.data_folder());
@@ -382,7 +377,7 @@ pub fn plan_add(state: &State, path: &Path, choices: AddChoices) -> Result<AddPl
         return Err(format!("The app's data folder already has {names}: leave it where it is, or move what's in the data folder out of the way first"));
     }
     let items = addition.items(&program, &places, &plan.core_folder(), &plan.data_folder());
-    let action = choices.action.unwrap_or(state.drop_action);
+    let action = choices.action.unwrap_or(state.add_action);
     Ok(AddPlan { addition, info, plan, items, action })
 }
 
@@ -390,7 +385,7 @@ pub fn plan_add(state: &State, path: &Path, choices: AddChoices) -> Result<AddPl
 /// it. `None`: it can.
 pub fn refused(outcome: &Outcome, name: &str, version: &str) -> Option<String> {
     Some(match outcome {
-        Outcome::NewExecutable | Outcome::Active | Outcome::NotActive { .. } => return None,
+        Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. } => return None,
         // The same version name, or the same file under another.
         Outcome::AlreadyKnown => format!("“{name}” already has a version {version}, or this same file"),
         Outcome::BelongsTo { app } => {
@@ -425,13 +420,13 @@ pub fn refused(outcome: &Outcome, name: &str, version: &str) -> Option<String> {
 /// `status` hears how it's going. `Err`: the files couldn't be copied or
 /// moved. Otherwise the outcome, which may still be that it wasn't added
 /// (the library changed while it was being copied).
-pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item], action: DropAction, status: impl Fn(&str)) -> Result<(Outcome, Done), String> {
+pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item], action: AddAction, status: impl Fn(&str)) -> Result<(Outcome, Done), String> {
     let _installing = Installing::start(&store.installing);
-    let name = plan.entry.display_name.clone();
+    let name = plan.entry.name.clone();
     let version = plan.version().version_name.clone();
     let verb = match action {
-        DropAction::Copy => "Copying",
-        DropAction::Move => "Moving",
+        AddAction::Copy => "Copying",
+        AddAction::Move => "Moving",
     };
     let version_folder = plan.version_folder();
     status(&format!("{verb} to {}…", version_folder.display()));
@@ -440,12 +435,12 @@ pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item
     // An app's own location that isn't there is never made: that would put
     // it on this computer's drive in place of one that isn't connected.
     let location = plan.location();
-    if location != store.state.borrow().overridable.install_location && !location.is_dir() {
+    if location != store.state.borrow().defaults.library_location && !location.is_dir() {
         return Err(format!("{verb} failed: {}", state::unavailable(&location)));
     }
     files::install(items, action, program, progress, &gio::Cancellable::new()).await.map_err(|e| format!("{verb} failed: {e}"))?;
     let committed = store.state.borrow_mut().commit_plan(plan);
-    let added = matches!(committed.outcome, Outcome::NewExecutable | Outcome::Active | Outcome::NotActive { .. });
+    let added = matches!(committed.outcome, Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. });
 
     // Keep each version's icon in its own folder, so switching versions
     // never means re-reading or replacing an icon.
@@ -457,10 +452,10 @@ pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item
     }
 
     let mut done = Done::new(match &committed.outcome {
-        Outcome::NewExecutable => format!("Added “{name}” {version} to library"),
+        Outcome::NewApp => format!("Added “{name}” {version} to library"),
         Outcome::Active => format!("Added version {version} of “{name}”, now the active version"),
         Outcome::NotActive { active } => {
-            let pinned = store.state.borrow().app(&name).and_then(|exe| exe.pinned_version.clone());
+            let pinned = store.state.borrow().app(&name).and_then(|app| app.pinned_version.clone());
             let why = if pinned.as_ref() == Some(active) { "it's pinned" } else { "it's newer" };
             format!("Added version {version} of “{name}” · {active} is still the active version ({why})")
         }
@@ -495,8 +490,8 @@ pub async fn check_update(store: &Store, name: &str) -> Result<Found, String> {
     // So a scheduled update knows when it's next due.
     {
         let mut state = store.state.borrow_mut();
-        if let Some(exe) = state.app_mut(name) {
-            exe.last_checked = Some(state::timestamp_now());
+        if let Some(app) = state.app_mut(name) {
+            app.last_checked = Some(state::timestamp_now());
         }
         if let Err(e) = state.save() {
             eprintln!("Couldn't save changes to {}: {e}", state::file_path().display());
@@ -504,8 +499,8 @@ pub async fn check_update(store: &Store, name: &str) -> Result<Found, String> {
     }
     hash_installed(store, name, &release).await;
     let state = store.state.borrow();
-    let exe = state.app(name).ok_or("It's no longer in the library")?;
-    Ok(releases::decide(release, exe))
+    let app = state.app(name).ok_or("It's no longer in the library")?;
+    Ok(releases::decide(release, app))
 }
 
 /// Work out (and save) the SHA-256 of installed files that don't have one
@@ -514,8 +509,8 @@ pub async fn check_update(store: &Store, name: &str) -> Result<Found, String> {
 async fn hash_installed(store: &Store, name: &str, release: &Release) {
     let to_hash: Vec<(String, PathBuf)> = {
         let state = store.state.borrow();
-        let Some(exe) = state.app(name).filter(|exe| releases::needs_hashing(release, exe)) else { return };
-        exe.versions
+        let Some(app) = state.app(name).filter(|app| releases::needs_hashing(release, app)) else { return };
+        app.versions
             .iter()
             .filter(|v| v.sha256.is_none() && !v.missing)
             .filter_map(|v| Some((v.version_name.clone(), state.version_file(name, v)?)))
@@ -525,7 +520,7 @@ async fn hash_installed(store: &Store, name: &str, release: &Release) {
         match files::sha256(&path).await {
             Ok(sha256) => {
                 let mut state = store.state.borrow_mut();
-                if let Some(v) = state.app_mut(name).and_then(|exe| exe.versions.iter_mut().find(|v| v.version_name == version)) {
+                if let Some(v) = state.app_mut(name).and_then(|app| app.versions.iter_mut().find(|v| v.version_name == version)) {
                     v.sha256 = Some(sha256);
                 }
                 if let Err(e) = state.save() {
@@ -586,13 +581,13 @@ async fn install_download(store: &Store, name: &str, release: &Release, path: &P
         }
         Outcome::AtLimit { .. } => {
             let state = store.state.borrow();
-            let why = state.app(name).and_then(|exe| state.update_blocked(exe));
+            let why = state.app(name).and_then(|app| state.update_blocked(app));
             return Err(why.unwrap_or_else(|| "The version limit is reached".into()));
         }
-        Outcome::NewExecutable | Outcome::Active | Outcome::NotActive { .. } => {}
+        Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. } => {}
     }
     let items = [Item { from: info.path.clone(), to: plan.destination.clone() }];
-    let (outcome, done) = install(store, &info, plan, &items, DropAction::Move, status).await?;
+    let (outcome, done) = install(store, &info, plan, &items, AddAction::Move, status).await?;
     match outcome {
         Outcome::Active | Outcome::NotActive { .. } => Ok(Updated { version, outcome, done }),
         _ => Err(done.message),
@@ -603,16 +598,16 @@ async fn install_download(store: &Store, name: &str, release: &Release, path: &P
 /// update is on, its releases can be checked, a newer version would have
 /// room, and it was last checked long enough ago. (A little under an hour
 /// or a day: the timer that runs it isn't to the minute.)
-pub fn due(state: &State, exe: &crate::state::Executable) -> bool {
-    let every = match state.update_strategy(exe) {
-        UpdateStrategy::Off => return false,
-        UpdateStrategy::Hourly => std::time::Duration::from_secs(45 * 60),
-        UpdateStrategy::Daily => std::time::Duration::from_secs(23 * 60 * 60),
+pub fn due(state: &State, app: &crate::state::App) -> bool {
+    let every = match state.auto_update(app) {
+        AutoUpdate::Off => return false,
+        AutoUpdate::Hourly => std::time::Duration::from_secs(45 * 60),
+        AutoUpdate::Daily => std::time::Duration::from_secs(23 * 60 * 60),
     };
-    if releases::Source::of(exe).is_err() || state.update_blocked(exe).is_some() {
+    if releases::Source::of(app).is_err() || state.update_blocked(app).is_some() {
         return false;
     }
-    exe.last_checked.as_deref().and_then(state::time_since).is_none_or(|since| since >= every)
+    app.last_checked.as_deref().and_then(state::time_since).is_none_or(|since| since >= every)
 }
 
 /// Check an app for an update, and install it if there is one. Returns
@@ -625,7 +620,7 @@ pub async fn update(store: &Store, name: &str, status: impl Fn(&str)) -> Result<
     };
     {
         let state = store.state.borrow();
-        if let Some(why) = state.app(name).and_then(|exe| state.update_blocked(exe)) {
+        if let Some(why) = state.app(name).and_then(|app| state.update_blocked(app)) {
             return Err(format!("{} is available, but can't be installed: {why}", release.version));
         }
     }
@@ -753,8 +748,8 @@ pub async fn move_library(store: &Store, to: &Path, status: impl Fn(MoveStatus),
     let (old, names) = {
         let state = store.state.borrow();
         let names: Vec<String> =
-            state.executables.iter().filter(|exe| exe.overridable.install_location.is_none()).map(|exe| exe.display_name.clone()).collect();
-        (state.overridable.install_location.clone(), names)
+            state.apps.iter().filter(|app| app.overrides.library_location.is_none()).map(|app| app.name.clone()).collect();
+        (state.defaults.library_location.clone(), names)
     };
     if old == to {
         return Ok(Done::new(format!("The library folder is already {}", home_relative(to))));
@@ -787,10 +782,10 @@ pub async fn move_library(store: &Store, to: &Path, status: impl Fn(MoveStatus),
     // All there: it's the library folder now, so they're simply in it.
     {
         let mut state = store.state.borrow_mut();
-        state.overridable.install_location = to.to_path_buf();
-        for exe in &mut state.executables {
-            if exe.overridable.install_location.as_deref() == Some(to) {
-                exe.overridable.install_location = None;
+        state.defaults.library_location = to.to_path_buf();
+        for app in &mut state.apps {
+            if app.overrides.library_location.as_deref() == Some(to) {
+                app.overrides.library_location = None;
             }
         }
     }
@@ -817,12 +812,12 @@ async fn move_one(
     let (from, library) = {
         let state = store.state.borrow();
         let from = state.app_folder(name).ok_or_else(|| MoveFailed::Error("Its folder name isn't safe to move".into()))?;
-        (from, state.overridable.install_location.clone())
+        (from, state.defaults.library_location.clone())
     };
     let record = |done: &mut Done| {
         let mut state = store.state.borrow_mut();
-        if let Some(exe) = state.app_mut(name) {
-            exe.overridable.install_location = (to != library).then(|| to.to_path_buf());
+        if let Some(app) = state.app_mut(name) {
+            app.overrides.library_location = (to != library).then(|| to.to_path_buf());
         }
         if let Err(e) = state.save() {
             done.problems.push(format!("Couldn't save changes to {}: {e}", state::file_path().display()));
@@ -863,9 +858,9 @@ async fn move_one(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setting {
     VersionLimit(Option<VersionLimit>),
-    AutoUpdate(Option<UpdateStrategy>),
+    AutoUpdate(Option<AutoUpdate>),
     // The library's only.
-    DropAction(DropAction),
+    AddAction(AddAction),
     MakeExecutable(bool),
     LibraryLayout(LibraryLayout),
     AddToPath(bool),
@@ -884,7 +879,7 @@ impl Setting {
         match self {
             Setting::VersionLimit(_) => "version limit",
             Setting::AutoUpdate(_) => "Auto update",
-            Setting::DropAction(_) => "what's done with a file when it's added",
+            Setting::AddAction(_) => "what's done with a file when it's added",
             Setting::MakeExecutable(_) => "whether new apps are made executable",
             Setting::LibraryLayout(_) => "how the Library shows apps",
             Setting::AddToPath(_) => "Add to PATH",
@@ -898,7 +893,7 @@ impl Setting {
     }
 
     fn for_app(&self) -> bool {
-        !matches!(self, Setting::DropAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_))
+        !matches!(self, Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_))
     }
 
     fn for_library(&self) -> bool {
@@ -906,7 +901,7 @@ impl Setting {
             self,
             Setting::VersionLimit(Some(_))
                 | Setting::AutoUpdate(Some(_))
-                | Setting::DropAction(_)
+                | Setting::AddAction(_)
                 | Setting::MakeExecutable(_)
                 | Setting::LibraryLayout(_)
                 | Setting::AddToPath(_)
@@ -915,20 +910,20 @@ impl Setting {
 }
 
 /// Change a setting: the library's (`app` `None`), or an app's.
-pub fn set(state: &mut State, app: Option<&str>, setting: Setting) -> Result<Done, String> {
-    let Some(name) = app else { return set_library(state, setting) };
+pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Done, String> {
+    let Some(name) = name else { return set_library(state, setting) };
     if !setting.for_app() {
         return Err("That's one of the library's settings, for every app, not one app's".into());
     }
     let what = format!("{name}'s {}", setting.name());
     let setting_kind = SettingKind::of(&setting);
-    let exe = state.app(name).ok_or_else(|| not_in_library(name))?;
+    let app = state.app(name).ok_or_else(|| not_in_library(name))?;
     let mut done = Done::new(match &setting {
-        Setting::VersionLimit(None) => format!("{name} now has the library's version limit ({})", state.overridable.version_limit.label().to_lowercase()),
-        Setting::AutoUpdate(None) => format!("{name} now has the library's Auto update ({})", state.overridable.update_strategy.label().to_lowercase()),
+        Setting::VersionLimit(None) => format!("{name} now has the library's version limit ({})", state.defaults.version_limit.label().to_lowercase()),
+        Setting::AutoUpdate(None) => format!("{name} now has the library's Auto update ({})", state.defaults.auto_update.label().to_lowercase()),
         Setting::VersionLimit(Some(VersionLimit::Unlimited)) => format!("{name} has no version limit now: it keeps every version"),
         Setting::VersionLimit(Some(limit)) => format!("{what} is now {}", limit.label()),
-        Setting::AutoUpdate(Some(strategy)) => format!("{what} is now {}", strategy.label().to_lowercase()),
+        Setting::AutoUpdate(Some(auto)) => format!("{what} is now {}", auto.label().to_lowercase()),
         Setting::Executable(true) => format!("{name}'s files may run as programs"),
         Setting::Executable(false) => format!("{name}'s files may no longer run as programs"),
         Setting::RunIn(run_in) => format!("{name} now runs in {}", match run_in {
@@ -940,12 +935,12 @@ pub fn set(state: &mut State, app: Option<&str>, setting: Setting) -> Result<Don
         Setting::LaunchOptions(options) => format!("{what} are now: {options}"),
         Setting::Source(Some(value)) | Setting::Pattern(Some(value)) | Setting::Homepage(Some(value)) => format!("{what} is now {value}"),
         Setting::Source(None) | Setting::Pattern(None) | Setting::Homepage(None) => format!("{name} has no {} now", setting.name()),
-        Setting::DropAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
+        Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     });
     // Checked before anything changes.
     match &setting {
         Setting::VersionLimit(limit) => {
-            if let Some(problem) = state.limit_problem(exe, limit.unwrap_or(state.overridable.version_limit)) {
+            if let Some(problem) = state.limit_problem(app, limit.unwrap_or(state.defaults.version_limit)) {
                 return Err(problem);
             }
         }
@@ -959,18 +954,18 @@ pub fn set(state: &mut State, app: Option<&str>, setting: Setting) -> Result<Don
         }
         _ => {}
     }
-    let exe = state.app_mut(name).ok_or_else(|| not_in_library(name))?;
+    let app = state.app_mut(name).ok_or_else(|| not_in_library(name))?;
     match setting {
-        Setting::VersionLimit(limit) => exe.overridable.version_limit = limit,
-        Setting::AutoUpdate(strategy) => exe.overridable.update_strategy = strategy,
-        Setting::Executable(on) => exe.executable = on,
-        Setting::RunIn(run_in) => exe.run_in = run_in,
-        Setting::LaunchOptions(options) => exe.launch_options = options,
+        Setting::VersionLimit(limit) => app.overrides.version_limit = limit,
+        Setting::AutoUpdate(auto) => app.overrides.auto_update = auto,
+        Setting::Executable(on) => app.executable = on,
+        Setting::RunIn(run_in) => app.run_in = run_in,
+        Setting::LaunchOptions(options) => app.launch_options = options,
         // Any page of a GitHub repository means the repository.
-        Setting::Source(url) => exe.source_url = url.map(|url| inspect::github_repo(&url).unwrap_or(url)),
-        Setting::Pattern(pattern) => exe.asset_pattern = pattern,
-        Setting::Homepage(url) => exe.homepage_url = url,
-        Setting::DropAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
+        Setting::Source(url) => app.source_url = url.map(|url| inspect::github_repo(&url).unwrap_or(url)),
+        Setting::Pattern(pattern) => app.asset_pattern = pattern,
+        Setting::Homepage(url) => app.homepage_url = url,
+        Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     }
     let auto_update = matches!(setting_kind, SettingKind::AutoUpdate);
     Ok(scheduled(done.saved(state), state, auto_update))
@@ -1026,9 +1021,9 @@ fn set_library(state: &mut State, setting: Setting) -> Result<Done, String> {
                 VersionLimit::Keep(n) => format!("The version limit is now {n}"),
             }
         }
-        Setting::AutoUpdate(Some(strategy)) => format!("Auto update is now {}", strategy.label().to_lowercase()),
-        Setting::DropAction(DropAction::Copy) => "Files added are now copied into the library".into(),
-        Setting::DropAction(DropAction::Move) => "Files added are now moved into the library".into(),
+        Setting::AutoUpdate(Some(auto)) => format!("Auto update is now {}", auto.label().to_lowercase()),
+        Setting::AddAction(AddAction::Copy) => "Files added are now copied into the library".into(),
+        Setting::AddAction(AddAction::Move) => "Files added are now moved into the library".into(),
         Setting::MakeExecutable(true) => "New apps are now made executable".into(),
         Setting::MakeExecutable(false) => "New apps are no longer made executable".into(),
         Setting::LibraryLayout(LibraryLayout::List) => "The Library now shows apps as a list".into(),
@@ -1038,9 +1033,9 @@ fn set_library(state: &mut State, setting: Setting) -> Result<Done, String> {
         _ => unreachable!("checked by `for_library`"),
     };
     match setting {
-        Setting::VersionLimit(Some(limit)) => state.overridable.version_limit = limit,
-        Setting::AutoUpdate(Some(strategy)) => state.overridable.update_strategy = strategy,
-        Setting::DropAction(action) => state.drop_action = action,
+        Setting::VersionLimit(Some(limit)) => state.defaults.version_limit = limit,
+        Setting::AutoUpdate(Some(auto)) => state.defaults.auto_update = auto,
+        Setting::AddAction(action) => state.add_action = action,
         Setting::MakeExecutable(on) => state.make_executable = on,
         Setting::LibraryLayout(layout) => state.library_layout = layout,
         Setting::AddToPath(on) => state.add_to_path = on,
@@ -1061,20 +1056,20 @@ fn set_library(state: &mut State, setting: Setting) -> Result<Done, String> {
 
 /// What launching an app runs (see `launch::command`), and the folder
 /// it's run in (see `RunIn`). `Err`: why it can't be launched.
-pub fn launch_command(state: &State, exe: &crate::state::Executable, args: &[String]) -> Result<(Vec<std::ffi::OsString>, PathBuf), String> {
-    let name = &exe.display_name;
-    let version = exe.active().ok_or("It has no versions")?;
+pub fn launch_command(state: &State, app: &crate::state::App, args: &[String]) -> Result<(Vec<std::ffi::OsString>, PathBuf), String> {
+    let name = &app.name;
+    let version = app.active().ok_or("It has no versions")?;
     if version.missing {
         return Err("The active version's file isn't in its folder".into());
     }
     let unsafe_name = || "Its folder name isn't safe to use".to_string();
     let path = state.version_file(name, version).ok_or_else(unsafe_name)?;
-    let folder = match exe.run_in {
+    let folder = match app.run_in {
         RunIn::Home => Some(glib::home_dir()),
         RunIn::Data => state.data_folder(name),
         RunIn::Version => state.core_folder(name, &version.version_name),
     };
-    let command = crate::launch::command(&exe.launch_options, &path, args).map_err(|e| format!("Launch options: {e}"))?;
+    let command = crate::launch::command(&app.launch_options, &path, args).map_err(|e| format!("Launch options: {e}"))?;
     Ok((command, folder.ok_or_else(unsafe_name)?))
 }
 
@@ -1130,12 +1125,12 @@ fn not_in_library(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{Executable, Overridable};
+    use crate::state::{App, Defaults};
     use gtk::glib;
 
-    fn exe(name: &str, versions: &[&str]) -> Executable {
+    fn sample(name: &str, versions: &[&str]) -> App {
         serde_json::from_value(serde_json::json!({
-            "displayName": name,
+            "name": name,
             "type": "appImage",
             "versions": versions.iter().map(|v| serde_json::json!({
                 "versionName": v, "fileName": format!("{name}-{v}.AppImage"), "size": 1, "added": ""
@@ -1147,16 +1142,16 @@ mod tests {
     /// A library whose folders aren't on disk, so nothing goes to the
     /// Trash (something already gone counts as moved there).
     fn library(apps: &[(&str, &[&str])]) -> State {
-        let install_location = std::env::temp_dir().join(format!("entwine-ops-{}-not-there", std::process::id()));
+        let library_location = std::env::temp_dir().join(format!("entwine-ops-{}-not-there", std::process::id()));
         State {
-            overridable: Overridable { install_location, ..Default::default() },
-            executables: apps.iter().map(|(name, versions)| exe(name, versions)).collect(),
+            defaults: Defaults { library_location, ..Default::default() },
+            apps: apps.iter().map(|(name, versions)| sample(name, versions)).collect(),
             ..Default::default()
         }
     }
 
     fn names(state: &State) -> Vec<&str> {
-        state.executables.iter().map(|exe| exe.display_name.as_str()).collect()
+        state.apps.iter().map(|app| app.name.as_str()).collect()
     }
 
     #[test]
@@ -1183,7 +1178,7 @@ mod tests {
         state.app_mut("Foo").unwrap().versions[0].missing = true;
         let done = remove_version(&mut state, "Foo", "1.0").unwrap();
         assert!(done.message.contains("no longer in the library"), "{}", done.message);
-        assert!(state.executables.is_empty());
+        assert!(state.apps.is_empty());
     }
 
     #[test]
@@ -1212,7 +1207,7 @@ mod tests {
         let mut state = library(&[("Foo", &["1.0", "2.0"])]);
         let root = std::env::temp_dir().join(format!("entwine-ops-rescan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        state.overridable.install_location = root.clone();
+        state.defaults.library_location = root.clone();
         let core = |app: &str, version: &str| root.join(app).join(VERSIONS).join(version).join(CORE);
         for (app, version, file) in [("Foo", "1.0", "Foo-1.0.AppImage"), ("Bar", "1.0", "bar.AppImage")] {
             std::fs::create_dir_all(core(app, version)).unwrap();
@@ -1237,7 +1232,7 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut state = library(&[]);
-        state.overridable.install_location = root.join("library");
+        state.defaults.library_location = root.join("library");
         (root, script, state)
     }
 
@@ -1245,12 +1240,12 @@ mod tests {
     fn planning_an_addition() {
         let (root, script, mut state) = script_and_library("plan");
         let plan = plan_add(&state, &script, AddChoices::default()).unwrap();
-        assert_eq!(plan.plan.outcome, Outcome::NewExecutable);
+        assert_eq!(plan.plan.outcome, Outcome::NewApp);
         assert_eq!(plan.items.len(), 1, "what's beside a file stays there unless asked");
 
         let choices = || AddChoices { name: Some("Tool".into()), places: vec![("storage".into(), Place::Data)], ..Default::default() };
         let plan = plan_add(&state, &script, choices()).unwrap();
-        assert_eq!(plan.plan.entry.display_name, "Tool");
+        assert_eq!(plan.plan.entry.name, "Tool");
         assert_eq!(plan.items.len(), 2);
         assert_eq!(plan.plan.entry.run_in, RunIn::Data, "runs where its data is");
 
@@ -1258,7 +1253,7 @@ mod tests {
         assert!(plan_add(&state, &script, wrong).err().unwrap().contains("there's: storage"));
         assert!(plan_add(&state, &root.join("download/storage"), AddChoices::default()).err().unwrap().contains("no program"));
 
-        state.executables.push(exe("Tool", &["1.0"]));
+        state.apps.push(sample("Tool", &["1.0"]));
         assert!(plan_add(&state, &script, choices()).err().unwrap().contains("already in the library"));
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1270,14 +1265,14 @@ mod tests {
         let choices = AddChoices {
             version: Some("1.0".into()),
             places: vec![("storage".into(), Place::Data)],
-            action: Some(DropAction::Move),
+            action: Some(AddAction::Move),
             ..Default::default()
         };
         let AddPlan { addition, info, plan, items, action } = plan_add(&store.state.borrow(), &script, choices).unwrap();
         let installing = install(&store, &info, plan, &items, action, |_| {});
         let (outcome, done) = glib::MainContext::new().block_on(installing).unwrap();
         addition.tidy_up();
-        assert_eq!(outcome, Outcome::NewExecutable, "{}", done.message);
+        assert_eq!(outcome, Outcome::NewApp, "{}", done.message);
         assert!(done.problems.is_empty(), "{:?}", done.problems);
         assert_eq!(store.installing.get(), 0);
 
@@ -1294,14 +1289,14 @@ mod tests {
     #[test]
     fn settings() {
         let mut state = library(&[("Foo", &["1.0", "2.0", "3.0"])]);
-        state.overridable.version_limit = VersionLimit::Keep(5);
+        state.defaults.version_limit = VersionLimit::Keep(5);
         assert!(set(&mut state, None, Setting::VersionLimit(Some(VersionLimit::Keep(2)))).is_err(), "Foo has 3");
         set(&mut state, None, Setting::VersionLimit(Some(VersionLimit::Keep(4)))).unwrap();
         assert!(set(&mut state, Some("Foo"), Setting::VersionLimit(Some(VersionLimit::Keep(2)))).is_err());
         set(&mut state, Some("Foo"), Setting::VersionLimit(Some(VersionLimit::Unlimited))).unwrap();
-        assert_eq!(state.app("Foo").unwrap().overridable.version_limit, Some(VersionLimit::Unlimited));
+        assert_eq!(state.app("Foo").unwrap().overrides.version_limit, Some(VersionLimit::Unlimited));
         set(&mut state, Some("Foo"), Setting::VersionLimit(None)).unwrap();
-        assert_eq!(state.app("Foo").unwrap().overridable.version_limit, None);
+        assert_eq!(state.app("Foo").unwrap().overrides.version_limit, None);
 
         assert!(set(&mut state, None, Setting::AutoUpdate(None)).is_err(), "the library's is the default");
         assert!(set(&mut state, None, Setting::RunIn(RunIn::Data)).is_err(), "an app's");
@@ -1309,8 +1304,8 @@ mod tests {
         assert!(set(&mut state, Some("Foo"), Setting::LaunchOptions("\"unclosed".into())).is_err());
         set(&mut state, Some("Foo"), Setting::Source(Some("https://github.com/owner/repo/releases".into()))).unwrap();
         assert_eq!(state.app("Foo").unwrap().source_url.as_deref(), Some("https://github.com/owner/repo"));
-        set(&mut state, None, Setting::DropAction(DropAction::Move)).unwrap();
-        assert_eq!(state.drop_action, DropAction::Move);
+        set(&mut state, None, Setting::AddAction(AddAction::Move)).unwrap();
+        assert_eq!(state.add_action, AddAction::Move);
     }
 
     #[test]
@@ -1350,7 +1345,7 @@ mod tests {
         let library = root.join("library2");
         std::fs::create_dir_all(&library).unwrap();
         context.block_on(move_library(&store, &library, |_| {}, &cancel)).unwrap();
-        assert_eq!(store.state.borrow().overridable.install_location, library);
+        assert_eq!(store.state.borrow().defaults.library_location, library);
         assert_eq!(store.state.borrow().location_of("tool"), elsewhere);
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1366,14 +1361,14 @@ mod tests {
         let ago = |hours: i64| glib::DateTime::now_local().unwrap().add_hours(-hours as i32).unwrap().format_iso8601().unwrap().to_string();
         state.app_mut("Foo").unwrap().last_checked = Some(ago(2));
         assert!(!due(&state, "Foo"), "daily, by default");
-        state.app_mut("Foo").unwrap().overridable.update_strategy = Some(UpdateStrategy::Hourly);
+        state.app_mut("Foo").unwrap().overrides.auto_update = Some(AutoUpdate::Hourly);
         assert!(due(&state, "Foo"));
         state.app_mut("Foo").unwrap().last_checked = Some(state::timestamp_now());
         assert!(!due(&state, "Foo"), "just checked");
-        state.app_mut("Foo").unwrap().overridable.update_strategy = None;
+        state.app_mut("Foo").unwrap().overrides.auto_update = None;
         state.app_mut("Foo").unwrap().last_checked = Some(ago(24));
         assert!(due(&state, "Foo"), "a day ago");
-        state.overridable.update_strategy = UpdateStrategy::Off;
+        state.defaults.auto_update = AutoUpdate::Off;
         assert!(!due(&state, "Foo"), "Auto update off");
     }
 }

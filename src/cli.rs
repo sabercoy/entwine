@@ -22,7 +22,7 @@ use gtk::{gio, glib};
 
 use crate::adding::Place;
 use crate::releases::{self, Found};
-use crate::state::{CORE, DropAction, LibraryLayout, Outcome, RunIn, State, Target, UpdateStrategy, VersionLimit};
+use crate::state::{CORE, AddAction, LibraryLayout, Outcome, RunIn, State, Target, AutoUpdate, VersionLimit};
 use crate::sync::Unknown;
 use crate::{Shared, app_page, inspect, ops};
 
@@ -437,8 +437,8 @@ async fn carry_out(store: &ops::Store, command: Command, out: &Out, cwd: Option<
         Command::Add { path, to, name, version, program, places, source, pattern, move_, copy } => {
             let path = cwd.map_or_else(|| path.clone(), |cwd| cwd.join(&path));
             let action = match (move_, copy) {
-                (true, _) => Some(DropAction::Move),
-                (_, true) => Some(DropAction::Copy),
+                (true, _) => Some(AddAction::Move),
+                (_, true) => Some(AddAction::Copy),
                 _ => None,
             };
             let choices = ops::AddChoices { program, name, version, source_url: source, asset_pattern: pattern, places, action, ..Default::default() };
@@ -451,7 +451,7 @@ async fn carry_out(store: &ops::Store, command: Command, out: &Out, cwd: Option<
                 Err(why) => return out.done(Err(why)),
             };
             let to = match (library, folder) {
-                (true, _) | (_, None) => store.state.borrow().overridable.install_location.clone(),
+                (true, _) | (_, None) => store.state.borrow().defaults.library_location.clone(),
                 (false, Some(folder)) => absolute(cwd, folder),
             };
             out.done(move_apps(store, Some(&app), &to, anyway, out).await)
@@ -473,11 +473,11 @@ async fn add(store: &ops::Store, path: &std::path::Path, to: Option<String>, mut
     }
     let ops::AddPlan { addition, info, plan, items, action } = ops::plan_add(&store.state.borrow(), path, choices)?;
     let (outcome, done) = ops::install(store, &info, plan, &items, action, out.progress(String::new())).await?;
-    if action == DropAction::Move {
+    if action == AddAction::Move {
         addition.tidy_up();
     }
     match outcome {
-        Outcome::NewExecutable | Outcome::Active | Outcome::NotActive { .. } | Outcome::AlreadyKnown => Ok(done),
+        Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. } | Outcome::AlreadyKnown => Ok(done),
         _ => Err(done.message),
     }
 }
@@ -486,7 +486,7 @@ async fn add(store: &ops::Store, path: &std::path::Path, to: Option<String>, mut
 fn checkable(state: &State, typed: &[String]) -> Result<Vec<String>, String> {
     if typed.is_empty() {
         let names: Vec<String> =
-            state.executables.iter().filter(|exe| releases::Source::of(exe).is_ok()).map(|exe| exe.display_name.clone()).collect();
+            state.apps.iter().filter(|app| releases::Source::of(app).is_ok()).map(|app| app.name.clone()).collect();
         if names.is_empty() {
             return Err("No app in the library can be checked for updates: only apps released on GitHub can".into());
         }
@@ -515,9 +515,9 @@ async fn check(store: &ops::Store, apps: &[String], out: &Out) -> glib::ExitCode
             Ok(Found::UpToDate(version)) => out.out(&format!("{name}: up to date ({version} is the latest release)")),
             Ok(Found::Newer(release)) => {
                 let state = store.state.borrow();
-                let exe = state.app(&name);
-                let running = exe.and_then(|exe| exe.active()).map(|v| format!(" ({} now)", v.version_name)).unwrap_or_default();
-                let blocked = exe.and_then(|exe| state.update_blocked(exe)).map(|why| format!(", but can't be installed: {why}"));
+                let app = state.app(&name);
+                let running = app.and_then(|app| app.active()).map(|v| format!(" ({} now)", v.version_name)).unwrap_or_default();
+                let blocked = app.and_then(|app| state.update_blocked(app)).map(|why| format!(", but can't be installed: {why}"));
                 out.out(&format!("{name}: {} is available{running}{}", release.version, blocked.unwrap_or_default()));
             }
             Err(why) => {
@@ -560,12 +560,12 @@ async fn move_apps(store: &ops::Store, app: Option<&str>, to: &std::path::Path, 
         Some(app) => vec![app.to_string()],
         None => {
             let state = store.state.borrow();
-            state.executables.iter().filter(|exe| exe.overridable.install_location.is_none()).map(|exe| exe.display_name.clone()).collect()
+            state.apps.iter().filter(|app| app.overrides.library_location.is_none()).map(|app| app.name.clone()).collect()
         }
     };
     let already = match app {
         Some(app) => store.state.borrow().location_of(app) == to,
-        None => store.state.borrow().overridable.install_location == to,
+        None => store.state.borrow().defaults.library_location == to,
     };
     if !already && !names.is_empty() {
         match ops::check_move(store, &names, to) {
@@ -662,13 +662,13 @@ fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setti
         }),
         "auto-update" => Setting::AutoUpdate(match value {
             _ if default => None,
-            _ => Some(UpdateStrategy::ALL.into_iter().find(|s| format!("{s:?}").to_lowercase() == value).ok_or_else(|| {
+            _ => Some(AutoUpdate::ALL.into_iter().find(|s| format!("{s:?}").to_lowercase() == value).ok_or_else(|| {
                 wrong(if for_app { "hourly, daily, off or default" } else { "hourly, daily or off" })
             })?),
         }),
-        "when-added" => Setting::DropAction(match value {
-            "copy" => DropAction::Copy,
-            "move" => DropAction::Move,
+        "when-added" => Setting::AddAction(match value {
+            "copy" => AddAction::Copy,
+            "move" => AddAction::Move,
             _ => return Err(wrong("copy or move")),
         }),
         "make-executable" => Setting::MakeExecutable(yes_no()?),
@@ -725,16 +725,16 @@ fn terminal(state: &State) -> String {
 }
 
 /// The library's settings, or (`app`) an app's details and options.
-fn show(state: &State, app: Option<&str>) -> String {
+fn show(state: &State, name: Option<&str>) -> String {
     let home = |path: &std::path::Path| crate::widgets::home_relative(path);
-    let Some(exe) = app.and_then(|app| state.app(app)) else {
-        let o = &state.overridable;
+    let Some(app) = name.and_then(|name| state.app(name)) else {
+        let o = &state.defaults;
         return [
-            format!("Library folder:   {}", home(&o.install_location)),
-            format!("Apps:             {}", state.executables.len()),
+            format!("Library folder:   {}", home(&o.library_location)),
+            format!("Apps:             {}", state.apps.len()),
             format!("version-limit:    {}", o.version_limit.label().to_lowercase()),
-            format!("auto-update:      {}", o.update_strategy.label().to_lowercase()),
-            format!("when-added:       {:?}", state.drop_action).to_lowercase(),
+            format!("auto-update:      {}", o.auto_update.label().to_lowercase()),
+            format!("when-added:       {:?}", state.add_action).to_lowercase(),
             format!("make-executable:  {}", if state.make_executable { "yes" } else { "no" }),
             format!("layout:           {:?}", state.library_layout).to_lowercase(),
             format!("add-to-path:      {}", if state.add_to_path { "yes" } else { "no" }),
@@ -743,20 +743,20 @@ fn show(state: &State, app: Option<&str>) -> String {
         ]
         .join("\n");
     };
-    let name = &exe.display_name;
+    let name = &app.name;
     let own = |value: Option<String>, default: String| value.unwrap_or_else(|| format!("default ({default})"));
-    let mut lines = vec![format!("{name}, {}", exe.kind.in_sentence())];
+    let mut lines = vec![format!("{name}, {}", app.kind.in_sentence())];
     if let Some(folder) = state.app_folder(name) {
         lines.push(format!("Folder:           {}", home(&folder)));
     }
     lines.push("Versions:".into());
-    let active = exe.active().map(|v| v.version_name.clone());
-    for v in exe.versions.iter().rev() {
+    let active = app.active().map(|v| v.version_name.clone());
+    for v in app.versions.iter().rev() {
         let mut notes = Vec::new();
         if active.as_ref() == Some(&v.version_name) {
             notes.push("runs");
         }
-        if exe.pinned_version.as_ref() == Some(&v.version_name) {
+        if app.pinned_version.as_ref() == Some(&v.version_name) {
             notes.push("pinned");
         }
         if v.missing {
@@ -765,28 +765,28 @@ fn show(state: &State, app: Option<&str>) -> String {
         let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
         lines.push(format!("  {}{notes}  {}", v.version_name, v.file_name));
     }
-    let o = &exe.overridable;
-    let g = &state.overridable;
+    let o = &app.overrides;
+    let g = &state.defaults;
     lines.extend([
         format!("version-limit:    {}", own(o.version_limit.map(|l| l.label().to_lowercase()), g.version_limit.label().to_lowercase())),
-        format!("auto-update:      {}", own(o.update_strategy.map(|s| s.label().to_lowercase()), g.update_strategy.label().to_lowercase())),
-        format!("executable:       {}", if exe.executable { "yes" } else { "no" }),
-        format!("run-in:           {:?}", exe.run_in).to_lowercase(),
-        format!("launch-options:   {}", if exe.launch_options.is_empty() { "none" } else { &exe.launch_options }),
-        format!("source:           {}", exe.source_url.as_deref().unwrap_or("none")),
-        format!("pattern:          {}", exe.asset_pattern.as_deref().unwrap_or("none")),
-        format!("homepage:         {}", exe.homepage_url.as_deref().unwrap_or("none")),
+        format!("auto-update:      {}", own(o.auto_update.map(|s| s.label().to_lowercase()), g.auto_update.label().to_lowercase())),
+        format!("executable:       {}", if app.executable { "yes" } else { "no" }),
+        format!("run-in:           {:?}", app.run_in).to_lowercase(),
+        format!("launch-options:   {}", if app.launch_options.is_empty() { "none" } else { &app.launch_options }),
+        format!("source:           {}", app.source_url.as_deref().unwrap_or("none")),
+        format!("pattern:          {}", app.asset_pattern.as_deref().unwrap_or("none")),
+        format!("homepage:         {}", app.homepage_url.as_deref().unwrap_or("none")),
     ]);
-    if let Some(app_id) = &exe.app_id {
+    if let Some(app_id) = &app.app_id {
         lines.push(format!("App ID:           {app_id}"));
     }
-    if let Err(why) = ops::launch_command(state, exe, &[]) {
+    if let Err(why) = ops::launch_command(state, app, &[]) {
         lines.push(format!("Can't launch:     {why}"));
     }
-    if let Some(when) = &exe.last_checked {
+    if let Some(when) = &app.last_checked {
         lines.push(format!("Last checked:     {when}"));
     }
-    if let Some(why) = state.update_blocked(exe) {
+    if let Some(why) = state.update_blocked(app) {
         lines.push(format!("Can't update:     {why}"));
     }
     lines.join("\n")
@@ -804,7 +804,7 @@ fn lowercase_first(text: &str) -> String {
 async fn scheduled_update(store: &ops::Store, out: &Out) -> glib::ExitCode {
     let names: Vec<String> = {
         let state = store.state.borrow();
-        state.executables.iter().filter(|exe| ops::due(&state, exe)).map(|exe| exe.display_name.clone()).collect()
+        state.apps.iter().filter(|app| ops::due(&state, app)).map(|app| app.name.clone()).collect()
     };
     let mut status = glib::ExitCode::SUCCESS;
     for name in names {
@@ -900,13 +900,13 @@ fn change(state: &mut State, command: Command, renamed: &mut Option<(String, Str
 /// The app with the name typed, or else the one whose name differs from
 /// it only in case, if just one does.
 fn find_app(state: &State, typed: &str) -> Result<String, String> {
-    if let Some(exe) = state.app(typed) {
-        return Ok(exe.display_name.clone());
+    if let Some(app) = state.app(typed) {
+        return Ok(app.name.clone());
     }
     let lower = typed.to_lowercase();
-    let mut close = state.executables.iter().filter(|exe| exe.display_name.to_lowercase() == lower);
+    let mut close = state.apps.iter().filter(|app| app.name.to_lowercase() == lower);
     match (close.next(), close.next()) {
-        (Some(exe), None) => Ok(exe.display_name.clone()),
+        (Some(app), None) => Ok(app.name.clone()),
         _ => Err(format!("“{typed}” isn't in the library (see entwine list)")),
     }
 }
@@ -916,10 +916,10 @@ fn find_app(state: &State, typed: &str) -> Result<String, String> {
 /// `entwine.json`, with `"missing": true` on versions whose file is gone.
 fn list(state: &State, json: bool) -> String {
     if json {
-        let mut apps = serde_json::to_value(&state.executables).unwrap_or_default();
-        for (exe, app) in state.executables.iter().zip(apps.as_array_mut().into_iter().flatten()) {
-            let versions = app.get_mut("versions").and_then(|v| v.as_array_mut()).into_iter().flatten();
-            for (version, entry) in exe.versions.iter().zip(versions) {
+        let mut apps = serde_json::to_value(&state.apps).unwrap_or_default();
+        for (app, json) in state.apps.iter().zip(apps.as_array_mut().into_iter().flatten()) {
+            let versions = json.get_mut("versions").and_then(|v| v.as_array_mut()).into_iter().flatten();
+            for (version, entry) in app.versions.iter().zip(versions) {
                 if version.missing
                     && let Some(entry) = entry.as_object_mut()
                 {
@@ -929,33 +929,33 @@ fn list(state: &State, json: bool) -> String {
         }
         return serde_json::to_string_pretty(&apps).unwrap_or_default();
     }
-    if state.executables.is_empty() {
+    if state.apps.is_empty() {
         return "The library is empty".into();
     }
-    let width = state.executables.iter().map(|exe| exe.display_name.chars().count()).max().unwrap_or(0);
+    let width = state.apps.iter().map(|app| app.name.chars().count()).max().unwrap_or(0);
     let lines: Vec<String> = state
-        .executables
+        .apps
         .iter()
-        .map(|exe| {
-            let mut notes = vec![exe.kind.label().to_string()];
-            if exe.versions.len() > 1 {
-                notes.push(format!("{} versions", exe.versions.len()));
+        .map(|app| {
+            let mut notes = vec![app.kind.label().to_string()];
+            if app.versions.len() > 1 {
+                notes.push(format!("{} versions", app.versions.len()));
             }
-            if exe.pinned_version.is_some() {
+            if app.pinned_version.is_some() {
                 notes.push("pinned".into());
             }
-            let unavailable = exe.overridable.install_location.as_ref().is_some_and(|location| !location.is_dir());
-            let missing = exe.versions.iter().filter(|v| v.missing).count();
+            let unavailable = app.overrides.library_location.as_ref().is_some_and(|location| !location.is_dir());
+            let missing = app.versions.iter().filter(|v| v.missing).count();
             if unavailable {
                 notes.push("unavailable: its folder isn't there".into());
-            } else if missing == exe.versions.len() {
+            } else if missing == app.versions.len() {
                 notes.push("missing".into());
             } else if missing > 0 {
                 notes.push(format!("{missing} missing"));
             }
-            let active = exe.active().map(|v| v.version_name.as_str()).unwrap_or("-");
-            let pad = width - exe.display_name.chars().count();
-            format!("{}{}  {active}  ({})", exe.display_name, " ".repeat(pad), notes.join(", "))
+            let active = app.active().map(|v| v.version_name.as_str()).unwrap_or("-");
+            let pad = width - app.name.chars().count();
+            format!("{}{}  {active}  ({})", app.name, " ".repeat(pad), notes.join(", "))
         })
         .collect();
     lines.join("\n")

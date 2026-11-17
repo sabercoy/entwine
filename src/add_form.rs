@@ -20,7 +20,7 @@ use crate::inspect::{Inspection, Kind, github_repo};
 use crate::library::grid_icon_size;
 use crate::recipe::Recipe;
 use crate::state::{
-    Details, DropAction, Outcome, Overrides, Plan, RunIn, Target, UpdateStrategy, VersionLimit, check_folder_name,
+    Details, AddAction, Outcome, Overrides, Plan, RunIn, Target, AutoUpdate, VersionLimit, check_folder_name,
 };
 use crate::widgets::{
     IconEditor, choose_icon_image, combo_row, home_relative, override_row, show_icon, shown_version_limit, version_limit_rows,
@@ -28,7 +28,7 @@ use crate::widgets::{
 use crate::{Ctx, files, widgets};
 
 /// The choices of the "When added" drop-down, in order.
-const ACTIONS: [DropAction; 2] = [DropAction::Copy, DropAction::Move];
+const ACTIONS: [AddAction; 2] = [AddAction::Copy, AddAction::Move];
 
 /// What the form is about: what's being added, its program as chosen now
 /// (a folder can have several), and where it was dropped.
@@ -65,7 +65,7 @@ pub struct Chosen {
     pub plan: Plan,
     /// The program, inspected.
     pub info: Rc<Inspection>,
-    pub action: DropAction,
+    pub action: AddAction,
     /// The icon chosen for the app, if one was.
     pub icon: Option<Vec<u8>>,
     /// Everything to copy or move: the program, and what comes along.
@@ -132,12 +132,12 @@ pub fn show(
     };
     // The Custom limit's number until one is chosen: the default limit, if
     // it is one.
-    let start = match own.version_limit.unwrap_or(state.overridable.version_limit) {
+    let start = match own.version_limit.unwrap_or(state.defaults.version_limit) {
         VersionLimit::Keep(n) => n,
         VersionLimit::Unlimited => 3,
     };
     // The form only reads these when it's submitted, so they accept every choice.
-    let (limit, keep) = version_limit_rows(Some(state.overridable.version_limit), own.version_limit, start, |_| Ok(()));
+    let (limit, keep) = version_limit_rows(Some(state.defaults.version_limit), own.version_limit, start, |_| Ok(()));
     let programs: Vec<&str> = addition.programs.iter().map(String::as_str).collect();
     let run_in = details.run_in.unwrap_or_default();
     let form = Form {
@@ -158,9 +158,9 @@ pub fn show(
         pattern: entry("Release file pattern", details.asset_pattern.as_deref()),
         auto_update: override_row(
             "Auto update",
-            state.overridable.update_strategy.label(),
-            UpdateStrategy::ALL.iter().map(|s| (*s, s.label().to_string())).collect(),
-            own.update_strategy,
+            state.defaults.auto_update.label(),
+            AutoUpdate::ALL.iter().map(|s| (*s, s.label().to_string())).collect(),
+            own.auto_update,
             |_| true,
         ),
         executable: adw::SwitchRow::builder()
@@ -188,7 +188,7 @@ pub fn show(
         action: combo_row(
             "When added",
             &["Copy it into the library", "Move it into the library"],
-            ACTIONS.iter().position(|a| *a == state.drop_action).unwrap_or(0),
+            ACTIONS.iter().position(|a| *a == state.add_action).unwrap_or(0),
             |_| true,
         ),
         extras: gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build(),
@@ -323,11 +323,11 @@ pub fn show(
                 async move {
                     let start = match &*job.location.borrow() {
                         Some(own) => own.path.clone(),
-                        None => ctx.state.borrow().overridable.install_location.clone(),
+                        None => ctx.state.borrow().defaults.library_location.clone(),
                     };
                     let Some(path) = crate::moving::choose_folder(&ctx, "Keep It In", &start).await else { return };
                     let runs_programs = files::can_run_programs(&path).map_err(|e| e.to_string());
-                    let library = ctx.state.borrow().overridable.install_location.clone();
+                    let library = ctx.state.borrow().defaults.library_location.clone();
                     // The library folder chosen this way is just the library folder.
                     job.location.replace((path != library).then_some(OwnLocation { path, runs_programs }));
                     form.show_location(&ctx, &job);
@@ -374,7 +374,7 @@ pub fn show(
             let items = job.addition.items(&job.program(), &form.places(), &plan.core_folder(), &plan.data_folder());
             added.set(true);
             let icon = chosen_icon.borrow().clone();
-            on_add(Chosen { plan, info: job.info(), action: form.drop_action(), icon, items });
+            on_add(Chosen { plan, info: job.info(), action: form.add_action(), icon, items });
             form.dialog.close();
         }
     ));
@@ -446,7 +446,7 @@ impl Form {
         let launch_check = crate::launch::check(&launch_options).map_err(|e| format!("Launch options: {e}"));
         widgets::mark(&self.launch, launch_check.is_ok());
         // Index 0 is "Default"; the strategies start at 1.
-        let update_strategy = (self.auto_update.selected() as usize).checked_sub(1).and_then(|i| UpdateStrategy::ALL.get(i)).copied();
+        let auto_update = (self.auto_update.selected() as usize).checked_sub(1).and_then(|i| AutoUpdate::ALL.get(i)).copied();
         Ok(Details {
             name: name?,
             version: version?,
@@ -459,8 +459,8 @@ impl Form {
             executable: self.executable.is_active(),
             overrides: Some(Overrides {
                 // Set by `evaluate`, from the job.
-                install_location: None,
-                update_strategy,
+                library_location: None,
+                auto_update,
                 version_limit: shown_version_limit(&self.limit, &self.keep),
             }),
             run_in: RunIn::ALL.get(self.run_in.selected() as usize).copied(),
@@ -468,10 +468,10 @@ impl Form {
         })
     }
 
-    fn drop_action(&self) -> DropAction {
+    fn add_action(&self) -> AddAction {
         // (Hidden, and moving, for a download: see `show`.)
         if !self.action.is_visible() {
-            return DropAction::Move;
+            return AddAction::Move;
         }
         ACTIONS.get(self.action.selected() as usize).copied().unwrap_or_default()
     }
@@ -486,7 +486,7 @@ impl Form {
         };
         let own = job.location.borrow();
         if let (Some(own), Some(overrides)) = (own.as_ref(), details.overrides.as_mut()) {
-            overrides.install_location = Some(own.path.clone());
+            overrides.library_location = Some(own.path.clone());
         }
         let state = ctx.state.borrow();
         let info = job.info();
@@ -494,7 +494,7 @@ impl Form {
             return (None, "It isn't a program".into(), false);
         };
         let places = job.addition.places(&job.program(), &self.places());
-        let (mut text, ok) = describe(&plan, self.drop_action(), &places);
+        let (mut text, ok) = describe(&plan, self.add_action(), &places);
         if !ok {
             return (Some(plan), text, false);
         }
@@ -516,7 +516,7 @@ impl Form {
         if let Target::VersionOf(name) = &job.target
             && let Some(problem) = state
                 .app(name)
-                .and_then(|exe| state.limit_problem(exe, own_limit.unwrap_or(state.overridable.version_limit)))
+                .and_then(|app| state.limit_problem(app, own_limit.unwrap_or(state.defaults.version_limit)))
         {
             return (Some(plan), problem, false);
         }
@@ -539,9 +539,9 @@ impl Form {
     /// (for a new version) wherever its app is.
     fn show_location(&self, ctx: &Ctx, job: &Job) {
         let state = ctx.state.borrow();
-        let library = || format!("Library folder ({})", home_relative(&state.overridable.install_location));
+        let library = || format!("Library folder ({})", home_relative(&state.defaults.library_location));
         let subtitle = match (&job.target, &*job.location.borrow()) {
-            (Target::VersionOf(name), _) => match state.app(name).and_then(|exe| exe.overridable.install_location.as_deref()) {
+            (Target::VersionOf(name), _) => match state.app(name).and_then(|app| app.overrides.library_location.as_deref()) {
                 Some(location) => format!("With {name}'s other versions, in {}", home_relative(location)),
                 None => format!("With {name}'s other versions, in the library folder"),
             },
@@ -730,12 +730,12 @@ fn optional(row: &adw::EntryRow) -> Option<String> {
 
 /// What adding a planned file (and its extras, going to `places`) will do,
 /// and whether it can be added at all.
-fn describe(plan: &Plan, action: DropAction, places: &[Place]) -> (String, bool) {
-    let name = &plan.entry.display_name;
+fn describe(plan: &Plan, action: AddAction, places: &[Place]) -> (String, bool) {
+    let name = &plan.entry.name;
     let version = &plan.version().version_name;
     let verb = match action {
-        DropAction::Copy => "copied",
-        DropAction::Move => "moved",
+        AddAction::Copy => "copied",
+        AddAction::Move => "moved",
     };
     let folder = home_relative(&plan.core_folder());
     let count = |place| places.iter().filter(|p| **p == place).count();
@@ -747,7 +747,7 @@ fn describe(plan: &Plan, action: DropAction, places: &[Place]) -> (String, bool)
         destination += &format!(" {things} will go into the app's data folder.");
     }
     match &plan.outcome {
-        Outcome::NewExecutable => (format!("Adds “{name}” {version} to the library as a new app. {destination}"), true),
+        Outcome::NewApp => (format!("Adds “{name}” {version} to the library as a new app. {destination}"), true),
         Outcome::Active => (
             format!("Adds version {version} to “{name}”, which is already in the library, as its active version. {destination}"),
             true,
@@ -803,7 +803,7 @@ pub fn refusal(plan: &Plan) -> Option<(&'static str, String)> {
     };
     let name = match &plan.target {
         Target::VersionOf(name) => name,
-        Target::NewApp => &plan.entry.display_name,
+        Target::NewApp => &plan.entry.name,
     };
     Some((heading, refusal_text(&plan.outcome, name, &plan.version().version_name)))
 }

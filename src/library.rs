@@ -1,4 +1,4 @@
-//! The Library view: every executable in the library, as a list or a grid
+//! The Library view: every app in the library, as a list or a grid
 //! of icons. Opening one shows its page (see `app_page`).
 
 use std::cell::{Cell, RefCell};
@@ -12,12 +12,12 @@ use gtk::{gdk, gdk_pixbuf, gio, glib};
 
 use crate::app_page::open_app;
 use crate::state::{
-    DEFAULT_GRID_ICON_SIZE, Executable, ExecutableType, GRID_ICON_SIZES, ICON_PIXELS, LibraryLayout, MAX_GRID_ICON_SIZE, State,
+    DEFAULT_GRID_ICON_SIZE, App, AppType, GRID_ICON_SIZES, ICON_PIXELS, LibraryLayout, MAX_GRID_ICON_SIZE, State,
 };
 use crate::sync::Unknown;
 use crate::{Ctx, files, ops};
 
-/// The list of executables. Cheap to clone: it only holds handles.
+/// The list of apps. Cheap to clone: it only holds handles.
 #[derive(Clone)]
 pub struct Library {
     /// A banner (shown when the library folder has files the library
@@ -174,7 +174,7 @@ impl Library {
                 "grid"
             }
         };
-        self.stack.set_visible_child_name(if state.executables.is_empty() { "empty" } else { page });
+        self.stack.set_visible_child_name(if state.apps.is_empty() { "empty" } else { page });
 
         // Zoom is for the grid: the list's icons are a fixed size.
         let grid = state.library_layout == LibraryLayout::Grid;
@@ -209,19 +209,19 @@ impl Library {
     }
 
     fn fill_list(&self, ctx: &Ctx, state: &State) {
-        for exe in &state.executables {
+        for app in &state.apps {
             let row = adw::ActionRow::builder()
-                .title(&exe.display_name)
-                .subtitle(summary(exe))
+                .title(&app.name)
+                .subtitle(summary(app))
                 .use_markup(false)
                 .activatable(true)
                 .build();
-            row.add_prefix(&app_icon(state, exe, 32));
-            if exe.active_missing() {
+            row.add_prefix(&app_icon(state, app, 32));
+            if app.active_missing() {
                 row.add_suffix(&missing_warning());
             }
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-            let name = exe.display_name.clone();
+            let name = app.name.clone();
             row.connect_activated(glib::clone!(#[strong] ctx, move |_| open_app(&ctx, &name)));
             self.list.append(&row);
         }
@@ -241,20 +241,20 @@ impl Library {
         // No more columns than there are apps. Otherwise a wide window gets
         // empty columns on the right, and the apps look left-aligned
         // instead of centered.
-        let columns = state.executables.len().clamp(1, 12) as u32;
+        let columns = state.apps.len().clamp(1, 12) as u32;
         self.grid.set_max_children_per_line(columns);
         self.grid.set_min_children_per_line(columns.min(2));
-        for exe in &state.executables {
+        for app in &state.apps {
             // The warning sits on the icon's corner, like a badge.
-            let icon = gtk::Overlay::builder().child(&app_icon(state, exe, icon_size)).halign(gtk::Align::Center).build();
-            if exe.active_missing() {
+            let icon = gtk::Overlay::builder().child(&app_icon(state, app, icon_size)).halign(gtk::Align::Center).build();
+            if app.active_missing() {
                 let warning = missing_warning();
                 warning.set_halign(gtk::Align::End);
                 warning.set_valign(gtk::Align::End);
                 icon.add_overlay(&warning);
             }
             let name = gtk::Label::builder()
-                .label(&exe.display_name)
+                .label(&app.name)
                 .justify(gtk::Justification::Center)
                 .wrap(true)
                 .wrap_mode(gtk::pango::WrapMode::WordChar)
@@ -277,10 +277,10 @@ impl Library {
                 .height_request(tile_size)
                 .halign(gtk::Align::Center)
                 .valign(gtk::Align::Start)
-                .tooltip_text(format!("{}\n{}", exe.display_name, summary(exe)))
+                .tooltip_text(format!("{}\n{}", app.name, summary(app)))
                 .build();
             self.grid.append(&tile);
-            self.grid_apps.borrow_mut().push(exe.display_name.clone());
+            self.grid_apps.borrow_mut().push(app.name.clone());
         }
     }
 }
@@ -317,15 +317,15 @@ fn add_unknown(ctx: &Ctx) {
 }
 
 /// "0.16.0 · 3 versions · AppImage", or "0.15.2 (pinned) · ..."
-pub(crate) fn summary(exe: &Executable) -> String {
-    let count = match exe.versions.len() {
+pub(crate) fn summary(app: &App) -> String {
+    let count = match app.versions.len() {
         1 => "1 version".to_string(),
         n => format!("{n} versions"),
     };
-    let active = exe.active().map_or("No version", |v| v.version_name.as_str());
-    let pinned = if exe.pinned_version.is_some() { " (pinned)" } else { "" };
-    let missing = if exe.active_missing() { " (missing)" } else { "" };
-    format!("{active}{pinned}{missing} · {count} · {}", exe.kind.label())
+    let active = app.active().map_or("No version", |v| v.version_name.as_str());
+    let pinned = if app.pinned_version.is_some() { " (pinned)" } else { "" };
+    let missing = if app.active_missing() { " (missing)" } else { "" };
+    format!("{active}{pinned}{missing} · {count} · {}", app.kind.label())
 }
 
 /// The icon size zoomed to, in pixels: for the grid, and an app's page.
@@ -338,21 +338,21 @@ pub(crate) fn grid_icon_size(state: &State) -> i32 {
 /// The icon the user chose (saved in the app's folder), else the one saved
 /// with the active version, else with the newest version that has one,
 /// else a generic icon for the app's type.
-pub(crate) fn app_icon(state: &State, exe: &Executable, size: i32) -> gtk::Image {
-    let active_first = exe.active().into_iter().chain(exe.versions.iter().rev()).map(|v| &v.version_name);
+pub(crate) fn app_icon(state: &State, app: &App, size: i32) -> gtk::Image {
+    let active_first = app.active().into_iter().chain(app.versions.iter().rev()).map(|v| &v.version_name);
     let version_icons = active_first
-        .filter_map(|version| state.version_folder(&exe.display_name, version))
+        .filter_map(|version| state.version_folder(&app.name, version))
         .filter_map(|folder| files::find_version_icon(&folder));
     let texture = state
-        .app_folder(&exe.display_name)
+        .app_folder(&app.name)
         .and_then(|folder| files::find_icon(&folder))
         .into_iter()
         .chain(version_icons)
         .find_map(|path| load_icon(&path));
     let image = match texture {
         Some(texture) => gtk::Image::from_paintable(Some(&texture)),
-        None => gtk::Image::from_icon_name(match exe.kind {
-            ExecutableType::Script => "text-x-script",
+        None => gtk::Image::from_icon_name(match app.kind {
+            AppType::Script => "text-x-script",
             _ => "application-x-executable",
         }),
     };

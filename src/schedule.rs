@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
-use crate::state::{State, UpdateStrategy};
+use crate::state::{State, AutoUpdate};
 
 /// The units' name: `entwine-update.service` and `entwine-update.timer`.
 const UNIT: &str = "entwine-update";
@@ -30,8 +30,8 @@ fn units_folder() -> PathBuf {
 /// any app. (Not just for the apps there are now: one added later is
 /// updated without anything else having to change.)
 pub fn wanted(state: &State) -> bool {
-    let on = |strategy: UpdateStrategy| strategy != UpdateStrategy::Off;
-    on(state.overridable.update_strategy) || state.executables.iter().any(|exe| exe.overridable.update_strategy.is_some_and(on))
+    let on = |auto: AutoUpdate| auto != AutoUpdate::Off;
+    on(state.defaults.auto_update) || state.apps.iter().any(|app| app.overrides.auto_update.is_some_and(on))
 }
 
 /// The program a service file runs: its `ExecStart`, as `service` writes it.
@@ -424,12 +424,12 @@ mod tests {
     fn wanted_while_any_auto_update_is_on() {
         let mut state = State::default();
         assert!(wanted(&state), "daily, by default");
-        state.overridable.update_strategy = UpdateStrategy::Off;
+        state.defaults.auto_update = AutoUpdate::Off;
         assert!(!wanted(&state));
-        let app: crate::state::Executable =
-            serde_json::from_value(serde_json::json!({ "displayName": "Foo", "type": "appImage", "overridable": { "updateStrategy": "hourly" } }))
+        let app: crate::state::App =
+            serde_json::from_value(serde_json::json!({ "name": "Foo", "type": "appImage", "overrides": { "autoUpdate": "hourly" } }))
                 .unwrap();
-        state.executables.push(app);
+        state.apps.push(app);
         assert!(wanted(&state));
     }
 }

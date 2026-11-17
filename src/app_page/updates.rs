@@ -9,7 +9,7 @@ use gtk::glib;
 
 use crate::widgets::override_row;
 use crate::releases::{self, Found, Release};
-use crate::state::{Executable, Outcome, State, UpdateStrategy};
+use crate::state::{App, Outcome, State, AutoUpdate};
 use crate::{Ctx, ops};
 
 /// Each app's update check or install, by app name: kept here rather than
@@ -34,16 +34,16 @@ enum UpdateState {
 /// Auto update, and a button that checks for the latest version, which
 /// becomes "Install Latest Version" when there's a newer one. Returns the
 /// group and a function that redraws it from the current state.
-pub(super) fn updates_group(ctx: &Ctx, state: &State, exe: &Executable, reload: &Rc<dyn Fn()>) -> (adw::PreferencesGroup, Rc<dyn Fn()>) {
+pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn Fn()>) -> (adw::PreferencesGroup, Rc<dyn Fn()>) {
     let group = adw::PreferencesGroup::builder().title("Updates").build();
-    let name = exe.display_name.clone();
+    let name = app.name.clone();
 
     // The first choice ("Default") means "use the global setting".
     let auto = override_row(
         "Auto update",
-        state.overridable.update_strategy.label(),
-        UpdateStrategy::ALL.iter().map(|s| (*s, s.label().to_string())).collect(),
-        exe.overridable.update_strategy,
+        state.defaults.auto_update.label(),
+        AutoUpdate::ALL.iter().map(|s| (*s, s.label().to_string())).collect(),
+        app.overrides.auto_update,
         glib::clone!(#[strong] ctx, #[strong] name, move |value| {
             let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::AutoUpdate(value));
             ctx.report(result)
@@ -64,9 +64,9 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, exe: &Executable, reload: 
         #[weak] button,
         move || {
             let state = ctx.state.borrow();
-            let Some(exe) = state.app(&name) else { return };
+            let Some(app) = state.app(&name) else { return };
             let update = ctx.updates.borrow().states.get(&name).cloned();
-            draw_updates(&state, exe, update, &auto, &latest, &button);
+            draw_updates(&state, app, update, &auto, &latest, &button);
         }
     ));
     refresh();
@@ -88,16 +88,16 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, exe: &Executable, reload: 
 
 /// Show an app's update state: whether Auto update can be on, what the
 /// last check found, and what the button does next.
-fn draw_updates(state: &State, exe: &Executable, update: Option<UpdateState>, auto: &adw::ComboRow, latest: &adw::ActionRow, button: &gtk::Button) {
+fn draw_updates(state: &State, app: &App, update: Option<UpdateState>, auto: &adw::ComboRow, latest: &adw::ActionRow, button: &gtk::Button) {
     // With the pinned version as the oldest at the version limit, a newer
     // version has no room, so there's no point updating.
-    let blocked = state.update_blocked(exe);
+    let blocked = state.update_blocked(app);
     auto.set_sensitive(blocked.is_none());
     auto.set_subtitle(&blocked.as_ref().map(|why| format!("Unavailable: {why}")).unwrap_or_default());
 
     // Found earlier, but maybe installed since (e.g. by dropping its file).
     let update = match update {
-        Some(UpdateState::Found(Found::Newer(release))) => Some(UpdateState::Found(releases::decide(release, exe))),
+        Some(UpdateState::Found(Found::Newer(release))) => Some(UpdateState::Found(releases::decide(release, app))),
         update => update,
     };
 
@@ -105,12 +105,12 @@ fn draw_updates(state: &State, exe: &Executable, update: Option<UpdateState>, au
     button.set_label("Check for Latest Version");
     button.set_tooltip_text(None);
     button.set_sensitive(true);
-    let subtitle = match (releases::Source::of(exe), update) {
+    let subtitle = match (releases::Source::of(app), update) {
         (Err(why), _) => {
             button.set_sensitive(false);
             format!("Can't check: {why}")
         }
-        (_, None) => match exe.last_checked.as_deref().and_then(|when| when.split('T').next()) {
+        (_, None) => match app.last_checked.as_deref().and_then(|when| when.split('T').next()) {
             Some(day) => format!("Last checked {day}"),
             None => "Not checked yet".into(),
         },

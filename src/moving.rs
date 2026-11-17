@@ -37,7 +37,7 @@ pub fn back_to_library(ctx: &Ctx, name: &str, on_done: impl Fn() + 'static) {
     glib::spawn_future_local(glib::clone!(
         #[strong] ctx,
         async move {
-            let library = ctx.state.borrow().overridable.install_location.clone();
+            let library = ctx.state.borrow().defaults.library_location.clone();
             move_app(&ctx, &name, &library, on_done).await;
         }
     ));
@@ -49,7 +49,7 @@ pub fn choose_library_folder(ctx: &Ctx, on_done: impl Fn() + 'static) {
     glib::spawn_future_local(glib::clone!(
         #[strong] ctx,
         async move {
-            let current = ctx.state.borrow().overridable.install_location.clone();
+            let current = ctx.state.borrow().defaults.library_location.clone();
             let Some(to) = choose_folder(&ctx, "Choose Library Folder", &current).await else { return };
             move_library(&ctx, &to).await;
             on_done();
@@ -91,10 +91,10 @@ async fn move_app(ctx: &Ctx, name: &str, to: &Path, on_done: impl Fn()) {
 async fn move_library(ctx: &Ctx, to: &Path) {
     let names: Vec<String> = {
         let state = ctx.state.borrow();
-        if state.overridable.install_location == to {
+        if state.defaults.library_location == to {
             return;
         }
-        state.executables.iter().filter(|exe| exe.overridable.install_location.is_none()).map(|exe| exe.display_name.clone()).collect()
+        state.apps.iter().filter(|app| app.overrides.library_location.is_none()).map(|app| app.name.clone()).collect()
     };
     if !names.is_empty() && !check(ctx, &names, to).await {
         return;

@@ -6,8 +6,6 @@
 //!   adding, `entwine.json` first when removing);
 //! - this module compares them (at startup, and from "Rescan Library
 //!   Folder") and repairs what it safely can:
-//!   - a library from before apps had `versions` and `data` folders is
-//!     moved into them (see `migrate_layout`);
 //!   - leftover partial copies and empty folders are deleted
 //!     (nothing else is ever deleted here);
 //!   - versions whose files are gone are marked missing;
@@ -20,7 +18,7 @@ use std::io;
 use std::path::Path;
 
 use crate::files::{self, PARTIAL};
-use crate::state::{ASSETS, CORE, DATA, State, VERSIONS, is_plain};
+use crate::state::{CORE, DATA, State, VERSIONS, is_plain};
 
 /// An app folder in the library folder, as found on disk.
 #[derive(Debug, Clone)]
@@ -97,33 +95,6 @@ pub fn scan_app(app_dir: &Path, name: &str) -> io::Result<DiskApp> {
         versions.push(DiskVersion { name: version, files, folders });
     }
     Ok(DiskApp { name: name.to_string(), versions })
-}
-
-/// Move a library from before apps had `versions` and `data` folders into
-/// them: `<app>/<version>/` becomes `<app>/versions/<version>/core/`, and
-/// its `icon.png` (the one it came with, saved by Entwine) moves to
-/// `<app>/versions/<version>/assets/`. The icon the user chose,
-/// `<app>/icon.png`, moves to `<app>/assets/`. Anything already in its new
-/// place is left alone. Returns how many things moved.
-pub fn migrate_layout(root: &Path) -> io::Result<usize> {
-    let mut moved = 0;
-    for app in sorted_dirs(root)? {
-        let app_dir = root.join(&app);
-        for old in sorted_dirs(&app_dir)?.into_iter().filter(|name| ![VERSIONS, DATA, ASSETS].contains(&name.as_str())) {
-            let version_dir = app_dir.join(VERSIONS).join(&old);
-            let core = version_dir.join(CORE);
-            if version_dir.exists() {
-                continue;
-            }
-            fs::create_dir_all(&version_dir)?;
-            fs::rename(app_dir.join(&old), &core)?;
-            // Old version folders only ever held the program and this icon,
-            // so it can't be one of the version's own files.
-            moved += 1 + files::move_old_icon(&core, &version_dir.join(ASSETS))? as usize;
-        }
-        moved += files::move_old_icon(&app_dir, &app_dir.join(ASSETS))? as usize;
-    }
-    Ok(moved)
 }
 
 /// `fs::read_dir`, but a folder that doesn't exist is just empty.
@@ -203,66 +174,66 @@ fn remove_partials(dir: &Path) -> io::Result<usize> {
 /// Compare the library with what's on disk, and update the library to match
 /// where that's safe: mark missing versions, follow renamed folders.
 pub fn reconcile(state: &mut State, disk: &[DiskApp]) -> Report {
-    let on_disk = |app: &str, version: &str, file: &str| {
-        disk.iter().any(|a| a.name == app && a.versions.iter().any(|v| v.name == version && v.has(file)))
+    let on_disk = |name: &str, version: &str, file: &str| {
+        disk.iter().any(|a| a.name == name && a.versions.iter().any(|v| v.name == version && v.has(file)))
     };
     let mut report = Report::default();
 
-    for exe in &mut state.executables {
-        for v in &mut exe.versions {
-            v.missing = !on_disk(&exe.display_name, &v.version_name, &v.file_name);
+    for app in &mut state.apps {
+        for v in &mut app.versions {
+            v.missing = !on_disk(&app.name, &v.version_name, &v.file_name);
         }
     }
 
     // An app whose folder is gone, while exactly one folder the library
     // doesn't know holds all of its versions: it was renamed. (Only in the
     // library folder: an app kept elsewhere is only looked for there.)
-    for i in 0..state.executables.len() {
-        let exe = &state.executables[i];
-        let all_missing = !exe.versions.is_empty() && exe.versions.iter().all(|v| v.missing);
-        if exe.overridable.install_location.is_some() {
+    for i in 0..state.apps.len() {
+        let app = &state.apps[i];
+        let all_missing = !app.versions.is_empty() && app.versions.iter().all(|v| v.missing);
+        if app.overrides.library_location.is_some() {
             continue;
         }
-        if !all_missing || disk.iter().any(|a| a.name == exe.display_name) {
+        if !all_missing || disk.iter().any(|a| a.name == app.name) {
             continue;
         }
         let candidates: Vec<&DiskApp> = disk
             .iter()
             .filter(|a| state.app(&a.name).is_none())
-            .filter(|a| exe.versions.iter().all(|v| on_disk(&a.name, &v.version_name, &v.file_name)))
+            .filter(|a| app.versions.iter().all(|v| on_disk(&a.name, &v.version_name, &v.file_name)))
             .collect();
         let [found] = candidates[..] else { continue };
-        if state.check_new_name(Some(&exe.display_name), &found.name).is_err() {
+        if state.check_new_name(Some(&app.name), &found.name).is_err() {
             continue;
         }
-        let exe = &mut state.executables[i];
-        report.renamed.push((exe.display_name.clone(), found.name.clone()));
-        exe.display_name = found.name.clone();
-        for v in &mut exe.versions {
+        let app = &mut state.apps[i];
+        report.renamed.push((app.name.clone(), found.name.clone()));
+        app.name = found.name.clone();
+        for v in &mut app.versions {
             v.missing = false;
         }
     }
 
-    for exe in &state.executables {
-        for v in exe.versions.iter().filter(|v| v.missing) {
-            report.missing.push((exe.display_name.clone(), v.version_name.clone()));
+    for app in &state.apps {
+        for v in app.versions.iter().filter(|v| v.missing) {
+            report.missing.push((app.name.clone(), v.version_name.clone()));
         }
     }
 
     // Version folders the library doesn't know, holding a single file (and
     // nothing else: which file would be the program of one with several?).
-    for app in disk {
-        for v in &app.versions {
+    for found in disk {
+        for v in &found.versions {
             let known = state
-                .app(&app.name)
-                .is_some_and(|exe| exe.versions.iter().any(|x| x.version_name == v.name && !x.missing));
+                .app(&found.name)
+                .is_some_and(|app| app.versions.iter().any(|x| x.version_name == v.name && !x.missing));
             if let [file] = &v.files[..]
                 && v.folders.is_empty()
                 && !known
-                && is_plain(&app.name)
+                && is_plain(&found.name)
                 && is_plain(&v.name)
             {
-                report.unknown.push(Unknown { app: app.name.clone(), version: v.name.clone(), file: file.clone() });
+                report.unknown.push(Unknown { app: found.name.clone(), version: v.name.clone(), file: file.clone() });
             }
         }
     }
@@ -272,11 +243,11 @@ pub fn reconcile(state: &mut State, disk: &[DiskApp]) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{Executable, ExecutableType, Version};
+    use crate::state::{App, AppType, Version};
 
-    fn exe(name: &str, versions: &[&str]) -> Executable {
+    fn sample(name: &str, versions: &[&str]) -> App {
         serde_json::from_value(serde_json::json!({
-            "displayName": name,
+            "name": name,
             "type": "appImage",
             "versions": versions.iter().map(|v| serde_json::json!({
                 "versionName": v, "fileName": format!("{name}-{v}.AppImage"), "size": 1, "added": ""
@@ -296,21 +267,21 @@ mod tests {
     }
 
     fn missing(state: &State) -> Vec<bool> {
-        state.executables[0].versions.iter().map(|v: &Version| v.missing).collect()
+        state.apps[0].versions.iter().map(|v: &Version| v.missing).collect()
     }
 
     #[test]
     fn in_step() {
-        let mut state = State { executables: vec![exe("App", &["1.0", "2.0"])], ..Default::default() };
+        let mut state = State { apps: vec![sample("App", &["1.0", "2.0"])], ..Default::default() };
         let report = reconcile(&mut state, &[disk_app("App", &["1.0", "2.0"])]);
         assert!(report.missing.is_empty() && report.renamed.is_empty() && report.unknown.is_empty());
         assert_eq!(missing(&state), [false, false]);
-        assert_eq!(state.executables[0].kind, ExecutableType::AppImage);
+        assert_eq!(state.apps[0].kind, AppType::AppImage);
     }
 
     #[test]
     fn missing_versions_are_marked_not_removed() {
-        let mut state = State { executables: vec![exe("App", &["1.0", "2.0"])], ..Default::default() };
+        let mut state = State { apps: vec![sample("App", &["1.0", "2.0"])], ..Default::default() };
         let report = reconcile(&mut state, &[disk_app("App", &["2.0"])]);
         assert_eq!(report.missing, [("App".to_string(), "1.0".to_string())]);
         assert_eq!(missing(&state), [true, false]);
@@ -319,33 +290,33 @@ mod tests {
         // marked missing, nothing removed, and it all comes back next time.
         let report = reconcile(&mut state, &[]);
         assert_eq!(report.missing.len(), 2);
-        assert_eq!(state.executables[0].versions.len(), 2);
+        assert_eq!(state.apps[0].versions.len(), 2);
         reconcile(&mut state, &[disk_app("App", &["1.0", "2.0"])]);
         assert_eq!(missing(&state), [false, false]);
     }
 
     #[test]
     fn renamed_folder_is_followed() {
-        let mut state = State { executables: vec![exe("App", &["1.0"])], ..Default::default() };
+        let mut state = State { apps: vec![sample("App", &["1.0"])], ..Default::default() };
         // Renaming the folder doesn't rename the files inside it.
         let mut renamed = disk_app("App", &["1.0"]);
         renamed.name = "Renamed App".into();
         let report = reconcile(&mut state, &[renamed]);
         assert_eq!(report.renamed, [("App".to_string(), "Renamed App".to_string())]);
-        assert_eq!(state.executables[0].display_name, "Renamed App");
+        assert_eq!(state.apps[0].name, "Renamed App");
         assert!(report.missing.is_empty() && report.unknown.is_empty());
     }
 
     #[test]
     fn an_app_kept_elsewhere_is_never_found_renamed() {
-        let mut state = State { executables: vec![exe("App", &["1.0"])], ..Default::default() };
-        state.executables[0].overridable.install_location = Some("/mnt/no-such-drive".into());
+        let mut state = State { apps: vec![sample("App", &["1.0"])], ..Default::default() };
+        state.apps[0].overrides.library_location = Some("/mnt/no-such-drive".into());
         // Its drive isn't connected; a copy in the library folder isn't it.
         let mut copy = disk_app("App", &["1.0"]);
         copy.name = "Old Copy".into();
         let report = reconcile(&mut state, &[copy]);
         assert!(report.renamed.is_empty());
-        assert_eq!(state.executables[0].display_name, "App");
+        assert_eq!(state.apps[0].name, "App");
         assert_eq!(missing(&state), [true]);
     }
 
@@ -369,7 +340,7 @@ mod tests {
 
     #[test]
     fn ambiguous_rename_is_left_alone() {
-        let mut state = State { executables: vec![exe("App", &["1.0"])], ..Default::default() };
+        let mut state = State { apps: vec![sample("App", &["1.0"])], ..Default::default() };
         let (mut a, mut b) = (disk_app("App", &["1.0"]), disk_app("App", &["1.0"]));
         (a.name, b.name) = ("Copy A".into(), "Copy B".into());
         let disk = [a, b];
@@ -381,7 +352,7 @@ mod tests {
 
     #[test]
     fn unknown_folders_are_reported() {
-        let mut state = State { executables: vec![exe("App", &["1.0"])], ..Default::default() };
+        let mut state = State { apps: vec![sample("App", &["1.0"])], ..Default::default() };
         let mut cluttered = disk_app("Cluttered", &["1.0"]);
         cluttered.versions[0].files.push("README.txt".into());
         let disk = [disk_app("App", &["1.0", "2.0"]), disk_app("Other", &["3.1"]), cluttered];
@@ -393,46 +364,14 @@ mod tests {
 
     #[test]
     fn folder_versions_are_found_by_their_first_folder() {
-        let mut state = State { executables: vec![exe("Tool", &["1.0"])], ..Default::default() };
-        state.executables[0].versions[0].file_name = "bin/tool".into();
+        let mut state = State { apps: vec![sample("Tool", &["1.0"])], ..Default::default() };
+        state.apps[0].versions[0].file_name = "bin/tool".into();
         let disk = DiskApp {
             name: "Tool".into(),
             versions: vec![DiskVersion { name: "1.0".into(), files: vec!["README".into()], folders: vec!["bin".into(), "lib".into()] }],
         };
         let report = reconcile(&mut state, &[disk]);
         assert!(report.missing.is_empty() && report.unknown.is_empty());
-    }
-
-    #[test]
-    fn old_layout_is_moved_into_versions() {
-        let root = std::env::temp_dir().join(format!("entwine-migrate-{}", std::process::id()));
-        let write = |path: &str| {
-            let path = root.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "x").unwrap();
-        };
-        write("App/icon.png"); // chosen for the app
-        write("App/1.0/App-1.0.AppImage");
-        write("App/1.0/icon.svg"); // the one 1.0 came with
-        write("App/2.0/App-2.0.AppImage");
-        write("New/versions/1.0/core/icon.png"); // the version's own file
-        write("New/data/db");
-
-        // Two version folders, two icons.
-        assert_eq!(migrate_layout(&root).unwrap(), 4);
-        assert!(root.join("App/assets/icon.png").exists(), "the chosen icon covers all versions");
-        assert!(!root.join("App/icon.png").exists());
-        assert!(root.join("App/versions/1.0/core/App-1.0.AppImage").exists());
-        assert!(root.join("App/versions/1.0/assets/icon.svg").exists(), "the version's icon stays with it");
-        assert!(!root.join("App/versions/1.0/core/icon.svg").exists(), "core is only what was added");
-        assert!(root.join("App/versions/2.0/core/App-2.0.AppImage").exists());
-        assert!(!root.join("App/versions/2.0/assets").exists());
-        assert!(root.join("New/versions/1.0/core/icon.png").exists(), "the new layout is left as it is");
-        assert!(!root.join("New/versions/1.0/assets").exists());
-        assert!(root.join("New/data/db").exists());
-        assert_eq!(migrate_layout(&root).unwrap(), 0, "and it's only done once");
-        assert!(!root.join("App/versions/assets").exists(), "assets/ isn't taken for a version");
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

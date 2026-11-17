@@ -10,7 +10,7 @@ use gtk::glib;
 
 use crate::{Ctx, on_path, ops, schedule};
 use crate::widgets::{combo_row, home_relative, version_limit_rows};
-use crate::state::{DropAction, LibraryLayout, UpdateStrategy, VersionLimit};
+use crate::state::{AddAction, LibraryLayout, AutoUpdate, VersionLimit};
 
 pub fn show(ctx: &Ctx) {
     let page = adw::PreferencesPage::new();
@@ -31,7 +31,7 @@ fn library_group(ctx: &Ctx) -> adw::PreferencesGroup {
     // Apps kept in a folder of their own stay where they are.
     let folder = adw::ActionRow::builder()
         .title("Library folder")
-        .subtitle(home_relative(&state.overridable.install_location))
+        .subtitle(home_relative(&state.defaults.library_location))
         .use_markup(false)
         .build();
     let change = gtk::Button::builder()
@@ -45,21 +45,21 @@ fn library_group(ctx: &Ctx) -> adw::PreferencesGroup {
         #[weak] folder,
         move |_| {
             let shown = glib::clone!(#[strong] ctx, #[weak] folder, move || {
-                folder.set_subtitle(&home_relative(&ctx.state.borrow().overridable.install_location));
+                folder.set_subtitle(&home_relative(&ctx.state.borrow().defaults.library_location));
             });
             crate::moving::choose_library_folder(&ctx, shown);
         }
     ));
     group.add(&folder);
 
-    let actions = [DropAction::Copy, DropAction::Move];
-    let selected = actions.iter().position(|a| *a == state.drop_action).unwrap_or(0);
+    let actions = [AddAction::Copy, AddAction::Move];
+    let selected = actions.iter().position(|a| *a == state.add_action).unwrap_or(0);
     group.add(&combo_row(
         "When a file is added",
         &["Copy it into the library", "Move it into the library"],
         selected,
         glib::clone!(#[strong] ctx, move |i| {
-            let result = ops::set(&mut ctx.state.borrow_mut(), None, ops::Setting::DropAction(actions[i]));
+            let result = ops::set(&mut ctx.state.borrow_mut(), None, ops::Setting::AddAction(actions[i]));
             ctx.report(result)
         }),
     ));
@@ -97,7 +97,7 @@ fn versions_group(ctx: &Ctx) -> adw::PreferencesGroup {
         .build();
     let state = ctx.state.borrow();
 
-    let current = state.overridable.version_limit;
+    let current = state.defaults.version_limit;
     let start = match current {
         VersionLimit::Keep(n) => n,
         VersionLimit::Unlimited => state.min_global_limit().max(3),
@@ -126,16 +126,16 @@ fn updates_group(ctx: &Ctx) -> adw::PreferencesGroup {
         .title("Updates")
         .description("Apps released on GitHub are checked for a newer release, and it's installed, in the background: also while Entwine is closed. Each app can override this on its page, which can also check and install now.")
         .build();
-    let current = ctx.state.borrow().overridable.update_strategy;
-    let labels: Vec<&str> = UpdateStrategy::ALL.iter().map(|s| s.label()).collect();
-    let selected = UpdateStrategy::ALL.iter().position(|s| *s == current).unwrap_or(0);
+    let current = ctx.state.borrow().defaults.auto_update;
+    let labels: Vec<&str> = AutoUpdate::ALL.iter().map(|s| s.label()).collect();
+    let selected = AutoUpdate::ALL.iter().position(|s| *s == current).unwrap_or(0);
     let (background, last_run, refresh) = background_rows(ctx);
     group.add(&combo_row(
         "Auto update",
         &labels,
         selected,
         glib::clone!(#[strong] ctx, #[strong] refresh, move |i| {
-            let result = ops::set(&mut ctx.state.borrow_mut(), None, ops::Setting::AutoUpdate(Some(UpdateStrategy::ALL[i])));
+            let result = ops::set(&mut ctx.state.borrow_mut(), None, ops::Setting::AutoUpdate(Some(AutoUpdate::ALL[i])));
             let made = ctx.report(result);
             // (Which sets the timer up, or takes it away.)
             refresh();

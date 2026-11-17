@@ -5,7 +5,7 @@
 //! ```json
 //! {
 //!   "schemaVersion": 1,
-//!   "displayName": "PhotoCraft",
+//!   "name": "PhotoCraft",
 //!   "appId": "ai.storyteller.photocraft",
 //!   "sourceUrl": "https://github.com/storytold/photocraft",
 //!   "assetPattern": "photocraft-*-x86_64.AppImage",
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::inspect::github_repo;
 use crate::releases::Release;
-use crate::state::{Details, Executable, RunIn, check_folder_name};
+use crate::state::{Details, App, RunIn, check_folder_name};
 
 /// The recipe format this Entwine writes, in `schemaVersion`. A recipe
 /// saying a later one is refused: it may mean something this one can't do.
@@ -41,7 +41,7 @@ pub struct Recipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
     /// The app's GitHub repository (always there in a recipe that's been read).
@@ -101,24 +101,24 @@ impl Recipe {
     /// The recipe for an app in the library, to share: what anyone adding
     /// it needs, and nothing that's only true on this computer. `None`
     /// without a GitHub source (there'd be nothing to download).
-    pub fn of(exe: &Executable) -> Option<Recipe> {
-        let source_url = github_repo(exe.source_url.as_deref()?)?;
+    pub fn of(app: &App) -> Option<Recipe> {
+        let source_url = github_repo(app.source_url.as_deref()?)?;
         // The pattern updates use: the app's own, else its newest file's name
         // with the version as `*`.
-        let asset_pattern = exe.asset_pattern.clone().or_else(|| {
-            let newest = exe.versions.last()?;
+        let asset_pattern = app.asset_pattern.clone().or_else(|| {
+            let newest = app.versions.last()?;
             let pattern = newest.file_name.replacen(&newest.version_name, "*", 1);
             (pattern.contains('*') && !pattern.contains('/')).then_some(pattern)
         });
         Some(Recipe {
             schema_version: Some(FORMAT),
-            display_name: Some(exe.display_name.clone()),
-            app_id: exe.app_id.clone(),
+            name: Some(app.name.clone()),
+            app_id: app.app_id.clone(),
             source_url,
             asset_pattern,
-            homepage_url: exe.homepage_url.clone(),
-            run_in: Some(exe.run_in),
-            launch_options: Some(exe.launch_options.clone()).filter(|options| !options.is_empty()),
+            homepage_url: app.homepage_url.clone(),
+            run_in: Some(app.run_in),
+            launch_options: Some(app.launch_options.clone()).filter(|options| !options.is_empty()),
             release: None,
         })
     }
@@ -130,13 +130,13 @@ impl Recipe {
     /// What to call it before anything's downloaded: its name, else its
     /// repository's (`owner/repo`).
     pub fn title(&self) -> String {
-        self.display_name.clone().unwrap_or_else(|| self.source_url.trim_start_matches("https://github.com/").to_string())
+        self.name.clone().unwrap_or_else(|| self.source_url.trim_start_matches("https://github.com/").to_string())
     }
 
     /// Fill the Add to Library form's details in from the recipe: it knows
     /// the app better than its file does.
     pub fn apply(&self, details: &mut Details) {
-        if let Some(name) = self.display_name.as_deref().and_then(|name| check_folder_name(name).ok()) {
+        if let Some(name) = self.name.as_deref().and_then(|name| check_folder_name(name).ok()) {
             details.name = name;
         }
         details.app_id = self.app_id.clone().or(details.app_id.take());
@@ -182,7 +182,7 @@ mod tests {
         let problem = |text: &str| Recipe::parse(text).unwrap_err();
         assert!(problem("not json").contains("isn't valid JSON"));
         assert!(problem("[1, 2]").contains("JSON object"));
-        assert!(problem(r#"{ "displayName": "PhotoCraft" }"#).contains("sourceUrl"));
+        assert!(problem(r#"{ "name": "PhotoCraft" }"#).contains("sourceUrl"));
         assert!(problem(r#"{ "sourceUrl": "https://gitlab.com/a/b" }"#).contains("GitHub"));
         assert!(problem(r#"{ "schemaVersion": 2, "sourceUrl": "https://github.com/a/b" }"#).contains("newer version"));
         assert!(problem(r#"{ "sourceUrl": "https://github.com/a/b", "launchOptions": "--name \"oops" }"#).contains("launch options"));
@@ -192,34 +192,34 @@ mod tests {
     #[test]
     fn an_entry_from_entwine_json_works_and_only_shareable_parts_count() {
         let entry = r#"{
-            "displayName": "Krokiet", "type": "elf", "appId": null, "pinnedVersion": "1.0", "executable": true,
+            "name": "Krokiet", "type": "program", "appId": null, "pinnedVersion": "1.0", "executable": true,
             "versions": [{ "versionName": "1.0", "fileName": "krokiet", "size": 1, "added": "" }],
             "sourceUrl": "https://github.com/qarmin/czkawka", "assetPattern": "linux_krokiet_*", "runIn": "data",
-            "overridable": { "installLocation": "/mnt/mine", "updateStrategy": "off", "versionLimit": 9 }
+            "overrides": { "libraryLocation": "/mnt/mine", "autoUpdate": "off", "versionLimit": 9 }
         }"#;
         let recipe = Recipe::parse(entry).unwrap();
-        assert_eq!(recipe.display_name.as_deref(), Some("Krokiet"));
+        assert_eq!(recipe.name.as_deref(), Some("Krokiet"));
         assert_eq!(recipe.asset_pattern.as_deref(), Some("linux_krokiet_*"));
         assert_eq!(recipe.run_in, Some(RunIn::Data));
         assert_eq!(recipe.to_review(), [("Run in", "App's data folder".to_string())]);
         // Written back out, none of the rest is there.
         let json = recipe.to_json();
-        for left_out in ["versions", "pinnedVersion", "overridable", "installLocation", "executable", "type"] {
+        for left_out in ["versions", "pinnedVersion", "overrides", "libraryLocation", "executable", "type"] {
             assert!(!json.contains(left_out), "{left_out} isn't shared");
         }
     }
 
     #[test]
     fn a_library_app_exports_what_others_need() {
-        let exe: Executable = serde_json::from_value(serde_json::json!({
-            "displayName": "PhotoCraft", "type": "appImage", "appId": "ai.storyteller.photocraft",
+        let app: App = serde_json::from_value(serde_json::json!({
+            "name": "PhotoCraft", "type": "appImage", "appId": "ai.storyteller.photocraft",
             "sourceUrl": "https://github.com/storytold/photocraft",
             "versions": [{ "versionName": "2.0", "fileName": "photocraft-2.0-x86_64.AppImage", "size": 1, "added": "" }],
             "launchOptions": "%command% --fast",
-            "overridable": { "installLocation": "/mnt/mine", "versionLimit": 9 }
+            "overrides": { "libraryLocation": "/mnt/mine", "versionLimit": 9 }
         }))
         .unwrap();
-        let recipe = Recipe::of(&exe).unwrap();
+        let recipe = Recipe::of(&app).unwrap();
         assert_eq!(recipe.asset_pattern.as_deref(), Some("photocraft-*-x86_64.AppImage"), "the pattern updates would use");
         assert_eq!(recipe.schema_version, Some(FORMAT));
         let json = recipe.to_json();
@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(Recipe::parse(&json).unwrap(), recipe, "and reads back the same");
 
         // Nothing to download from: no recipe.
-        let local: Executable = serde_json::from_value(serde_json::json!({ "displayName": "Tool", "type": "elf" })).unwrap();
+        let local: App = serde_json::from_value(serde_json::json!({ "name": "Tool", "type": "program" })).unwrap();
         assert!(Recipe::of(&local).is_none());
     }
 
@@ -236,7 +236,7 @@ mod tests {
     fn it_fills_in_the_form() {
         let mut details = Details { name: "photocraft-2.0-x86_64".into(), app_id: Some("from.the.file".into()), ..Default::default() };
         let recipe = Recipe::parse(
-            r#"{ "displayName": "PhotoCraft", "sourceUrl": "https://github.com/a/b", "launchOptions": "--fast", "runIn": "version" }"#,
+            r#"{ "name": "PhotoCraft", "sourceUrl": "https://github.com/a/b", "launchOptions": "--fast", "runIn": "version" }"#,
         )
         .unwrap();
         recipe.apply(&mut details);

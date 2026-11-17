@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use gtk::glib;
 
-use super::{Executable, ExecutableType, Overrides, RunIn, VersionLimit, State, UpdateStrategy, Version};
+use super::{App, AppType, Overrides, RunIn, VersionLimit, State, AutoUpdate, Version};
 use crate::inspect::{Inspection, Kind};
 use crate::version;
 
@@ -30,7 +30,7 @@ pub const CORE: &str = "core";
 /// What adding a dropped file to the library will do (or did).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    NewExecutable,
+    NewApp,
     /// Added as a new version, and it's the active one now (it's the
     /// newest, and no version is pinned).
     Active,
@@ -38,7 +38,7 @@ pub enum Outcome {
     /// pinned, or newer than the one added.
     NotActive { active: String },
     AlreadyKnown,
-    /// Not added: the executable already has `limit` versions, and making
+    /// Not added: the app already has `limit` versions, and making
     /// room would mean removing this one, or (`pinned`) the pinned version.
     AtLimit { limit: usize, pinned: Option<String> },
     /// Not added: a different app with the same name is already in the library.
@@ -52,7 +52,7 @@ pub enum Outcome {
     /// Not added as a new version: it's a different type of file from the
     /// app it was meant for (a script, say, for an AppImage), so it's a
     /// different app.
-    DifferentType { file: ExecutableType, app: ExecutableType },
+    DifferentType { file: AppType, app: AppType },
     /// Not added as a new version: the app it was meant for is no longer
     /// in the library.
     AppGone,
@@ -73,7 +73,7 @@ pub enum Target {
 /// Planning first means nothing is recorded unless the copy/move succeeds.
 pub struct Plan {
     /// The library entry for this file, holding just this one version.
-    pub entry: Executable,
+    pub entry: App,
     pub outcome: Outcome,
     /// Where the file will be copied or moved to.
     pub destination: PathBuf,
@@ -119,7 +119,7 @@ impl Plan {
     }
 
     /// The folder the app's folder is in: the library folder, or the app's
-    /// own location (see `Overrides::install_location`).
+    /// own location (see `Overrides::library_location`).
     pub fn location(&self) -> PathBuf {
         let mut folder = self.version_folder();
         // `<location>/<app>/versions/<version>`
@@ -204,7 +204,7 @@ pub struct Committed {
 
 impl State {
     /// The plan for a downloaded update of the app named `name`.
-    /// Returns `None` for files that aren't executables (folders, archives, ...).
+    /// Returns `None` for files that aren't apps (folders, archives, ...).
     pub fn plan_update(&self, info: &Inspection, name: &str) -> Option<Plan> {
         let target = Target::VersionOf(name.to_string());
         let mut details = self.details(info, &target);
@@ -226,37 +226,37 @@ impl State {
             Target::VersionOf(name) => self.app(name),
         };
         if let Some(app) = app {
-            details.name = app.display_name.clone();
+            details.name = app.name.clone();
         }
-        details.overrides = Some(app.map(|exe| exe.overridable.clone()).unwrap_or_default());
-        details.run_in = Some(app.map(|exe| exe.run_in).unwrap_or_default());
-        details.launch_options = Some(app.map(|exe| exe.launch_options.clone()).unwrap_or_default());
+        details.overrides = Some(app.map(|app| app.overrides.clone()).unwrap_or_default());
+        details.run_in = Some(app.map(|app| app.run_in).unwrap_or_default());
+        details.launch_options = Some(app.map(|app| app.launch_options.clone()).unwrap_or_default());
         details
     }
 
     /// Work out what adding this file would do, with the details chosen
     /// for it, without changing anything. Returns `None` for files that
-    /// aren't executables (folders, archives, ...).
+    /// aren't apps (folders, archives, ...).
     pub fn plan_with(&self, info: &Inspection, details: &Details, target: &Target) -> Option<Plan> {
         let mut entry = new_entry(info, details)?;
         let outcome = match target {
             Target::NewApp => match self.find_app(&entry) {
-                Some(existing) => Outcome::BelongsTo { app: existing.display_name.clone() },
+                Some(existing) => Outcome::BelongsTo { app: existing.name.clone() },
                 // A different app with the same name would share its folder.
-                None if self.app(&entry.display_name).is_some() => Outcome::NameTaken,
-                None => Outcome::NewExecutable,
+                None if self.app(&entry.name).is_some() => Outcome::NameTaken,
+                None => Outcome::NewApp,
             },
             Target::VersionOf(name) => match self.app(name) {
                 None => Outcome::AppGone,
                 Some(app) => {
                     // Install into the app's folder, with the same
                     // permissions as its other versions.
-                    entry.display_name = app.display_name.clone();
+                    entry.name = app.name.clone();
                     entry.executable = app.executable;
-                    let other = self.find_app(&entry).filter(|other| other.display_name != app.display_name);
+                    let other = self.find_app(&entry).filter(|other| other.name != app.name);
                     let version = entry.versions[0].clone();
                     if let Some(other) = other {
-                        Outcome::DifferentApp { other: Some(other.display_name.clone()) }
+                        Outcome::DifferentApp { other: Some(other.name.clone()) }
                     } else if app.is_same_app(&entry) == Some(false) {
                         Outcome::DifferentApp { other: None }
                     } else if entry.kind != app.kind {
@@ -276,12 +276,12 @@ impl State {
         // A new app goes where the form says; a new version, wherever its
         // app is (it's only ever moved as a whole).
         let location = match target {
-            Target::NewApp => details.overrides.as_ref().and_then(|o| o.install_location.clone()),
+            Target::NewApp => details.overrides.as_ref().and_then(|o| o.library_location.clone()),
             Target::VersionOf(name) => Some(self.location_of(name).to_path_buf()),
         };
-        let location = location.unwrap_or_else(|| self.overridable.install_location.clone());
+        let location = location.unwrap_or_else(|| self.defaults.library_location.clone());
         let destination = location
-            .join(&entry.display_name)
+            .join(&entry.name)
             .join(VERSIONS)
             .join(&version.version_name)
             .join(CORE)
@@ -308,18 +308,18 @@ impl State {
         // installed. (Its folder may be another app's.)
         let refuse = |outcome| Committed { outcome, retired: vec![destination.clone()] };
         // Find by index rather than holding a reference: Rust won't let us
-        // keep a `&mut` into `executables` while also reading `self`.
+        // keep a `&mut` into `apps` while also reading `self`.
         let index = match &target {
             Target::NewApp => {
                 if let Some(existing) = self.find_app(&entry) {
-                    return refuse(Outcome::BelongsTo { app: existing.display_name.clone() });
+                    return refuse(Outcome::BelongsTo { app: existing.name.clone() });
                 }
-                if self.app(&entry.display_name).is_some() {
+                if self.app(&entry.name).is_some() {
                     return refuse(Outcome::NameTaken);
                 }
                 entry.versions = vec![version];
                 if let Some(overrides) = overrides {
-                    entry.overridable = overrides;
+                    entry.overrides = overrides;
                 }
                 if let Some(run_in) = run_in {
                     entry.run_in = run_in;
@@ -327,127 +327,125 @@ impl State {
                 if let Some(options) = launch_options {
                     entry.launch_options = options;
                 }
-                self.executables.push(entry);
-                return Committed { outcome: Outcome::NewExecutable, retired: Vec::new() };
+                self.apps.push(entry);
+                return Committed { outcome: Outcome::NewApp, retired: Vec::new() };
             }
-            Target::VersionOf(name) => match self.executables.iter().position(|exe| exe.display_name == *name) {
+            Target::VersionOf(name) => match self.apps.iter().position(|app| app.name == *name) {
                 Some(index) => index,
                 None => return refuse(Outcome::AppGone),
             },
         };
-        let existing = &self.executables[index];
+        let existing = &self.apps[index];
         if has_version(existing, &version) {
             return Committed { outcome: Outcome::AlreadyKnown, retired: Vec::new() };
         }
         let version_limit = self.limit_with(existing, overrides.as_ref());
 
-        let exe = &mut self.executables[index];
-        let name = version.version_name.clone();
-        let added = version.added.clone();
-        let (outcome, removed) = exe.add_version(version, version_limit.limit());
-        let display_name = exe.display_name.clone();
+        let app = &mut self.apps[index];
+        let version_name = version.version_name.clone();
+        let (outcome, removed) = app.add_version(version, version_limit.limit());
+        let name = app.name.clone();
 
         if let Outcome::AtLimit { .. } = outcome {
             // Only possible if another drop got in first: the file has
             // already been installed, so retire its folder again.
-            let retired = self.version_folder(&display_name, &name).into_iter().collect();
+            let retired = self.version_folder(&name, &version_name).into_iter().collect();
             return Committed { outcome, retired };
         }
 
         // Keep anything we already knew; only fill in gaps.
-        exe.app_id = exe.app_id.take().or(entry.app_id);
-        exe.source_url = exe.source_url.take().or(entry.source_url);
-        exe.asset_pattern = exe.asset_pattern.take().or(entry.asset_pattern);
-        exe.homepage_url = exe.homepage_url.take().or(entry.homepage_url);
-        exe.last_updated = Some(added);
+        app.app_id = app.app_id.take().or(entry.app_id);
+        app.source_url = app.source_url.take().or(entry.source_url);
+        app.asset_pattern = app.asset_pattern.take().or(entry.asset_pattern);
+        app.homepage_url = app.homepage_url.take().or(entry.homepage_url);
         if let Some(overrides) = overrides {
             // Where it is changes only by moving it.
-            let install_location = exe.overridable.install_location.take();
-            exe.overridable = Overrides { install_location, ..overrides };
+            let library_location = app.overrides.library_location.take();
+            app.overrides = Overrides { library_location, ..overrides };
         }
         if let Some(run_in) = run_in {
-            exe.run_in = run_in;
+            app.run_in = run_in;
         }
         if let Some(options) = launch_options {
-            exe.launch_options = options;
+            app.launch_options = options;
         }
 
-        let retired = removed.iter().filter_map(|v| self.version_folder(&display_name, &v.version_name)).collect();
+        let retired = removed.iter().filter_map(|v| self.version_folder(&name, &v.version_name)).collect();
         Committed { outcome, retired }
     }
 
     /// The app in the library this entry reliably is (see
-    /// `Executable::is_same_app`), if any.
-    pub fn find_app(&self, entry: &Executable) -> Option<&Executable> {
-        self.executables.iter().find(|exe| exe.is_same_app(entry) == Some(true))
+    /// `App::is_same_app`), if any.
+    pub fn find_app(&self, entry: &App) -> Option<&App> {
+        self.apps.iter().find(|app| app.is_same_app(entry) == Some(true))
     }
 
-    /// Look up an executable by its display name (which is also its folder name).
-    pub fn app(&self, name: &str) -> Option<&Executable> {
-        self.executables.iter().find(|exe| exe.display_name == name)
+    /// Look up an app by its name (which is also its folder name).
+    pub fn app(&self, name: &str) -> Option<&App> {
+        self.apps.iter().find(|app| app.name == name)
     }
 
-    pub fn app_mut(&mut self, name: &str) -> Option<&mut Executable> {
-        self.executables.iter_mut().find(|exe| exe.display_name == name)
+    pub fn app_mut(&mut self, name: &str) -> Option<&mut App> {
+        self.apps.iter_mut().find(|app| app.name == name)
     }
 
-    /// How many versions this executable keeps, counting its own override.
-    pub fn version_limit(&self, exe: &Executable) -> VersionLimit {
-        exe.overridable.version_limit.unwrap_or(self.overridable.version_limit)
+    /// How many versions this app keeps, counting its own override.
+    pub fn version_limit(&self, app: &App) -> VersionLimit {
+        app.overrides.version_limit.unwrap_or(self.defaults.version_limit)
     }
 
-    /// The version limit an executable would have with these settings of
+    /// The version limit an app would have with these settings of
     /// its own (`None`: the ones it has).
-    fn limit_with(&self, exe: &Executable, overrides: Option<&Overrides>) -> VersionLimit {
-        let own = overrides.map_or(exe.overridable.version_limit, |o| o.version_limit);
-        own.unwrap_or(self.overridable.version_limit)
+    fn limit_with(&self, app: &App, overrides: Option<&Overrides>) -> VersionLimit {
+        let own = overrides.map_or(app.overrides.version_limit, |o| o.version_limit);
+        own.unwrap_or(self.defaults.version_limit)
     }
 
-    /// How often this executable updates on its own, counting its own override.
-    pub fn update_strategy(&self, exe: &Executable) -> UpdateStrategy {
-        exe.overridable.update_strategy.unwrap_or(self.overridable.update_strategy)
+    /// How often this app updates on its own, counting its own override.
+    pub fn auto_update(&self, app: &App) -> AutoUpdate {
+        app.overrides.auto_update.unwrap_or(self.defaults.auto_update)
     }
 
-    /// Why a newer version of this executable can't be installed, if it
+    /// Why a newer version of this app can't be installed, if it
     /// can't: it's at its limit, and the pinned version is its oldest, so
     /// making room would mean removing the pinned version or a newer one.
     /// (Versions older than the pinned one are removed to make room.)
-    pub fn update_blocked(&self, exe: &Executable) -> Option<String> {
-        if let Some(problem) = self.location_problem(&exe.display_name) {
+    pub fn update_blocked(&self, app: &App) -> Option<String> {
+        if let Some(problem) = self.location_problem(&app.name) {
             return Some(problem);
         }
-        let limit = self.version_limit(exe).limit()?;
-        let pinned = exe.pinned_version.as_ref()?;
-        let oldest = exe.versions.first()?;
-        (exe.versions.len() >= limit && oldest.version_name == *pinned)
+        let limit = self.version_limit(app).limit()?;
+        let pinned = app.pinned_version.as_ref()?;
+        let oldest = app.versions.first()?;
+        (app.versions.len() >= limit && oldest.version_name == *pinned)
             .then(|| format!("The version limit ({limit}) is reached and {pinned} is pinned"))
     }
 
-    /// Why an executable can't keep to `version_limit`, if it can't: it
+    /// Why an app can't keep to `version_limit`, if it can't: it
     /// already has more than that. (Lowering the limit never removes
     /// versions; the user has to choose which to remove.)
-    pub fn limit_problem(&self, exe: &Executable, version_limit: VersionLimit) -> Option<String> {
+    pub fn limit_problem(&self, app: &App, version_limit: VersionLimit) -> Option<String> {
         let limit = version_limit.limit()?;
-        let count = exe.versions.len();
+        let count = app.versions.len();
         (count > limit).then(|| {
-            format!("“{}” has {count} versions. Remove some of them first to keep fewer.", exe.display_name)
+            format!("“{}” has {count} versions. Remove some of them first to keep fewer.", app.name)
         })
     }
 
-    /// The same check for the global limit, against every executable that
+    /// The same check for the global limit, against every app that
     /// uses it (has no override of its own).
     pub fn global_limit_problem(&self, version_limit: VersionLimit) -> Option<String> {
-        self.executables
+        self.apps
             .iter()
-            .filter(|exe| exe.overridable.version_limit.is_none())
-            .max_by_key(|exe| exe.versions.len())
-            .and_then(|exe| self.limit_problem(exe, version_limit))
+            .filter(|app| app.overrides.version_limit.is_none())
+            .max_by_key(|app| app.versions.len())
+            .and_then(|app| self.limit_problem(app, version_limit))
     }
 
-    /// The lowest global limit allowed: the most versions any executable
+    /// The lowest global limit allowed: the most versions any app
     /// using the global limit has.
     pub fn min_global_limit(&self) -> u32 {
-        let most = self.executables.iter().filter(|exe| exe.overridable.version_limit.is_none()).map(|exe| exe.versions.len());
+        let most = self.apps.iter().filter(|app| app.overrides.version_limit.is_none()).map(|app| app.versions.len());
         most.max().unwrap_or(1).max(1) as u32
     }
 
@@ -455,19 +453,19 @@ impl State {
     /// else the library folder. (The library folder, too, for an app that
     /// isn't in the library.)
     pub fn location_of(&self, name: &str) -> &Path {
-        let own = self.app(name).and_then(|exe| exe.overridable.install_location.as_deref());
-        own.unwrap_or(&self.overridable.install_location)
+        let own = self.app(name).and_then(|app| app.overrides.library_location.as_deref());
+        own.unwrap_or(&self.defaults.library_location)
     }
 
     /// Why an app's location can't be used, if it can't: one of its own
     /// that isn't there (on a drive that isn't connected, say). The library
     /// folder is always usable: it's made when it's first needed.
     pub fn location_problem(&self, name: &str) -> Option<String> {
-        let location = self.app(name)?.overridable.install_location.as_deref()?;
+        let location = self.app(name)?.overrides.library_location.as_deref()?;
         (!location.is_dir()).then(|| unavailable(location))
     }
 
-    /// The executable's folder, if its name is a plain folder name.
+    /// The app's folder, if its name is a plain folder name.
     pub fn app_folder(&self, name: &str) -> Option<PathBuf> {
         is_plain(name).then(|| self.location_of(name).join(name))
     }
@@ -479,7 +477,7 @@ impl State {
 
     /// Where a version's folder is, whether or not the names are safe (for
     /// planning; see `version_folder`).
-    fn install_location_of(&self, name: &str, version: &str) -> PathBuf {
+    fn version_folder_unchecked(&self, name: &str, version: &str) -> PathBuf {
         self.location_of(name).join(name).join(VERSIONS).join(version)
     }
 
@@ -489,19 +487,19 @@ impl State {
         is_inside(&version.file_name).then(|| folder.join(&version.file_name))
     }
 
-    /// The installed file of every version of an executable.
+    /// The installed file of every version of an app.
     pub fn version_files(&self, name: &str) -> Vec<PathBuf> {
-        let Some(exe) = self.app(name) else { return Vec::new() };
-        exe.versions.iter().filter_map(|v| self.version_file(name, v)).collect()
+        let Some(app) = self.app(name) else { return Vec::new() };
+        app.versions.iter().filter_map(|v| self.version_file(name, v)).collect()
     }
 
     /// Pin a version, so it's the one that runs even once newer ones are
     /// installed, or (`None`) unpin, so the newest runs.
     pub fn pin_version(&mut self, name: &str, version: Option<&str>) {
-        if let Some(exe) = self.app_mut(name)
-            && version.is_none_or(|version| exe.versions.iter().any(|v| v.version_name == version))
+        if let Some(app) = self.app_mut(name)
+            && version.is_none_or(|version| app.versions.iter().any(|v| v.version_name == version))
         {
-            exe.pinned_version = version.map(str::to_string);
+            app.pinned_version = version.map(str::to_string);
         }
     }
 
@@ -512,17 +510,17 @@ impl State {
     /// left with no versions is removed from the library.
     pub fn remove_version(&mut self, name: &str, version: &str) -> Result<PathBuf, &'static str> {
         let folder = self.version_folder(name, version).ok_or("That version's folder name isn't safe to remove")?;
-        let exe = self.app_mut(name).ok_or("That app isn't in the library")?;
-        let target = exe.versions.iter().find(|v| v.version_name == version).ok_or("That version isn't in the library")?;
-        if !target.missing && exe.versions.iter().filter(|v| !v.missing).count() == 1 {
+        let app = self.app_mut(name).ok_or("That app isn't in the library")?;
+        let target = app.versions.iter().find(|v| v.version_name == version).ok_or("That version isn't in the library")?;
+        if !target.missing && app.versions.iter().filter(|v| !v.missing).count() == 1 {
             return Err("This is the app's only version; remove the app instead");
         }
-        exe.versions.retain(|v| v.version_name != version);
-        if exe.pinned_version.as_deref() == Some(version) {
-            exe.pinned_version = None;
+        app.versions.retain(|v| v.version_name != version);
+        if app.pinned_version.as_deref() == Some(version) {
+            app.pinned_version = None;
         }
-        if exe.versions.is_empty() {
-            self.executables.retain(|exe| exe.display_name != name);
+        if app.versions.is_empty() {
+            self.apps.retain(|app| app.name != name);
         }
         Ok(folder)
     }
@@ -530,32 +528,32 @@ impl State {
     /// Add a file that's already in the library folder (found by a rescan)
     /// under the app and version folders it's in. Nothing is moved, and
     /// nothing is removed for the version limit.
-    pub fn adopt(&mut self, info: &Inspection, app: &str, version: &str, executable: bool) -> Option<Outcome> {
+    pub fn adopt(&mut self, info: &Inspection, name: &str, version: &str, executable: bool) -> Option<Outcome> {
         let mut details = Details::detected(info, executable);
-        details.name = app.to_string();
+        details.name = name.to_string();
         details.version = version.to_string();
         let mut entry = new_entry(info, &details)?;
         // `new_entry` cleans names up; these are the folders the file is in.
-        entry.display_name = app.to_string();
+        entry.name = name.to_string();
         entry.versions[0].version_name = version.to_string();
-        let Some(exe) = self.app_mut(app) else {
-            self.executables.push(entry);
-            return Some(Outcome::NewExecutable);
+        let Some(app) = self.app_mut(name) else {
+            self.apps.push(entry);
+            return Some(Outcome::NewApp);
         };
         let version = entry.versions.remove(0);
-        if has_version(exe, &version) {
+        if has_version(app, &version) {
             return Some(Outcome::AlreadyKnown);
         }
-        Some(exe.add_version(version, None).0)
+        Some(app.add_version(version, None).0)
     }
 
-    /// Remove an executable and all its versions from the library. Returns
+    /// Remove an app and all its versions from the library. Returns
     /// its folder, for the caller to move to the Trash.
     pub fn remove_app(&mut self, name: &str) -> Option<PathBuf> {
         let folder = self.app_folder(name)?;
-        let before = self.executables.len();
-        self.executables.retain(|exe| exe.display_name != name);
-        (self.executables.len() < before).then_some(folder)
+        let before = self.apps.len();
+        self.apps.retain(|app| app.name != name);
+        (self.apps.len() < before).then_some(folder)
     }
 
     /// Check a name the user typed for an app (`renaming`: the app's current
@@ -569,7 +567,7 @@ impl State {
             return Err("Names can't contain “/”, start with “.”, or be over 100 characters".into());
         }
         if let Some(other) = self.app(name)
-            && Some(other.display_name.as_str()) != renaming
+            && Some(other.name.as_str()) != renaming
         {
             return Err(format!("“{name}” is already the name of an app in the library"));
         }
@@ -592,8 +590,8 @@ impl State {
         if from.exists() {
             fs::rename(&from, &to).map_err(|e| format!("Couldn't rename its folder: {e}"))?;
         }
-        if let Some(exe) = self.app_mut(old) {
-            exe.display_name = new.clone();
+        if let Some(app) = self.app_mut(old) {
+            app.name = new.clone();
         }
         Ok(new)
     }
@@ -601,14 +599,14 @@ impl State {
     /// The folder holding one version. `None` if either name isn't a plain
     /// folder name, so a hand-edited `..` in `entwine.json` can never
     /// point a deletion outside the library.
-    pub fn version_folder(&self, display_name: &str, version_name: &str) -> Option<PathBuf> {
-        (is_plain(display_name) && is_plain(version_name)).then(|| self.install_location_of(display_name, version_name))
+    pub fn version_folder(&self, name: &str, version_name: &str) -> Option<PathBuf> {
+        (is_plain(name) && is_plain(version_name)).then(|| self.version_folder_unchecked(name, version_name))
     }
 
     /// The folder holding a version's own files, in its version folder (see
     /// `CORE`). `None` as for `version_folder`.
-    pub fn core_folder(&self, display_name: &str, version_name: &str) -> Option<PathBuf> {
-        Some(self.version_folder(display_name, version_name)?.join(CORE))
+    pub fn core_folder(&self, name: &str, version_name: &str) -> Option<PathBuf> {
+        Some(self.version_folder(name, version_name)?.join(CORE))
     }
 }
 
@@ -628,12 +626,12 @@ pub fn is_inside(path: &str) -> bool {
     !path.is_empty() && Path::new(path).components().all(|part| matches!(part, std::path::Component::Normal(_)))
 }
 
-impl Executable {
+impl App {
     /// Whether two entries are reliably the same app, or reliably
     /// different ones, going by the strongest identifier both have: the app
     /// ID, else where it's released. `None` when they don't both have
     /// either: then there's no telling (a name says nothing reliable).
-    fn is_same_app(&self, other: &Executable) -> Option<bool> {
+    fn is_same_app(&self, other: &App) -> Option<bool> {
         if let (Some(a), Some(b)) = (&self.app_id, &other.app_id) {
             return Some(a == b);
         }
@@ -703,16 +701,15 @@ impl Executable {
 }
 
 /// A fresh library entry for an inspected file, holding just its one version.
-fn new_entry(info: &Inspection, details: &Details) -> Option<Executable> {
+fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
     let kind = match info.kind {
-        Kind::AppImage | Kind::AppImageLegacy => ExecutableType::AppImage,
-        Kind::Elf => ExecutableType::Elf,
-        Kind::Script => ExecutableType::Script,
+        Kind::AppImage | Kind::AppImageLegacy => AppType::AppImage,
+        Kind::Elf => AppType::Program,
+        Kind::Script => AppType::Script,
         Kind::Archive(_) | Kind::Folder | Kind::Other => return None,
     };
-    let timestamp = timestamp_now();
-    Some(Executable {
-        display_name: folder_name(&details.name),
+    Some(App {
+        name: folder_name(&details.name),
         kind,
         app_id: details.app_id.clone(),
         pinned_version: None,
@@ -721,7 +718,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<Executable> {
             version_name: folder_name(&details.version),
             file_name: info.file_name.clone(),
             size: info.size,
-            added: timestamp.clone(),
+            added: timestamp_now(),
             sha256: None,
             asset_id: None,
             missing: false,
@@ -729,13 +726,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<Executable> {
         source_url: details.source_url.clone(),
         asset_pattern: details.asset_pattern.clone(),
         homepage_url: details.homepage_url.clone(),
-        overridable: details.overrides.clone().unwrap_or_default(),
-        // No embedded icon? A GitHub owner's avatar is better than nothing.
-        icon_url: match (&info.meta.icon, &details.source_url) {
-            (None, Some(url)) => crate::inspect::github_avatar(url),
-            _ => None,
-        },
-        last_updated: Some(timestamp),
+        overrides: details.overrides.clone().unwrap_or_default(),
         last_checked: None,
         run_in: details.run_in.unwrap_or_default(),
         launch_options: details.launch_options.clone().unwrap_or_default(),
@@ -764,8 +755,8 @@ fn now(pattern: &str) -> String {
 
 /// Is this version already in the library? (A missing one doesn't count:
 /// adding it again restores it.)
-fn has_version(exe: &Executable, version: &Version) -> bool {
-    exe.versions.iter().any(|v| {
+fn has_version(app: &App, version: &Version) -> bool {
+    app.versions.iter().any(|v| {
         !v.missing
             && (v.version_name == version.version_name || (v.file_name == version.file_name && v.size == version.size))
     })
