@@ -2,12 +2,13 @@
 //! user timer runs `entwine update --scheduled` every hour, which updates
 //! the apps that are due by their Auto update setting (see `ops::due`).
 //!
-//! The timer is there whenever Auto update is on (as it is by default, daily)
-//! for the library or any app, and gone when it's off for all of them:
-//! `sync` sets it up or takes it away, when the window opens, whenever Auto
-//! update is changed and on `entwine rescan`; it also starts it again if
-//! it's been stopped or disabled. It runs whichever copy of Entwine set it
-//! up last. Run while the window is open, it's carried out there (see
+//! The timer is wanted whenever Auto update is on (as it is by default,
+//! daily) for the library or any app, and not when it's off for all of
+//! them. `sync` sets it up or takes it away: whenever Auto update is
+//! changed, and when the user asks (Sync, or `entwine sync`: see
+//! `ops::sync_preferences`), which also starts it again if it's been stopped or
+//! disabled. Opening the window only looks. It runs whichever copy of
+//! Entwine set it up last. Run while the window is open, it's carried out there (see
 //! `cli`). `status` asks systemd how it is, and how its last run went.
 
 use std::collections::HashMap;
@@ -223,8 +224,18 @@ impl Status {
         }
     }
 
+    /// Whether `sync` can put the `problem` right: not if systemd can't
+    /// be asked.
+    pub fn fixable(&self, wanted: bool) -> bool {
+        self.problem(wanted).is_some() && self.systemd.is_ok()
+    }
+
     /// Whether it's on, and if it's working: one line.
     pub fn summary(&self, wanted: bool) -> String {
+        // (A new library's: not something gone wrong.)
+        if wanted && !self.set_up {
+            return "Not set up yet".into();
+        }
         if let Some(problem) = self.problem(wanted) {
             return format!("Not working: {problem}");
         }
@@ -294,12 +305,12 @@ pub fn sync(wanted: bool) -> Result<Option<String>, String> {
     systemctl(&["enable", "--now", &timer])?;
     // Not taken on trust: asked again.
     if let Some(still) = status().problem(true) {
-        return Err(format!("Updating in the background isn't working: {still}"));
+        return Err(format!("Updating in the background still isn't working after setting it up: {still}"));
     }
     Ok(match problem {
         _ if !before.set_up => Some("Apps are now checked for updates every hour, in the background".into()),
         // (A new program to run, but otherwise working: nothing to tell.)
-        Some(problem) => Some(format!("Updating in the background is working again ({problem})")),
+        Some(_) => Some("Updating in the background is working again".into()),
         None => None,
     })
 }
@@ -403,7 +414,7 @@ mod tests {
 
         let off = Status { set_up: false, program: None, systemd: Ok(Systemd::default()) };
         assert_eq!(off.problem(false), None);
-        assert_eq!(off.summary(true), "Not working: it isn't set up");
+        assert_eq!(off.summary(true), "Not set up yet");
         assert!(off.summary(false).starts_with("Off"));
     }
 

@@ -158,16 +158,16 @@ fn command_line_group(ctx: &Ctx) -> adw::PreferencesGroup {
         .active(ctx.state.borrow().add_to_path)
         .build();
     let link = adw::ActionRow::builder().title("Link").use_markup(false).build();
-    let fix = gtk::Button::builder()
-        .label("Fix")
+    let sync_button = gtk::Button::builder()
+        .label("Sync")
         .valign(gtk::Align::Center)
-        .tooltip_text("Make the link again, to this copy of Entwine")
+        .tooltip_text("Make or remove the link, as Add to PATH says, to this copy of Entwine")
         .build();
-    link.add_suffix(&fix);
+    link.add_suffix(&sync_button);
     let refresh: Rc<dyn Fn()> = Rc::new(glib::clone!(
         #[strong] ctx,
         #[weak] link,
-        #[weak] fix,
+        #[weak] sync_button,
         move || {
             let wanted = ctx.state.borrow().add_to_path;
             let status = on_path::status();
@@ -175,12 +175,13 @@ fn command_line_group(ctx: &Ctx) -> adw::PreferencesGroup {
             // Nothing to say while it's off, and nothing's left behind.
             let problem = status.problem(wanted).is_some();
             link.set_visible(wanted || problem);
-            fix.set_visible(status.fixable(wanted));
+            sync_button.set_visible(status.fixable(wanted));
             if problem {
                 link.add_css_class("warning");
             } else {
                 link.remove_css_class("warning");
             }
+            crate::check_sync(&ctx);
         }
     ));
     add.connect_active_notify(glib::clone!(#[strong] ctx, #[strong] refresh, move |row| {
@@ -188,7 +189,7 @@ fn command_line_group(ctx: &Ctx) -> adw::PreferencesGroup {
         ctx.report(result);
         refresh();
     }));
-    fix.connect_clicked(glib::clone!(#[strong] ctx, #[strong] refresh, move |_| {
+    sync_button.connect_clicked(glib::clone!(#[strong] ctx, #[strong] refresh, move |_| {
         if let Err(why) = on_path::sync(ctx.state.borrow().add_to_path) {
             ctx.toast(&why);
         }
@@ -201,33 +202,35 @@ fn command_line_group(ctx: &Ctx) -> adw::PreferencesGroup {
 }
 
 /// The timer that updates apps in the background, as systemd has it (see
-/// `schedule::status`): whether it's working, with a button to fix it if
+/// `schedule::status`): whether it's working, with a button to sync it if
 /// it isn't, and how its last run went. With what refreshes them.
 fn background_rows(ctx: &Ctx) -> (adw::ActionRow, adw::ActionRow, Rc<dyn Fn()>) {
     let background = adw::ActionRow::builder().title("In the background").use_markup(false).build();
-    let fix = gtk::Button::builder()
-        .label("Fix")
+    let sync_button = gtk::Button::builder()
+        .label("Sync")
         .valign(gtk::Align::Center)
-        .tooltip_text("Set it up again, and start it")
+        .tooltip_text("Set the timer up and start it, or take it away, as Auto update says")
         .build();
-    background.add_suffix(&fix);
+    background.add_suffix(&sync_button);
     let last_run = adw::ActionRow::builder().title("Last run").use_markup(false).build();
     let refresh: Rc<dyn Fn()> = Rc::new(glib::clone!(
         #[strong] ctx,
         #[weak] background,
-        #[weak] fix,
+        #[weak] sync_button,
         #[weak] last_run,
         move || {
             let wanted = schedule::wanted(&ctx.state.borrow());
             let status = schedule::status();
             background.set_subtitle(&status.summary(wanted));
             let problem = status.problem(wanted).is_some();
-            fix.set_visible(problem);
+            sync_button.set_visible(status.fixable(wanted));
             if problem {
                 background.add_css_class("warning");
             } else {
                 background.remove_css_class("warning");
             }
+            // The window's banner says the same.
+            crate::check_sync(&ctx);
             // What it printed: what it installed, or what went wrong.
             match status.last_run() {
                 Some((how, output)) => {
@@ -239,7 +242,7 @@ fn background_rows(ctx: &Ctx) -> (adw::ActionRow, adw::ActionRow, Rc<dyn Fn()>) 
             }
         }
     ));
-    fix.connect_clicked(glib::clone!(
+    sync_button.connect_clicked(glib::clone!(
         #[strong] ctx,
         #[strong] refresh,
         move |_| {

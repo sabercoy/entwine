@@ -143,6 +143,9 @@ pub struct Ctx {
     pub waiting: Rc<RefCell<recent::Waiting>>,
     /// The Recent tab's list: one row per dropped file, newest first.
     pub recent: gtk::ListBox,
+    /// Says when the system is out of sync with Auto update or Add to
+    /// PATH, with a button that syncs it (see `check_sync`).
+    pub sync_banner: adw::Banner,
 }
 
 impl Ctx {
@@ -216,6 +219,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
         running: shared.store().running,
         waiting: Rc::default(),
         recent: recent_list.clone(),
+        sync_banner: adw::Banner::new(""),
     };
     ctx.library.connect(&ctx);
     // So commands carried out while it's open can show their changes.
@@ -261,6 +265,15 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     header.pack_end(&menu_button);
 
     main_view.add_top_bar(&header);
+    main_view.add_top_bar(&ctx.sync_banner);
+    ctx.sync_banner.connect_button_clicked(glib::clone!(#[strong] ctx, move |_| {
+        let done = ops::sync_preferences(&ctx.state.borrow());
+        if !done.message.is_empty() {
+            ctx.toast(&done.message);
+        }
+        ctx.report(Ok(done));
+        check_sync(&ctx);
+    }));
     main_view.set_content(Some(&views));
     ctx.nav.add(&adw::NavigationPage::builder().title(DISPLAY_NAME).tag("main").child(&main_view).build());
     ctx.toasts.set_child(Some(&ctx.nav));
@@ -438,17 +451,29 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     }
     // Bring the library in step with its folder (this also fills the list).
     library::check_library(&ctx);
-    // Updating in the background, while Auto update is on (see `schedule`).
-    match schedule::sync(schedule::wanted(&ctx.state.borrow())) {
-        Ok(Some(change)) => ctx.toast(&change),
-        Ok(None) => {}
-        Err(why) => ctx.toast(&format!("Couldn't set up updating in the background: {why}")),
-    }
-    // And the link that lets `entwine` be typed in a terminal, if it's wanted.
-    match on_path::sync(ctx.state.borrow().add_to_path) {
-        Ok(Some(change)) => ctx.toast(&change),
-        Ok(None) => {}
-        // (Too long for a toast, which shows one line: Preferences say it all.)
-        Err(_) => ctx.toast("Add to PATH isn't working: Preferences say why"),
-    }
+    // Whether the system is in sync with Auto update and Add to PATH:
+    // only looked at, not changed (see `check_sync`).
+    check_sync(&ctx);
+}
+
+/// Show the banner if the system is out of sync with Auto update (its
+/// timer) or Add to PATH (its link), and `ops::sync_preferences` can put
+/// it right: on asking, with the banner's button, never by itself.
+/// Preferences say what exactly is out of sync.
+pub fn check_sync(ctx: &Ctx) {
+    use ops::AutoUpdateSync;
+    let out = ops::out_of_sync(&ctx.state.borrow());
+    let (title, button) = match (out.auto_update, out.command_line) {
+        (None, false) => {
+            ctx.sync_banner.set_revealed(false);
+            return;
+        }
+        (Some(AutoUpdateSync::Enable), false) => ("Updating apps in the background can be enabled", "Enable"),
+        (Some(AutoUpdateSync::Sync), false) => ("Auto update preferences are out of sync", "Sync"),
+        (None, true) => ("Command line preferences are out of sync", "Sync"),
+        (Some(_), true) => ("Auto update and command line preferences are out of sync", "Sync"),
+    };
+    ctx.sync_banner.set_title(title);
+    ctx.sync_banner.set_button_label(Some(button));
+    ctx.sync_banner.set_revealed(true);
 }

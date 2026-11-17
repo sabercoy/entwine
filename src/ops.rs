@@ -1054,6 +1054,61 @@ fn set_library(state: &mut State, setting: Setting) -> Result<Done, String> {
     Ok(scheduled(done, state, auto_update))
 }
 
+/// Which preferences the system is out of sync with: Auto update, whose
+/// timer updates apps in the background (see `schedule`), and Add to
+/// PATH, whose link lets `entwine` be typed in a terminal (see
+/// `on_path`). Opening the window only looks (`out_of_sync`); they're put
+/// in sync only when the user asks (`sync_preferences`), or changes the
+/// setting.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OutOfSync {
+    pub auto_update: Option<AutoUpdateSync>,
+    /// The link isn't as Add to PATH says (and syncing can help).
+    pub command_line: bool,
+}
+
+/// What syncing would do for Auto update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoUpdateSync {
+    /// Set the timer up: it never has been (as for a new library).
+    Enable,
+    /// Mend it, or take it away (Auto update was turned off for every app).
+    Sync,
+}
+
+/// What `sync_preferences` would change, found without changing anything.
+/// (Not what it can't: systemd that can't be asked, or a PATH without
+/// `~/.local/bin`.)
+pub fn out_of_sync(state: &State) -> OutOfSync {
+    let wanted = crate::schedule::wanted(state);
+    let timer = crate::schedule::status();
+    let auto_update = timer.fixable(wanted).then_some(match wanted && !timer.set_up {
+        true => AutoUpdateSync::Enable,
+        false => AutoUpdateSync::Sync,
+    });
+    OutOfSync { auto_update, command_line: crate::on_path::status().fixable(state.add_to_path) }
+}
+
+/// Bring the system in sync with the preferences, as `out_of_sync` finds
+/// it: set the timer up or take it away, and make or remove the link.
+pub fn sync_preferences(state: &State) -> Done {
+    let mut changes = Vec::new();
+    let mut problems = Vec::new();
+    for result in [crate::schedule::sync(crate::schedule::wanted(state)), crate::on_path::sync(state.add_to_path)] {
+        match result {
+            Ok(Some(change)) => changes.push(change),
+            Ok(None) => {}
+            Err(why) => problems.push(why),
+        }
+    }
+    let message = match changes.is_empty() {
+        true if problems.is_empty() => "Already in sync".into(),
+        true => String::new(),
+        false => changes.join(". "),
+    };
+    Done { message, problems }
+}
+
 /// What launching an app runs (see `launch::command`), and the folder
 /// it's run in (see `RunIn`). `Err`: why it can't be launched.
 pub fn launch_command(state: &State, app: &crate::state::App, args: &[String]) -> Result<(Vec<std::ffi::OsString>, PathBuf), String> {

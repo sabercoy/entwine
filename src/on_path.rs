@@ -6,10 +6,11 @@
 //!
 //! Only while the setting is on (`addToPath`; off by default): `sync`
 //! makes the link when it's turned on, takes it away when it's turned
-//! off, and when the window opens and on `entwine rescan`, puts it back if
-//! it's gone, or points it at this copy of Entwine if it was moved (as the
-//! update timer does: see `schedule`). A file there that isn't Entwine's
-//! is never touched.
+//! off, and when the user asks (Sync, or `entwine sync`: see
+//! `ops::sync_preferences`), puts it back if it's gone, or points it at this copy of
+//! Entwine if it was moved (as the update timer does: see `schedule`).
+//! Opening the window only looks. A file there that isn't Entwine's is
+//! never touched.
 
 use std::io;
 use std::path::{Path, PathBuf};

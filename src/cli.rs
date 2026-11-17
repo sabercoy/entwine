@@ -145,14 +145,17 @@ enum Command {
         scheduled: bool,
     },
     /// Compare the library folder with the library: report missing files,
-    /// and files in the folder that aren't in the library. Also sets up the
-    /// timer that updates apps in the background again, if it's stopped,
-    /// and Add to PATH's link, if it's gone
+    /// and files in the folder that aren't in the library
     Rescan {
         /// Add the files that aren't in the library, where they are
         #[arg(long)]
         add: bool,
     },
+    /// Bring the system in sync with the Auto update and Add to PATH
+    /// preferences: set up (or take away) the timer that updates apps in
+    /// the background, and the link that lets entwine be typed in a
+    /// terminal. Needed after moving Entwine, say: entwine show says when
+    Sync,
     /// Print what Entwine finds in files, without adding them
     Inspect {
         #[arg(required = true)]
@@ -324,28 +327,15 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
         Command::Rescan { add } => {
             let state = &mut store.state.borrow_mut();
             out.out(&rescan_report(state, &scanned, add));
-            let mut done = if add && !scanned.unknown.is_empty() {
+            if add && !scanned.unknown.is_empty() {
                 let done = ops::add_unknown(state, &scanned.unknown);
                 scanned = ops::rescan(state, installing);
-                Some(done)
+                Ok(Some(done))
             } else {
-                None
-            };
-            // And the timer: set up, and running, if it should be.
-            match crate::schedule::sync(crate::schedule::wanted(state)) {
-                Ok(Some(change)) => out.out(&change),
-                Ok(None) => {}
-                // (Nothing more to say, but that.)
-                Err(why) => done.get_or_insert_with(|| ops::Done { message: String::new(), problems: Vec::new() }).problems.push(format!("Couldn't set up updating in the background: {why}")),
+                Ok(None)
             }
-            // And the link in ~/.local/bin, if it's wanted.
-            match crate::on_path::sync(state.add_to_path) {
-                Ok(Some(change)) => out.out(&change),
-                Ok(None) => {}
-                Err(why) => done.get_or_insert_with(|| ops::Done { message: String::new(), problems: Vec::new() }).problems.push(format!("Add to PATH isn't working: {why}")),
-            }
-            Ok(done)
         }
+        Command::Sync => Ok(Some(ops::sync_preferences(&store.state.borrow()))),
         command => change(&mut store.state.borrow_mut(), command, &mut renamed).map(Some),
     };
     let renamed = renamed.as_ref().map(|(old, new): &(String, String)| (old.as_str(), new.as_str()));
@@ -365,6 +355,8 @@ fn refresh_window(shared: &Shared, unknown: Option<Vec<Unknown>>, renamed: Optio
         ctx.library.show_unknown(unknown);
     }
     app_page::refresh_open(&ctx, renamed);
+    // (`entwine set` or `entwine sync` may have changed it.)
+    crate::check_sync(&ctx);
 }
 
 /// Where a command's output goes: the terminal it was typed in, wherever
@@ -693,6 +685,9 @@ fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setti
     })
 }
 
+/// What puts the timer, or the link, in sync (see `ops::sync_preferences`).
+const SYNC: &str = "Fix it with: entwine sync (or Sync in Entwine's window)";
+
 /// The timer that updates apps in the background, as systemd has it now:
 /// whether it's working, what it runs, and how its last run went.
 fn background(state: &State) -> String {
@@ -700,8 +695,8 @@ fn background(state: &State) -> String {
     let wanted = schedule::wanted(state);
     let status = schedule::status();
     let mut lines = vec![format!("Updating in the background: {}", lowercase_first(&status.summary(wanted)))];
-    if status.problem(wanted).is_some() {
-        lines.push("  Fix it with: entwine rescan (or by opening Entwine)".into());
+    if status.fixable(wanted) {
+        lines.push(format!("  {SYNC}"));
     }
     if let Some(program) = &status.program {
         lines.push(format!("  Runs:     {}", crate::widgets::home_relative(program)));
@@ -719,7 +714,7 @@ fn terminal(state: &State) -> String {
     let status = crate::on_path::status();
     let mut lines = vec![format!("  {}", status.summary(state.add_to_path))];
     if status.fixable(state.add_to_path) {
-        lines.push("  Fix it with: entwine rescan (or by opening Entwine)".into());
+        lines.push(format!("  {SYNC}"));
     }
     lines.join("\n")
 }
