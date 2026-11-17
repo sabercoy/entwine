@@ -751,3 +751,32 @@ fn an_apps_own_location_is_saved_relative_to_home() {
     let old: State = serde_json::from_str(r#"{ "apps": [{ "name": "A", "type": "appImage", "overrides": { "versionLimit": 2 } }] }"#).unwrap();
     assert_eq!(old.apps[0].overrides.library_location, None);
 }
+
+#[test]
+fn a_file_that_cant_be_loaded_is_kept_and_said() {
+    let dir = std::env::temp_dir().join(format!("entwine-load-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("entwine.json");
+    let broken = dir.join("entwine.json.broken");
+
+    // Missing: a new library, nothing to say.
+    let (state, problem) = super::read::<State>(&path);
+    assert!(state.apps.is_empty() && problem.is_none());
+
+    // Not valid: moved aside, never saved over.
+    std::fs::write(&path, "{ not json").unwrap();
+    let (state, problem) = super::read::<State>(&path);
+    assert!(state.apps.is_empty());
+    assert!(problem.unwrap().contains("isn't valid"));
+    assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{ not json");
+    assert!(!path.exists());
+
+    // Can't be read (a folder in its place, here): the same.
+    std::fs::remove_file(&broken).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let (_, problem) = super::read::<State>(&path);
+    assert!(problem.unwrap().contains("couldn't be read"));
+    assert!(broken.is_dir() && !path.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

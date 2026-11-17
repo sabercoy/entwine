@@ -58,7 +58,7 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
     }));
     let source = super::optional_row(ctx, &name, "Source (GitHub repository)", app.source_url.as_deref(), ops::Setting::Source, true, &changed);
     // Anything else can be saved, but can't be checked for releases.
-    let is_github = |text: &str| text.is_empty() || crate::inspect::github_repo(text).is_some();
+    let is_github = |text: &str| text.is_empty() || crate::releases::github_repo(text).is_some();
     widgets::mark(&source, is_github(app.source_url.as_deref().unwrap_or_default()));
     source.connect_changed(move |row| widgets::mark(row, is_github(row.text().trim())));
     group.add(&source);
@@ -71,7 +71,7 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
         AutoUpdate::ALL.iter().map(|s| (*s, s.label().to_string())).collect(),
         app.overrides.auto_update,
         glib::clone!(#[strong] ctx, #[strong] name, move |value| {
-            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::AutoUpdate(value));
+            let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), ops::Setting::AutoUpdate(value));
             ctx.report(result)
         }),
     );
@@ -89,7 +89,7 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
         #[weak] latest,
         #[weak] button,
         move || {
-            let state = ctx.state.borrow();
+            let state = ctx.store.state.borrow();
             let Some(app) = state.app(&name) else { return };
             let update = ctx.updates.borrow().states.get(&name).cloned();
             draw_updates(&state, app, update, &auto, &latest, &button);
@@ -180,7 +180,7 @@ fn set_update_state(ctx: &Ctx, name: &str, update: UpdateState) {
 }
 
 fn check_for_update(ctx: &Ctx, name: &str) {
-    if !matches!(ctx.state.borrow().app(name).map(releases::Source::of), Some(Ok(_))) {
+    if !matches!(ctx.store.state.borrow().app(name).map(releases::Source::of), Some(Ok(_))) {
         return;
     }
     set_update_state(ctx, name, UpdateState::Checking);
@@ -188,7 +188,7 @@ fn check_for_update(ctx: &Ctx, name: &str) {
         #[strong] ctx,
         #[to_owned] name,
         async move {
-            let update = match ops::check_update(&ctx.store(), &name).await {
+            let update = match ops::check_update(&ctx.store, &name).await {
                 Ok(found) => UpdateState::Found(found),
                 Err(why) => UpdateState::Failed(format!("Couldn't check: {why}")),
             };
@@ -206,7 +206,7 @@ fn install_update(ctx: &Ctx, name: &str, release: Release, reload: &Rc<dyn Fn()>
         #[to_owned] name,
         async move {
             let status = |status: &str| set_update_state(&ctx, &name, UpdateState::Installing(status.to_string()));
-            match ops::install_update(&ctx.store(), &name, &release, status).await {
+            match ops::install_update(&ctx.store, &name, &release, status).await {
                 Ok(updated) => {
                     if let Outcome::NotActive { active } = &updated.outcome {
                         ctx.toast(&format!("“{name}” {} was added, but {active} is still the active version", updated.version));

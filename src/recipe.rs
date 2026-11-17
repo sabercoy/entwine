@@ -23,7 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::inspect::github_repo;
+use crate::releases::github_repo;
 use crate::releases::Release;
 use crate::state::{Details, App, RunIn, check_folder_name};
 

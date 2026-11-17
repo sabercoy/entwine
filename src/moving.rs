@@ -14,7 +14,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::widgets::home_relative;
+use crate::system::home_relative;
 use crate::{Ctx, ops};
 
 /// Choose a folder to keep an app's folder in, and move it there.
@@ -24,7 +24,7 @@ pub fn choose_for_app(ctx: &Ctx, name: &str, on_done: impl Fn() + 'static) {
     glib::spawn_future_local(glib::clone!(
         #[strong] ctx,
         async move {
-            let current = ctx.state.borrow().location_of(&name).to_path_buf();
+            let current = ctx.store.state.borrow().location_of(&name).to_path_buf();
             let Some(to) = choose_folder(&ctx, &format!("Move {name} To"), &current).await else { return };
             move_app(&ctx, &name, &to, on_done).await;
         }
@@ -37,7 +37,7 @@ pub fn back_to_library(ctx: &Ctx, name: &str, on_done: impl Fn() + 'static) {
     glib::spawn_future_local(glib::clone!(
         #[strong] ctx,
         async move {
-            let library = ctx.state.borrow().defaults.library_location.clone();
+            let library = ctx.store.state.borrow().defaults.library_location.clone();
             move_app(&ctx, &name, &library, on_done).await;
         }
     ));
@@ -49,7 +49,7 @@ pub fn choose_library_folder(ctx: &Ctx, on_done: impl Fn() + 'static) {
     glib::spawn_future_local(glib::clone!(
         #[strong] ctx,
         async move {
-            let current = ctx.state.borrow().defaults.library_location.clone();
+            let current = ctx.store.state.borrow().defaults.library_location.clone();
             let Some(to) = choose_folder(&ctx, "Choose Library Folder", &current).await else { return };
             move_library(&ctx, &to).await;
             on_done();
@@ -69,14 +69,14 @@ pub async fn choose_folder(ctx: &Ctx, title: &str, start: &Path) -> Option<PathB
 }
 
 async fn move_app(ctx: &Ctx, name: &str, to: &Path, on_done: impl Fn()) {
-    if ctx.state.borrow().location_of(name) == to {
+    if ctx.store.state.borrow().location_of(name) == to {
         return;
     }
     if !check(ctx, &[name.to_string()], to).await {
         return;
     }
     let progress = Progress::new(ctx, &format!("Moving {name}"), to);
-    match ops::move_app(&ctx.store(), name, to, |status| progress.update(status), &progress.cancel).await {
+    match ops::move_app(&ctx.store, name, to, |status| progress.update(status), &progress.cancel).await {
         Ok(done) => {
             ctx.toast(&done.message);
             ctx.report(Ok(done));
@@ -90,7 +90,7 @@ async fn move_app(ctx: &Ctx, name: &str, to: &Path, on_done: impl Fn()) {
 
 async fn move_library(ctx: &Ctx, to: &Path) {
     let names: Vec<String> = {
-        let state = ctx.state.borrow();
+        let state = ctx.store.state.borrow();
         if state.defaults.library_location == to {
             return;
         }
@@ -100,7 +100,7 @@ async fn move_library(ctx: &Ctx, to: &Path) {
         return;
     }
     let progress = Progress::new(ctx, "Moving the Library", to);
-    let result = ops::move_library(&ctx.store(), to, |status| progress.update(status), &progress.cancel).await;
+    let result = ops::move_library(&ctx.store, to, |status| progress.update(status), &progress.cancel).await;
     progress.close();
     match result {
         Ok(done) => {
@@ -121,7 +121,7 @@ async fn move_library(ctx: &Ctx, to: &Path) {
 /// Whether the apps named can be moved to `to`, telling the user why not
 /// if they can't. Asks first if programs can't run from there.
 async fn check(ctx: &Ctx, names: &[String], to: &Path) -> bool {
-    match ops::check_move(&ctx.store(), names, to) {
+    match ops::check_move(&ctx.store, names, to) {
         Err(cant) => {
             alert(ctx, cant.heading, &cant.why, None).await;
             false

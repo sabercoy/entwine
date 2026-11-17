@@ -1,6 +1,6 @@
 //! The Recent tab: files dropped onto the window, one row each, newest
 //! first, showing what each one is and how adding it to the library went.
-//! Each program waits its turn for the Add to Library form (`add_form`)
+//! Each program waits its turn for the Add to Library form (`form`)
 //! before anything is copied or moved.
 //! Also `install`, the step that puts a file into the library, which
 //! downloaded updates go through too.
@@ -13,13 +13,14 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::adding::Addition;
+use super::addition::Addition;
+use super::form;
 use crate::files::Item;
 use crate::inspect::Inspection;
 use crate::recipe::Recipe;
 use crate::state::{AddAction, Outcome, Plan, Target};
 use crate::widgets::file_icon;
-use crate::{Ctx, add_form, files, ops, releases};
+use crate::{Ctx, files, ops, releases};
 
 /// Dropped programs waiting for their Add to Library form (or for the
 /// error saying why they can't be added). These are shown one at a time,
@@ -124,8 +125,8 @@ pub fn add_recipe(ctx: &Ctx, mut recipe: Recipe) {
         row.set_subtitle(&format!("{}\n{status}", recipe.source_url));
     });
     // Already in the library (from the same repository): nothing to download.
-    let existing = ctx.state.borrow().apps.iter().find(|app| {
-        app.source_url.as_deref().and_then(crate::inspect::github_repo).as_deref() == Some(recipe.source_url.as_str())
+    let existing = ctx.store.state.borrow().apps.iter().find(|app| {
+        app.source_url.as_deref().and_then(crate::releases::github_repo).as_deref() == Some(recipe.source_url.as_str())
     }).map(|app| app.name.clone());
     if let Some(existing) = existing {
         let problem = format!("It's already in the library, as {existing}");
@@ -323,13 +324,13 @@ fn show_next(ctx: &Ctx) {
 
     // Planned now, not on dropping: the library may have changed since.
     let refused = {
-        let state = ctx.state.borrow();
+        let state = ctx.store.state.borrow();
         let mut details = state.details(&info, &target);
         if let Some(recipe) = &recipe {
             recipe.apply(&mut details);
         }
         let plan = state.plan_with(&info, &details, &target);
-        plan.as_ref().and_then(add_form::refusal)
+        plan.as_ref().and_then(form::refusal)
     };
     if let Some((heading, body)) = refused {
         row.set_status(&format!("Not added: {body}"));
@@ -341,7 +342,7 @@ fn show_next(ctx: &Ctx) {
     }
 
     row.set_status("Checking its details…");
-    add_form::show(
+    form::show(
         ctx,
         addition.clone(),
         info,
@@ -351,7 +352,7 @@ fn show_next(ctx: &Ctx) {
             #[strong] ctx,
             #[strong] row,
             #[strong] recipe,
-            move |chosen: add_form::Chosen| {
+            move |chosen: form::Chosen| {
                 // Run the copy without blocking the window. `spawn_future_local`
                 // runs this `async` block on GTK's main loop; each `.await` lets
                 // the UI keep working until the copy has made progress.
@@ -362,7 +363,7 @@ fn show_next(ctx: &Ctx) {
                     #[strong] on_done,
                     #[strong] recipe,
                     async move {
-                        let add_form::Chosen { mut plan, info, action, icon, items } = chosen;
+                        let form::Chosen { mut plan, info, action, icon, items } = chosen;
                         // Downloaded for a recipe: so update checks know this
                         // file without reading it again (as for updates).
                         if let Some(release) = recipe.as_ref().and_then(|recipe| recipe.release.as_ref()) {
@@ -407,11 +408,11 @@ fn show_next(ctx: &Ctx) {
 /// Save the icon chosen in the form as the app's own (in its folder, the
 /// same as choosing one on its page), now that the app is in the library.
 fn save_chosen_icon(ctx: &Ctx, name: &str, icon: &[u8]) {
-    let folder = ctx.state.borrow().app_folder(name);
+    let folder = ctx.store.state.borrow().app_folder(name);
     let Some(folder) = folder else { return };
     match files::save_icon(&folder, icon) {
         Ok(()) => ctx.library.refresh(ctx),
-        Err(e) => ctx.toast(&format!("Couldn't save the icon for {name}: {e}")),
+        Err(e) => ctx.toast(&format!("Couldn't save the icon of “{name}”: {e}")),
     }
 }
 
@@ -438,7 +439,7 @@ fn offer_add(ctx: &Ctx, dropped: &Dropped) {
 pub async fn install(ctx: &Ctx, info: &Inspection, plan: Plan, items: &[Item], action: AddAction, status: impl Fn(&str)) -> Option<Outcome> {
     let name = plan.entry.name.clone();
     let version = plan.version().version_name.clone();
-    let result = ops::install(&ctx.store(), info, plan, items, action, &status).await;
+    let result = ops::install(&ctx.store, info, plan, items, action, &status).await;
     let (outcome, done) = match result {
         Ok(installed) => installed,
         Err(why) => {
@@ -449,12 +450,13 @@ pub async fn install(ctx: &Ctx, info: &Inspection, plan: Plan, items: &[Item], a
     // What's worth a toast, besides the status in its row.
     match &outcome {
         Outcome::NotActive { active } => ctx.toast(&format!("“{name}” {version} was added, but {active} is still the active version")),
-        Outcome::AtLimit { limit, .. } => {
-            ctx.toast(&format!("“{name}” {version} not added: at its limit of {limit} versions. Raise the limit or remove a version."))
-        }
-        Outcome::NameTaken => ctx.toast(&format!("An app named “{name}” already exists. Choose another name, or rename the existing one.")),
-        Outcome::BelongsTo { .. } | Outcome::DifferentApp { .. } | Outcome::DifferentType { .. } | Outcome::AppGone => {
-            ctx.toast(&add_form::refusal_text(&outcome, &name, &version));
+        refusing @ (Outcome::AtLimit { .. }
+        | Outcome::NameTaken
+        | Outcome::BelongsTo { .. }
+        | Outcome::DifferentApp { .. }
+        | Outcome::DifferentType { .. }
+        | Outcome::AppGone) => {
+            ctx.toast(&ops::refused(refusing, &name, &version, Some(ops::Via::Window)).unwrap_or_default());
         }
         Outcome::NewApp | Outcome::Active | Outcome::AlreadyKnown => {}
     }

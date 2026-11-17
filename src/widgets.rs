@@ -1,7 +1,6 @@
 //! Small widget helpers shared by several views.
 
 use std::cell::Cell;
-use std::path::Path;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -355,10 +354,3 @@ pub const RUN_IN_AND_LAUNCH_OPTIONS: &str = "“Run in” is the folder it's sta
      given without a full path. “Launch options” are added after the program, or, with %command% where the program \
      goes, are the whole command, as in Steam (MANGOHUD=1 %command% --fullscreen).";
 
-/// `/home/sam/Entwine/App/1.0` -> `~/Entwine/App/1.0`.
-pub fn home_relative(path: &Path) -> String {
-    match path.strip_prefix(glib::home_dir()) {
-        Ok(rest) => Path::new("~").join(rest).display().to_string(),
-        Err(_) => path.display().to_string(),
-    }
-}

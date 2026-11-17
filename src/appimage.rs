@@ -22,7 +22,8 @@ use object::read::ReadCache;
 use object::{Object, ObjectSection};
 use quick_xml::events::Event;
 
-use crate::inspect::{IconData, Metadata, fill, github_repo};
+use crate::inspect::{IconData, Metadata, fill};
+use crate::releases::github_repo;
 
 /// "Any kind of error". Lets `?` pass up I/O, ELF and SquashFS errors alike.
 type Error = Box<dyn std::error::Error>;

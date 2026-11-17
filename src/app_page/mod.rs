@@ -12,7 +12,8 @@ use gtk::{gdk, gio, glib};
 use crate::library::{app_icon, grid_icon_size, summary};
 use crate::state::{App, Outcome, RunIn, State, Target};
 use crate::widgets::{self, IconEditor, choose_icon_image};
-use crate::{Ctx, files, ops, recent};
+use crate::add::recent;
+use crate::{Ctx, files, ops, system};
 
 pub use updates::Updates;
 use updates::updates_group;
@@ -139,7 +140,7 @@ fn rebuild_later(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
         move || {
             // Removing its last (missing) version removes the app: go back
             // to the library, from its page or its All Versions page.
-            if ctx.state.borrow().app(&name).is_none() {
+            if ctx.store.state.borrow().app(&name).is_none() {
                 ctx.nav.pop_to_tag("main");
                 ctx.library.refresh(&ctx);
                 return;
@@ -165,7 +166,7 @@ fn fill_app_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
         move || rebuild_later(&ctx, &name, &toolbar)
     ));
 
-    let state = ctx.state.borrow();
+    let state = ctx.store.state.borrow();
     let Some(app) = state.app(name) else { return };
     let page = adw::PreferencesPage::new();
 
@@ -194,6 +195,23 @@ fn fill_app_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
     replace_page(toolbar, &page);
 }
 
+/// The first row in `widget` with this title.
+fn row_titled(widget: &gtk::Widget, title: &str) -> Option<adw::PreferencesRow> {
+    if let Some(row) = widget.downcast_ref::<adw::PreferencesRow>()
+        && row.title() == title
+    {
+        return Some(row.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        if let Some(row) = row_titled(&widget, title) {
+            return Some(row);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
 /// Show `page` in place of the one there, scrolled as far down as that
 /// one was: rebuilding after a change (to a row near the bottom, say)
 /// doesn't jump back to the top.
@@ -209,7 +227,28 @@ pub(super) fn replace_page(toolbar: &adw::ToolbarView, page: &adw::PreferencesPa
         None
     };
     let was = toolbar.content().as_ref().and_then(scrolled).map(|old| old.vadjustment().value());
+    // The row that had the keyboard focus (the one just changed, often):
+    // the same row on the new page gets it, rather than the back button.
+    let focused = toolbar
+        .root()
+        .and_then(|root| root.focus())
+        .filter(|focus| focus.is_ancestor(toolbar))
+        .and_then(|focus| focus.ancestor(adw::PreferencesRow::static_type()))
+        .and_downcast::<adw::PreferencesRow>()
+        .map(|row| row.title());
     toolbar.set_content(Some(page));
+    if let Some(title) = focused {
+        glib::idle_add_local_once(glib::clone!(#[weak] page, move || {
+            if let Some(row) = row_titled(page.upcast_ref(), &title) {
+                row.grab_focus();
+                // As if it had never left: the cursor after the text, not
+                // all of it selected (as focusing a text field does).
+                if let Some(entry) = row.downcast_ref::<adw::EntryRow>() {
+                    entry.set_position(-1);
+                }
+            }
+        }));
+    }
     let Some(was) = was.filter(|was| *was > 0.0) else { return };
     let Some(adjustment) = scrolled(page.upcast_ref()).map(|new| new.vadjustment()) else { return };
     // The new page has no height until it's laid out: scroll once it has,
@@ -295,7 +334,7 @@ fn launch_button(ctx: &Ctx, state: &State, app: &App) -> gtk::Button {
     let name = app.name.clone();
     button.connect_clicked(glib::clone!(#[strong] ctx, move |_| {
         let quit_early = glib::clone!(#[strong] ctx, move |why: String| ctx.toast(&why));
-        match ops::launch(&ctx.store(), &name, &[], quit_early) {
+        match ops::launch(&ctx.store, &name, &[], quit_early) {
             Ok(done) => ctx.toast(&done.message),
             Err(why) => ctx.toast(&why),
         }
@@ -316,7 +355,7 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
         #[strong] name,
         #[weak] toolbar,
         move |row| {
-            let result = ops::rename_app(&mut ctx.state.borrow_mut(), &name, &row.text());
+            let result = ops::rename_app(&mut ctx.store.state.borrow_mut(), &name, &row.text());
             match result {
                 Ok((new, done)) => {
                     ctx.report(Ok(done));
@@ -343,7 +382,7 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
         #[strong] ctx,
         #[strong] name,
         move |row| {
-            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::Executable(row.is_active()));
+            let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), ops::Setting::Executable(row.is_active()));
             ctx.report(result);
         }
     ));
@@ -356,7 +395,7 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
         #[weak] toolbar,
         #[upgrade_or] false,
         move |i| {
-            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::RunIn(RunIn::ALL[i]));
+            let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), ops::Setting::RunIn(RunIn::ALL[i]));
             ctx.report(result);
             // The Launch button starts it there.
             rebuild_later(&ctx, &name, &toolbar);
@@ -380,7 +419,7 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
         #[weak] toolbar,
         move |row| {
             let options = row.text().trim().to_string();
-            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::LaunchOptions(options));
+            let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), ops::Setting::LaunchOptions(options));
             // The Launch button starts it this way.
             if ctx.report(result) {
                 rebuild_later(&ctx, &name, &toolbar);
@@ -395,12 +434,12 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
 /// Where the app's folder is: in the library folder, or a folder of its
 /// own (another drive, say), with buttons to move it.
 fn location_row(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::ActionRow {
-    let state = ctx.state.borrow();
+    let state = ctx.store.state.borrow();
     let name = app.name.clone();
     let own = app.overrides.library_location.as_deref();
     let subtitle = match own {
-        Some(location) => widgets::home_relative(location),
-        None => format!("Library folder ({})", widgets::home_relative(&state.defaults.library_location)),
+        Some(location) => system::home_relative(location),
+        None => format!("Library folder ({})", system::home_relative(&state.defaults.library_location)),
     };
     let row = adw::ActionRow::builder().title("Location").subtitle(subtitle).use_markup(false).build();
     let problem = state.location_problem(&name);
@@ -470,7 +509,7 @@ pub(super) fn optional_row(
         #[to_owned] name,
         move |row| {
             let text = row.text().trim().to_string();
-            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), setting((!text.is_empty()).then_some(text)));
+            let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), setting((!text.is_empty()).then_some(text)));
             ctx.report(result);
             // Shown as it was saved (a GitHub page as its repository), or as
             // it still is, if it couldn't be.
@@ -491,7 +530,7 @@ fn folder_group(ctx: &Ctx, name: &str) -> adw::PreferencesGroup {
         }));
         row
     };
-    let state = ctx.state.borrow();
+    let state = ctx.store.state.borrow();
     group.add(&open("Open Folder", state.app_folder(name)));
     // Only once there is one: it's made when it's first needed.
     let data = state.data_folder(name).filter(|folder| folder.is_dir());
@@ -519,7 +558,7 @@ fn export_recipe(ctx: &Ctx, name: &str, recipe: &crate::recipe::Recipe) {
             let Ok(file) = chooser.save_future(Some(&ctx.window)).await else { return };
             let Some(path) = file.path() else { return };
             match std::fs::write(&path, json) {
-                Ok(()) => ctx.toast(&format!("Saved its recipe to {}", widgets::home_relative(&path))),
+                Ok(()) => ctx.toast(&format!("Saved its recipe to {}", system::home_relative(&path))),
                 Err(e) => ctx.toast(&format!("Couldn't save its recipe: {e}")),
             }
         }
@@ -537,7 +576,7 @@ fn remove_group(ctx: &Ctx, name: &str) -> adw::PreferencesGroup {
 
 fn confirm_remove(ctx: &Ctx, name: &str) {
     let dialog = adw::AlertDialog::new(
-        Some(&format!("Remove {name}?")),
+        Some(&format!("Remove “{name}”?")),
         Some("All of its versions, and its data folder, will be moved to the Trash."),
     );
     dialog.add_responses(&[("cancel", "_Cancel"), ("remove", "_Remove")]);
@@ -545,7 +584,7 @@ fn confirm_remove(ctx: &Ctx, name: &str) {
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
     dialog.connect_response(Some("remove"), glib::clone!(#[strong] ctx, #[to_owned] name, move |_, _| {
-        let result = ops::remove_app(&mut ctx.state.borrow_mut(), &name);
+        let result = ops::remove_app(&mut ctx.store.state.borrow_mut(), &name);
         ctx.report(result);
         ctx.nav.pop_to_tag("main");
         ctx.library.refresh(&ctx);

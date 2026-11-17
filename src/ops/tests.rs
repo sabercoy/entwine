@@ -1,0 +1,260 @@
+//! Tests for `ops`, against a library in a folder of their own.
+
+use super::*;
+use crate::state::{App, Defaults};
+use gtk::glib;
+
+fn sample(name: &str, versions: &[&str]) -> App {
+    serde_json::from_value(serde_json::json!({
+        "name": name,
+        "type": "appImage",
+        "versions": versions.iter().map(|v| serde_json::json!({
+            "versionName": v, "fileName": format!("{name}-{v}.AppImage"), "size": 1, "added": ""
+        })).collect::<Vec<_>>(),
+    }))
+    .unwrap()
+}
+
+/// A library whose folders aren't on disk, so nothing goes to the
+/// Trash (something already gone counts as moved there).
+fn library(apps: &[(&str, &[&str])]) -> State {
+    let library_location = std::env::temp_dir().join(format!("entwine-ops-{}-not-there", std::process::id()));
+    State {
+        defaults: Defaults { library_location, ..Default::default() },
+        apps: apps.iter().map(|(name, versions)| sample(name, versions)).collect(),
+        ..Default::default()
+    }
+}
+
+fn names(state: &State) -> Vec<&str> {
+    state.apps.iter().map(|app| app.name.as_str()).collect()
+}
+
+#[test]
+fn removing_an_app() {
+    let mut state = library(&[("Foo", &["1.0"]), ("Bar", &["2.0"])]);
+    let done = remove_app(&mut state, "Foo").unwrap();
+    assert!(done.problems.is_empty(), "{:?}", done.problems);
+    assert_eq!(names(&state), ["Bar"]);
+    assert_eq!(remove_app(&mut state, "Foo"), Err("“Foo” isn't in the library".into()));
+}
+
+#[test]
+fn removing_versions() {
+    let mut state = library(&[("Foo", &["1.0", "2.0"])]);
+    state.pin_version("Foo", Some("2.0"));
+    remove_version(&mut state, "Foo", "2.0").unwrap();
+    let foo = state.app("Foo").unwrap();
+    assert_eq!(foo.versions.len(), 1);
+    assert_eq!(foo.pinned_version, None, "removing the pinned version unpins");
+    assert!(remove_version(&mut state, "Foo", "1.0").is_err(), "the only version stays");
+    assert!(remove_version(&mut state, "Foo", "3.0").is_err());
+
+    // ...unless its file is missing: then the app goes with it.
+    state.app_mut("Foo").unwrap().versions[0].missing = true;
+    let done = remove_version(&mut state, "Foo", "1.0").unwrap();
+    assert!(done.message.contains("no longer in the library"), "{}", done.message);
+    assert!(state.apps.is_empty());
+}
+
+#[test]
+fn renaming() {
+    let mut state = library(&[("Foo", &["1.0"]), ("Bar", &["1.0"])]);
+    let (new, _) = rename_app(&mut state, "Foo", "  Baz ").unwrap();
+    assert_eq!(new, "Baz");
+    assert_eq!(names(&state), ["Baz", "Bar"]);
+    assert!(rename_app(&mut state, "Baz", "Bar").is_err(), "names are unique");
+    assert!(rename_app(&mut state, "Foo", "Qux").is_err(), "Foo is gone");
+}
+
+#[test]
+fn pinning() {
+    let mut state = library(&[("Foo", &["1.0", "2.0"])]);
+    pin(&mut state, "Foo", Some("1.0")).unwrap();
+    assert_eq!(state.app("Foo").unwrap().active().unwrap().version_name, "1.0");
+    assert!(pin(&mut state, "Foo", Some("3.0")).is_err());
+    pin(&mut state, "Foo", None).unwrap();
+    assert_eq!(state.app("Foo").unwrap().active().unwrap().version_name, "2.0");
+    assert!(pin(&mut state, "Foo", None).unwrap().message.contains("isn't pinned"));
+}
+
+#[test]
+fn rescanning_finds_missing_and_unknown_files() {
+    let mut state = library(&[("Foo", &["1.0", "2.0"])]);
+    let root = std::env::temp_dir().join(format!("entwine-ops-rescan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    state.defaults.library_location = root.clone();
+    let core = |app: &str, version: &str| root.join(app).join(VERSIONS).join(version).join(CORE);
+    for (app, version, file) in [("Foo", "1.0", "Foo-1.0.AppImage"), ("Bar", "1.0", "bar.AppImage")] {
+        std::fs::create_dir_all(core(app, version)).unwrap();
+        std::fs::write(core(app, version).join(file), "").unwrap();
+    }
+
+    let scanned = rescan(&mut state, false);
+    assert!(scanned.notes.is_empty(), "{:?}", scanned.notes);
+    assert_eq!(scanned.missing, [("Foo".to_string(), "2.0".to_string())]);
+    assert_eq!(state.app("Foo").unwrap().versions.iter().map(|v| v.missing).collect::<Vec<_>>(), [false, true]);
+    assert_eq!(scanned.unknown, [Unknown { app: "Bar".into(), version: "1.0".into(), file: "bar.AppImage".into() }]);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A script with a `storage` folder beside it, and a library to add it
+/// to, in a temporary folder of their own (`name`).
+fn script_and_library(name: &str) -> (PathBuf, PathBuf, State) {
+    let root = std::env::temp_dir().join(format!("entwine-ops-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let script = root.join("download/tool.sh");
+    std::fs::create_dir_all(root.join("download/storage")).unwrap();
+    std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut state = library(&[]);
+    state.defaults.library_location = root.join("library");
+    (root, script, state)
+}
+
+#[test]
+fn planning_an_addition() {
+    let (root, script, mut state) = script_and_library("plan");
+    let plan = plan_add(&state, &script, AddChoices::default()).unwrap();
+    assert_eq!(plan.plan.outcome, Outcome::NewApp);
+    assert_eq!(plan.items.len(), 1, "what's beside a file stays there unless asked");
+
+    let choices = || AddChoices { name: Some("Tool".into()), places: vec![("storage".into(), Place::Data)], ..Default::default() };
+    let plan = plan_add(&state, &script, choices()).unwrap();
+    assert_eq!(plan.plan.entry.name, "Tool");
+    assert_eq!(plan.items.len(), 2);
+    assert_eq!(plan.plan.entry.run_in, RunIn::Data, "runs where its data is");
+
+    let wrong = AddChoices { places: vec![("nope".into(), Place::Data)], ..Default::default() };
+    assert!(plan_add(&state, &script, wrong).err().unwrap().contains("there's: storage"));
+    assert!(plan_add(&state, &root.join("download/storage"), AddChoices::default()).err().unwrap().contains("no program"));
+
+    state.apps.push(sample("Tool", &["1.0"]));
+    assert!(plan_add(&state, &script, choices()).err().unwrap().contains("already in the library"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn installing_an_addition() {
+    let (root, script, state) = script_and_library("install");
+    let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
+    let choices = AddChoices {
+        version: Some("1.0".into()),
+        places: vec![("storage".into(), Place::Data)],
+        action: Some(AddAction::Move),
+        ..Default::default()
+    };
+    let AddPlan { addition, info, plan, items, action } = plan_add(&store.state.borrow(), &script, choices).unwrap();
+    let installing = install(&store, &info, plan, &items, action, |_| {});
+    let (outcome, done) = glib::MainContext::new().block_on(installing).unwrap();
+    addition.tidy_up();
+    assert_eq!(outcome, Outcome::NewApp, "{}", done.message);
+    assert!(done.problems.is_empty(), "{:?}", done.problems);
+    assert_eq!(store.installing.get(), 0);
+
+    let app = root.join("library/tool");
+    assert!(app.join("versions/1.0/core/tool.sh").is_file());
+    assert!(app.join("data/storage").is_dir());
+    assert!(!script.exists(), "moved");
+    let state = store.state.borrow();
+    assert_eq!(state.app("tool").unwrap().active().unwrap().version_name, "1.0");
+    drop(state);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn settings() {
+    let mut state = library(&[("Foo", &["1.0", "2.0", "3.0"])]);
+    state.defaults.version_limit = VersionLimit::Keep(5);
+    assert!(set(&mut state, None, Setting::VersionLimit(Some(VersionLimit::Keep(2)))).is_err(), "Foo has 3");
+    set(&mut state, None, Setting::VersionLimit(Some(VersionLimit::Keep(4)))).unwrap();
+    assert!(set(&mut state, Some("Foo"), Setting::VersionLimit(Some(VersionLimit::Keep(2)))).is_err());
+    set(&mut state, Some("Foo"), Setting::VersionLimit(Some(VersionLimit::Unlimited))).unwrap();
+    assert_eq!(state.app("Foo").unwrap().overrides.version_limit, Some(VersionLimit::Unlimited));
+    set(&mut state, Some("Foo"), Setting::VersionLimit(None)).unwrap();
+    assert_eq!(state.app("Foo").unwrap().overrides.version_limit, None);
+
+    assert!(set(&mut state, None, Setting::AutoUpdate(None)).is_err(), "the library's is the default");
+    assert!(set(&mut state, None, Setting::RunIn(RunIn::Data)).is_err(), "an app's");
+    assert!(set(&mut state, Some("Foo"), Setting::LibraryLayout(LibraryLayout::Grid)).is_err(), "the library's");
+    assert!(set(&mut state, Some("Foo"), Setting::LaunchOptions("\"unclosed".into())).is_err());
+    set(&mut state, Some("Foo"), Setting::Source(Some("https://github.com/owner/repo/releases".into()))).unwrap();
+    assert_eq!(state.app("Foo").unwrap().source_url.as_deref(), Some("https://github.com/owner/repo"));
+    set(&mut state, None, Setting::AddAction(AddAction::Move)).unwrap();
+    assert_eq!(state.add_action, AddAction::Move);
+}
+
+#[test]
+fn launching_needs_a_version_that_is_there() {
+    let mut state = library(&[("Foo", &["1.0"])]);
+    let (command, folder) = launch_command(&state, state.app("Foo").unwrap(), &[]).unwrap();
+    assert!(command[0].to_string_lossy().ends_with("Foo/versions/1.0/core/Foo-1.0.AppImage"), "{command:?}");
+    assert_eq!(folder, glib::home_dir());
+    state.app_mut("Foo").unwrap().versions[0].missing = true;
+    assert!(launch_command(&state, state.app("Foo").unwrap(), &[]).is_err());
+}
+
+#[test]
+fn moving_an_app_and_the_library() {
+    let (root, script, state) = script_and_library("move");
+    let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
+    let plan = plan_add(&store.state.borrow(), &script, AddChoices { version: Some("1.0".into()), ..Default::default() }).unwrap();
+    let context = glib::MainContext::new();
+    context.block_on(install(&store, &plan.info, plan.plan, &plan.items, plan.action, |_| {})).unwrap();
+
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let names = ["tool".to_string()];
+    assert!(check_move(&store, &names, &root.join("not-there")).is_err());
+    assert!(check_move(&store, &names, &root.join("library/tool/data")).is_err(), "not into itself");
+    check_move(&store, &names, &elsewhere).unwrap();
+    store.running.borrow_mut().push("tool".into());
+    assert!(check_move(&store, &names, &elsewhere).err().unwrap().why.contains("running"));
+    store.running.borrow_mut().clear();
+
+    let cancel = gio::Cancellable::new();
+    context.block_on(move_app(&store, "tool", &elsewhere, |_| {}, &cancel)).ok().unwrap();
+    assert!(elsewhere.join("tool/versions/1.0/core/tool.sh").is_file());
+    assert_eq!(store.state.borrow().location_of("tool"), elsewhere);
+
+    // Moving the library leaves apps kept elsewhere where they are.
+    let library = root.join("library2");
+    std::fs::create_dir_all(&library).unwrap();
+    context.block_on(move_library(&store, &library, |_| {}, &cancel)).unwrap();
+    assert_eq!(store.state.borrow().defaults.library_location, library);
+    assert_eq!(store.state.borrow().location_of("tool"), elsewhere);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn due_by_auto_update() {
+    let mut state = library(&[("Foo", &["1.0"]), ("Bar", &["1.0"])]);
+    state.app_mut("Foo").unwrap().source_url = Some("https://github.com/owner/foo".into());
+    let due = |state: &State, name: &str| due(state, state.app(name).unwrap());
+    assert!(due(&state, "Foo"), "never checked");
+    assert!(!due(&state, "Bar"), "can't be checked: no source");
+
+    let ago = |hours: i64| glib::DateTime::now_local().unwrap().add_hours(-hours as i32).unwrap().format_iso8601().unwrap().to_string();
+    state.app_mut("Foo").unwrap().last_checked = Some(ago(2));
+    assert!(!due(&state, "Foo"), "daily, by default");
+    state.app_mut("Foo").unwrap().overrides.auto_update = Some(AutoUpdate::Hourly);
+    assert!(due(&state, "Foo"));
+    state.app_mut("Foo").unwrap().last_checked = Some(state::timestamp_now());
+    assert!(!due(&state, "Foo"), "just checked");
+    state.app_mut("Foo").unwrap().overrides.auto_update = None;
+    state.app_mut("Foo").unwrap().last_checked = Some(ago(24));
+    assert!(due(&state, "Foo"), "a day ago");
+    state.defaults.auto_update = AutoUpdate::Off;
+    assert!(!due(&state, "Foo"), "Auto update off");
+}
+
+#[test]
+fn a_refusal_says_what_to_do_where_it_was_tried() {
+    let belongs = Outcome::BelongsTo { app: "Foo".into() };
+    let window = refused(&belongs, "Bar", "2.0", Some(Via::Window)).unwrap();
+    assert!(window.starts_with("“Foo” is already in the library") && window.contains("drop it on the page of “Foo”"), "{window}");
+    let command_line = refused(&belongs, "Bar", "2.0", Some(Via::CommandLine)).unwrap();
+    assert!(command_line.contains("--to \"Foo\""), "{command_line}");
+    assert_eq!(refused(&belongs, "Bar", "2.0", None).unwrap(), "“Foo” is already in the library, and this is a version of it");
+    assert_eq!(refused(&Outcome::Active, "Foo", "2.0", Some(Via::Window)), None, "not refused");
+}

@@ -59,7 +59,7 @@ impl Source {
     /// `Err`: why this app's releases can't be checked.
     pub fn of(app: &App) -> Result<Source, &'static str> {
         let url = app.source_url.as_deref().ok_or("It doesn't say where its releases are published")?;
-        let repo = crate::inspect::github_repo(url).ok_or("Only apps released on GitHub can be checked")?;
+        let repo = crate::releases::github_repo(url).ok_or("Only apps released on GitHub can be checked")?;
         let newest = app.versions.last().ok_or("It has no versions")?;
         // A release is one file; this app's versions are folders of them.
         if newest.file_name.contains('/') {
@@ -81,6 +81,15 @@ impl Source {
 /// (`App-2.0-x86_64.AppImage` -> `App-*-x86_64.AppImage`).
 pub fn default_pattern(newest: &crate::state::Version) -> String {
     newest.file_name.replacen(&newest.version_name, "*", 1)
+}
+
+/// Any github.com URL inside a repo -> the repo's root URL.
+pub fn github_repo(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://github.com/").or_else(|| url.strip_prefix("http://github.com/"))?;
+    let mut parts = rest.split(['/', '?', '#']).filter(|p| !p.is_empty());
+    let owner = parts.next()?;
+    let repo = parts.next()?.trim_end_matches(".git");
+    Some(format!("https://github.com/{owner}/{repo}"))
 }
 
 /// Ask GitHub for the latest release's file. Downloads only the release's
@@ -288,6 +297,12 @@ fn session() -> soup::Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_urls() {
+        assert_eq!(github_repo("https://github.com/storytold/photocraft/issues").as_deref(), Some("https://github.com/storytold/photocraft"));
+        assert_eq!(github_repo("https://example.com/x/y"), None);
+    }
 
     /// An app with these versions: `(name, sha256, asset id)`.
     fn sample(versions: &[(&str, Option<&str>, Option<u64>)]) -> App {

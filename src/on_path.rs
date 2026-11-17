@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use gtk::glib;
 
-use crate::widgets::home_relative;
+use crate::system::home_relative;
 
 /// `~/.local/bin`.
 fn bin_folder() -> PathBuf {
@@ -52,7 +52,7 @@ pub struct Status {
 }
 
 pub fn status() -> Status {
-    let program = crate::schedule::this_program().ok();
+    let program = crate::system::this_program().ok();
     let path = std::env::var_os("PATH").unwrap_or_default();
     status_of(&link_path(), program.as_deref(), &path)
 }
@@ -137,7 +137,7 @@ pub fn sync(wanted: bool) -> Result<Option<String>, String> {
     if cfg!(test) {
         return Ok(None);
     }
-    let program = crate::schedule::this_program()?;
+    let program = crate::system::this_program()?;
     sync_at(&link_path(), &program, wanted, &std::env::var_os("PATH").unwrap_or_default())
 }
 

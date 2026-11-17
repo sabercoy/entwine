@@ -14,7 +14,7 @@ use crate::app_page::open_app;
 use crate::state::{
     DEFAULT_GRID_ICON_SIZE, App, AppType, GRID_ICON_SIZES, ICON_PIXELS, LibraryLayout, MAX_GRID_ICON_SIZE, State,
 };
-use crate::sync::Unknown;
+use crate::scan::Unknown;
 use crate::{Ctx, files, ops};
 
 /// The list of apps. Cheap to clone: it only holds handles.
@@ -138,7 +138,7 @@ impl Library {
         ];
         for (action, step, accels) in zooms {
             action.connect_activate(glib::clone!(#[strong] ctx, move |_, _| {
-                let size = step(ctx.state.borrow().grid_icon_size);
+                let size = step(ctx.store.state.borrow().grid_icon_size);
                 if let Some(size) = size {
                     ctx.update(|s| s.grid_icon_size = size);
                     ctx.library.refresh(&ctx);
@@ -163,7 +163,7 @@ impl Library {
         self.list.remove_all();
         self.grid.remove_all();
         self.grid_apps.borrow_mut().clear();
-        let state = ctx.state.borrow();
+        let state = ctx.store.state.borrow();
         let page = match state.library_layout {
             LibraryLayout::List => {
                 self.fill_list(ctx, &state);
@@ -296,7 +296,7 @@ fn missing_warning() -> gtk::Image {
 /// report the rest (see `ops::rescan`). Run at startup and from "Rescan
 /// Library Folder".
 pub fn check_library(ctx: &Ctx) {
-    let scanned = ops::rescan(&mut ctx.state.borrow_mut(), ctx.installing.get() > 0);
+    let scanned = ops::rescan(&mut ctx.store.state.borrow_mut(), ctx.store.installing.get() > 0);
     for note in &scanned.notes {
         ctx.toast(note);
     }
@@ -310,7 +310,7 @@ pub fn check_library(ctx: &Ctx) {
 /// Add the files the banner is about to the library, where they are.
 fn add_unknown(ctx: &Ctx) {
     let unknown = ctx.library.unknown.take();
-    let done = ops::add_unknown(&mut ctx.state.borrow_mut(), &unknown);
+    let done = ops::add_unknown(&mut ctx.store.state.borrow_mut(), &unknown);
     check_library(ctx);
     ctx.toast(&done.message);
     ctx.report(Ok(done));

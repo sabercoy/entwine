@@ -222,16 +222,6 @@ pub fn fill(slot: &mut Option<String>, value: Option<String>) {
     }
 }
 
-/// Any github.com URL inside a repo -> the repo's root URL.
-pub fn github_repo(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://github.com/").or_else(|| url.strip_prefix("http://github.com/"))?;
-    let mut parts = rest.split(['/', '?', '#']).filter(|p| !p.is_empty());
-    let owner = parts.next()?;
-    let repo = parts.next()?.trim_end_matches(".git");
-    Some(format!("https://github.com/{owner}/{repo}"))
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,12 +233,6 @@ mod tests {
         assert_eq!(guess("LM-Studio-0.4.13-1-x64.AppImage"), (Some("LM-Studio".into()), Some("0.4.13".into())));
         assert_eq!(guess("qdrant-x86_64.AppImage"), (Some("qdrant".into()), None));
         assert_eq!(guess("backup.sh"), (Some("backup".into()), None));
-    }
-
-    #[test]
-    fn github_urls() {
-        assert_eq!(github_repo("https://github.com/storytold/photocraft/issues").as_deref(), Some("https://github.com/storytold/photocraft"));
-        assert_eq!(github_repo("https://example.com/x/y"), None);
     }
 
     #[test]

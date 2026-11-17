@@ -14,8 +14,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use gtk::prelude::*;
-use gtk::{gio, glib};
+use gtk::glib;
 
 use crate::state::{State, AutoUpdate};
 
@@ -103,13 +102,13 @@ pub struct Systemd {
 
 pub struct LastRun {
     pub started: glib::DateTime,
-    pub outcome: Outcome,
+    pub outcome: RunOutcome,
     /// What it printed: what it installed, and what went wrong. (Empty if
     /// it had nothing to do, or if the journal doesn't have it any more.)
     pub output: Vec<String>,
 }
 
-pub enum Outcome {
+pub enum RunOutcome {
     Running,
     Succeeded,
     Failed(String),
@@ -140,9 +139,9 @@ fn ask_systemd() -> Result<Systemd, String> {
     let last = match unix_time(&get(&service, "ExecMainStartTimestamp")) {
         Some(started) => {
             let outcome = match (get(&service, "ActiveState").as_str(), get(&service, "Result").as_str()) {
-                ("activating", _) => Outcome::Running,
-                (_, "success") => Outcome::Succeeded,
-                (_, "exit-code") => Outcome::Failed(match get(&service, "ExecMainStatus").parse::<u32>() {
+                ("activating", _) => RunOutcome::Running,
+                (_, "success") => RunOutcome::Succeeded,
+                (_, "exit-code") => RunOutcome::Failed(match get(&service, "ExecMainStatus").parse::<u32>() {
                     // (Entwine's own way of saying so.)
                     Ok(1) => "had problems".into(),
                     // systemd's: the program isn't there, or can't be run.
@@ -150,13 +149,13 @@ fn ask_systemd() -> Result<Systemd, String> {
                     Ok(status) => format!("ended with exit status {status}"),
                     Err(_) => "failed".into(),
                 }),
-                (_, "signal" | "core-dump") => Outcome::Failed("was stopped part way".into()),
-                (_, "timeout") => Outcome::Failed("took too long".into()),
-                (_, other) => Outcome::Failed(format!("failed ({other})")),
+                (_, "signal" | "core-dump") => RunOutcome::Failed("was stopped part way".into()),
+                (_, "timeout") => RunOutcome::Failed("took too long".into()),
+                (_, other) => RunOutcome::Failed(format!("failed ({other})")),
             };
             Some(LastRun { started, outcome, output: journal(&get(&service, "InvocationID")) })
         }
-        None => unix_time(&get(&timer, "LastTriggerUSec")).map(|started| LastRun { started, outcome: Outcome::Unknown, output: Vec::new() }),
+        None => unix_time(&get(&timer, "LastTriggerUSec")).map(|started| LastRun { started, outcome: RunOutcome::Unknown, output: Vec::new() }),
     };
     Ok(Systemd {
         loaded: true,
@@ -255,10 +254,10 @@ impl Status {
         let last = self.systemd.as_ref().ok()?.last.as_ref()?;
         let at = when(&last.started);
         let how = match &last.outcome {
-            Outcome::Running => format!("{at}, still running"),
-            Outcome::Succeeded if last.output.is_empty() => format!("{at}, nothing to install"),
-            Outcome::Succeeded | Outcome::Unknown => at,
-            Outcome::Failed(why) => format!("{at}, {why}"),
+            RunOutcome::Running => format!("{at}, still running"),
+            RunOutcome::Succeeded if last.output.is_empty() => format!("{at}, nothing to install"),
+            RunOutcome::Succeeded | RunOutcome::Unknown => at,
+            RunOutcome::Failed(why) => format!("{at}, {why}"),
         };
         Some((how, &last.output))
     }
@@ -291,7 +290,7 @@ pub fn sync(wanted: bool) -> Result<Option<String>, String> {
         systemctl(&["daemon-reload"])?;
         return Ok(Some("Apps are no longer updated in the background".into()));
     }
-    let files = [(&service_file, service(&this_program()?)), (&timer_file, TIMER.to_string())];
+    let files = [(&service_file, service(&crate::system::this_program()?)), (&timer_file, TIMER.to_string())];
     let changed = files.iter().any(|(path, text)| std::fs::read_to_string(path).ok().as_ref() != Some(text));
     let problem = before.problem(true);
     if !changed && problem.is_none() {
@@ -315,18 +314,6 @@ pub fn sync(wanted: bool) -> Result<Option<String>, String> {
     })
 }
 
-/// This program, for the timer to run (and the link in `~/.local/bin` to
-/// point at: see `on_path`).
-pub fn this_program() -> Result<PathBuf, String> {
-    let path = std::env::current_exe().map_err(|e| format!("Couldn't tell where Entwine is: {e}"))?;
-    if path.exists() {
-        return Ok(path);
-    }
-    // Replaced while running (rebuilt, or updated): Linux says so after its name.
-    let replaced = PathBuf::from(path.to_string_lossy().trim_end_matches(" (deleted)"));
-    if replaced.exists() { Ok(replaced) } else { Err(format!("{} isn't there any more", path.display())) }
-}
-
 fn systemctl(args: &[&str]) -> Result<(), String> {
     systemctl_output(args).map(|_| ()).map_err(|why| format!("systemctl --user {} failed: {why}", args.join(" ")))
 }
@@ -342,34 +329,6 @@ fn systemctl_output(args: &[&str]) -> Result<String, String> {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-}
-
-/// Show a desktop notification: for an update installed on a schedule,
-/// when the window may well not be open.
-pub async fn notify(summary: &str, body: &str) {
-    let bus = match gio::bus_get_future(gio::BusType::Session).await {
-        Ok(bus) => bus,
-        Err(e) => return eprintln!("Couldn't show a notification: {e}"),
-    };
-    let hints: HashMap<String, glib::Variant> = HashMap::new();
-    let actions: Vec<String> = Vec::new();
-    // App name, replaces (none), icon, summary, body, actions, hints, timeout (the default).
-    let notification = (crate::DISPLAY_NAME, 0u32, "system-software-update", summary, body, actions, hints, -1i32).to_variant();
-    let sent = bus
-        .call_future(
-            Some("org.freedesktop.Notifications"),
-            "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications",
-            "Notify",
-            Some(&notification),
-            Some(glib::VariantTy::new("(u)").expect("a valid type")),
-            gio::DBusCallFlags::NONE,
-            5000,
-        )
-        .await;
-    if let Err(e) = sent {
-        eprintln!("Couldn't show a notification: {e}");
-    }
 }
 
 #[cfg(test)]
@@ -423,9 +382,9 @@ mod tests {
         let time = glib::DateTime::from_unix_local(1_794_681_685).unwrap();
         let mut status = running("/x");
         let last = |outcome, output: &[&str]| LastRun { started: time.clone(), outcome, output: output.iter().map(|s| s.to_string()).collect() };
-        status.systemd.as_mut().unwrap().last = Some(last(Outcome::Succeeded, &[]));
+        status.systemd.as_mut().unwrap().last = Some(last(RunOutcome::Succeeded, &[]));
         assert!(status.last_run().unwrap().0.ends_with(", nothing to install"));
-        status.systemd.as_mut().unwrap().last = Some(last(Outcome::Failed("had problems".into()), &["jq: no network"]));
+        status.systemd.as_mut().unwrap().last = Some(last(RunOutcome::Failed("had problems".into()), &["jq: no network"]));
         let (how, output) = status.last_run().unwrap();
         assert!(how.ends_with(", had problems"), "{how}");
         assert_eq!(output, ["jq: no network"]);

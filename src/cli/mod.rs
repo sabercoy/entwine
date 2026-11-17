@@ -1,0 +1,497 @@
+//! The command line: `entwine <command>` changes the library without the
+//! window (`entwine remove Foo`, say); plain `entwine` opens the window.
+//!
+//! Entwine runs once per session (GApplication's single instance): a
+//! command typed while the window is open is handed to the window's
+//! process and carried out there, so only one process ever changes
+//! `entwine.json`, and the window shows the change. What the command
+//! prints still appears on the terminal it was typed in, and the process
+//! started there exits with the command's status.
+//!
+//! The arguments are first checked in the process they were typed into
+//! ([`prepare`]): that one has the terminal, so it prints help and
+//! mistakes, and asks before removing an app.
+
+// Shared by the modules below, which each start with `use super::*`.
+use std::ffi::OsString;
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+
+use adw::prelude::*;
+use clap::{Parser, Subcommand};
+use gtk::{gio, glib};
+
+use crate::add::addition::Place;
+use crate::releases::{self, Found};
+use crate::state::{CORE, AddAction, LibraryLayout, Outcome, RunIn, State, Target, AutoUpdate, VersionLimit};
+use crate::scan::Unknown;
+use crate::{Shared, app_page, inspect, ops};
+
+mod out;
+mod report;
+mod slow;
+
+use out::*;
+use report::*;
+use slow::*;
+
+#[derive(Parser)]
+#[command(name = crate::APP_NAME, version, about = "A library of AppImages, programs and scripts. With no command, opens its window.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List the apps in the library
+    List {
+        /// Print each app's entry in entwine.json, as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an app, moving its folder (all its versions, and its data) to
+    /// the Trash; or, given a version, just that version
+    Remove {
+        app: String,
+        version: Option<String>,
+        /// Don't ask before removing an app
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Rename an app, and its folder to match
+    Rename { app: String, new_name: String },
+    /// Pin a version of an app: it's the one that runs, even once newer ones are added
+    Pin { app: String, version: String },
+    /// Unpin an app, so its newest version runs
+    Unpin { app: String },
+    /// Add a program (a file, or a folder with one in it) to the library,
+    /// with what the Add to Library form would suggest, unless told otherwise
+    Add {
+        path: PathBuf,
+        /// Add it as a new version of this app (otherwise, as a new app)
+        #[arg(long, value_name = "APP")]
+        to: Option<String>,
+        /// The app's name (otherwise, from the file or folder)
+        #[arg(long, conflicts_with = "to")]
+        name: Option<String>,
+        /// The version's name (otherwise, from the file or folder)
+        #[arg(long)]
+        version: Option<String>,
+        /// For a folder with several programs: the app's, as a path within the folder
+        #[arg(long)]
+        program: Option<String>,
+        /// Where something beside the program (or in its folder) goes:
+        /// "version" (it comes with this version), "data" (the app's data
+        /// folder: the app makes or keeps it), or "leave". Can be repeated
+        #[arg(long = "place", value_name = "NAME=WHERE", value_parser = parse_place)]
+        places: Vec<(String, Place)>,
+        /// Its GitHub repository, for updates
+        #[arg(long)]
+        source: Option<String>,
+        /// Which of a release's files is the app's, with * for the version
+        /// (e.g. "foo-*-x86_64.AppImage")
+        #[arg(long)]
+        pattern: Option<String>,
+        /// Move it into the library (otherwise, as Preferences say)
+        #[arg(long = "move", conflicts_with = "copy")]
+        move_: bool,
+        /// Copy it into the library (otherwise, as Preferences say)
+        #[arg(long)]
+        copy: bool,
+    },
+    /// Check apps (with none given, every one that can be) for a newer
+    /// release, without installing it
+    Check { apps: Vec<String> },
+    /// Show the library's settings, or an app's details and options
+    Show { app: Option<String> },
+    /// Change one of the library's settings, or one of an app's options
+    #[command(after_help = SETTINGS_HELP)]
+    Set {
+        /// [APP] SETTING VALUE
+        #[arg(num_args = 2..=3, required = true, allow_hyphen_values = true, value_names = ["APP", "SETTING", "VALUE"])]
+        args: Vec<String>,
+    },
+    /// Start an app, as its Launch button does
+    Launch {
+        app: String,
+        /// Passed on to the app, right after its program
+        #[arg(last = true)]
+        args: Vec<String>,
+        /// The same, as handed on (see `prepare`)
+        #[arg(long = "arg", hide = true, allow_hyphen_values = true)]
+        handed_on: Vec<String>,
+    },
+    /// Move an app's folder into another folder (another drive, say), or
+    /// back into the library folder
+    Move {
+        app: String,
+        #[arg(required_unless_present = "library")]
+        folder: Option<PathBuf>,
+        /// Back into the library folder
+        #[arg(long, conflicts_with = "folder")]
+        library: bool,
+        /// Move it even where programs can't run
+        #[arg(long)]
+        anyway: bool,
+    },
+    /// Make another folder the library folder, and move the apps in the
+    /// current one there (not those kept elsewhere)
+    MoveLibrary {
+        folder: PathBuf,
+        /// Move them even where programs can't run
+        #[arg(long)]
+        anyway: bool,
+    },
+    /// Install the latest release of apps (with none given, every one that
+    /// can be checked)
+    Update {
+        apps: Vec<String>,
+        /// Only the apps due by their Auto update setting, saying only what
+        /// was installed or went wrong: what the timer that updates apps in
+        /// the background runs, every hour
+        #[arg(long, conflicts_with = "apps")]
+        scheduled: bool,
+    },
+    /// Compare the library folder with the library: report missing files,
+    /// and files in the folder that aren't in the library
+    Rescan {
+        /// Add the files that aren't in the library, where they are
+        #[arg(long)]
+        add: bool,
+    },
+    /// Bring the system in sync with the Auto update and Add to PATH
+    /// preferences: set up (or take away) the timer that updates apps in
+    /// the background, and the link that lets entwine be typed in a
+    /// terminal. Needed after moving Entwine, say: entwine show says when
+    Sync,
+    /// Print what Entwine finds in files, without adding them
+    Inspect {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+}
+
+const SETTINGS_HELP: &str = "\
+The library's settings (entwine set SETTING VALUE):
+  version-limit    how many versions each app keeps: a number, or none
+  auto-update      hourly, daily or off
+  when-added       copy or move: what's done with a file added to the library
+  make-executable  yes or no: whether new apps' files may run as programs
+  layout           list or grid: how the Library shows apps
+  add-to-path      yes or no: whether entwine can be typed in a terminal, from
+                   any folder (it's linked to from ~/.local/bin)
+
+An app's options (entwine set APP SETTING VALUE):
+  version-limit    a number, none, or default (the library's)
+  auto-update      hourly, daily, off, or default (the library's)
+  executable       yes or no: whether its files may run as programs
+  run-in           home, data or version: the folder it runs in
+  launch-options   e.g. \"%command% --verbose\" (\"\" for none)
+  source           its GitHub repository, for updates (none for none)
+  pattern          which of a release's files is its, with * for the version (none for none)
+  homepage         a link (none for none)";
+
+/// The arguments to hand on (see `prepare`), and whether they're a
+/// command, rather than just opening the window.
+pub struct Prepared {
+    pub args: Vec<String>,
+    pub command: bool,
+}
+
+/// Check the arguments in the process they were typed into, before they're
+/// handed on. Returns the arguments to hand on, or the exit status if
+/// there's nothing more to do (help was printed, say).
+pub fn prepare() -> Result<Prepared, glib::ExitCode> {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    // Prints help, the version, or what's wrong, and exits.
+    let cli = Cli::parse_from(&args);
+    let command = cli.command.is_some();
+    let mut args: Vec<String> = match args.into_iter().map(OsString::into_string).collect() {
+        Ok(args) => args,
+        Err(arg) => {
+            eprintln!("Can't use {}: arguments have to be valid UTF-8", arg.to_string_lossy());
+            return Err(glib::ExitCode::FAILURE);
+        }
+    };
+    let args = match cli.command {
+        // Reads files only, so there's no need to hand it on.
+        Some(Command::Inspect { files }) => {
+            for path in files {
+                println!("{:#?}", inspect::inspect(&path));
+            }
+            Err(glib::ExitCode::SUCCESS)
+        }
+        // GLib takes out a "--" before handing arguments on (or doesn't,
+        // depending on what follows), so what's passed to the app goes as
+        // options it leaves alone.
+        Some(Command::Launch { app, args: passed, .. }) if !passed.is_empty() => {
+            let mut handed_on = vec![args[0].clone(), "launch".into(), app];
+            handed_on.extend(passed.iter().map(|arg| format!("--arg={arg}")));
+            Ok(handed_on)
+        }
+        Some(Command::Remove { app, version: None, yes: false }) => {
+            if confirm(&app) {
+                args.push("--yes".into());
+                Ok(args)
+            } else {
+                Err(glib::ExitCode::FAILURE)
+            }
+        }
+        _ => Ok(args),
+    }?;
+    Ok(Prepared { args, command })
+}
+
+/// Ask before removing an app, as its window does.
+fn confirm(app: &str) -> bool {
+    if !std::io::stdin().is_terminal() {
+        eprintln!("Not removing “{app}” without asking: add --yes to remove it");
+        return false;
+    }
+    eprint!("Remove “{app}”? All of its versions, and its data folder, will be moved to the Trash. [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().lock().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// Carry out a command, in the process Entwine runs in (the window's, if
+/// it's open). With no command, open the window.
+pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared: &Shared) -> glib::ExitCode {
+    let out = Out(cmdline.clone());
+    // Already checked by `prepare`, unless something else started Entwine.
+    let cli = match Cli::try_parse_from(cmdline.arguments()) {
+        Ok(cli) => cli,
+        Err(e) => {
+            out.err(&e.to_string());
+            return glib::ExitCode::FAILURE;
+        }
+    };
+    let Some(command) = cli.command else {
+        // Running without a display (see `main`), for a command: it can't
+        // open the window.
+        if !app.is::<adw::Application>() {
+            out.err("Entwine is busy with a command, without a display; open it again once that's done");
+            return glib::ExitCode::FAILURE;
+        }
+        app.activate();
+        return glib::ExitCode::SUCCESS;
+    };
+
+    let store = shared.store();
+    // First bring the library in step with its folders, as the window
+    // does when it opens: so missing files are known, say.
+    let installing = store.installing.get() > 0;
+    let mut scanned = ops::rescan(&mut store.state.borrow_mut(), installing);
+    // `entwine.json` that couldn't be loaded (see `State::load`).
+    if let Some(problem) = store.state.borrow_mut().load_problem.take() {
+        out.err(&problem);
+    }
+    for note in &scanned.notes {
+        out.err(note);
+    }
+
+    let mut renamed = None;
+    let result = match command {
+        // These take a while (copying, downloading), so they carry on
+        // without blocking the window; Entwine, and the command line
+        // waiting for them, are kept until they're done.
+        Command::Add { .. } | Command::Check { .. } | Command::Update { .. } | Command::Move { .. } | Command::MoveLibrary { .. } => {
+            let hold = app.hold();
+            let shared = shared.clone();
+            let cwd = cmdline.cwd();
+            glib::spawn_future_local(async move {
+                let status = carry_out(&store, command, &out, cwd).await;
+                refresh_window(&shared, None, None);
+                out.finish(status, &shared);
+                drop(hold);
+            });
+            // Replaced by `finish`'s.
+            return glib::ExitCode::SUCCESS;
+        }
+        Command::List { json } => {
+            out.out(&list(&store.state.borrow(), json));
+            if !json && !scanned.unknown.is_empty() {
+                out.err(&format!("{} (see entwine rescan)", ops::unknown_message(&scanned.unknown)));
+            }
+            Ok(None)
+        }
+        Command::Show { app } => {
+            let state = store.state.borrow();
+            match app.map(|app| find_app(&state, &app)).transpose() {
+                Ok(app) => {
+                    out.out(&show(&state, app.as_deref()));
+                    Ok(None)
+                }
+                Err(why) => Err(why),
+            }
+        }
+        Command::Launch { app, mut args, handed_on } => {
+            args.splice(0..0, handed_on);
+            let found = find_app(&store.state.borrow(), &app);
+            // Only heard while Entwine runs on: if its window is open.
+            let shared = shared.clone();
+            let quit_early = move |why: String| {
+                if let Some(ctx) = shared.ctx.borrow().as_ref() {
+                    ctx.toast(&why);
+                }
+            };
+            found.and_then(|app| ops::launch(&store, &app, &args, quit_early)).map(Some)
+        }
+        Command::Rescan { add } => {
+            let state = &mut store.state.borrow_mut();
+            out.out(&rescan_report(state, &scanned, add));
+            if add && !scanned.unknown.is_empty() {
+                let done = ops::add_unknown(state, &scanned.unknown);
+                scanned = ops::rescan(state, installing);
+                Ok(Some(done))
+            } else {
+                Ok(None)
+            }
+        }
+        Command::Sync => Ok(Some(ops::sync_preferences(&store.state.borrow()))),
+        command => change(&mut store.state.borrow_mut(), command, &mut renamed).map(Some),
+    };
+    let renamed = renamed.as_ref().map(|(old, new): &(String, String)| (old.as_str(), new.as_str()));
+    refresh_window(shared, Some(scanned.unknown), renamed);
+    match result {
+        Ok(None) => glib::ExitCode::SUCCESS,
+        Ok(Some(done)) => out.done(Ok(done)),
+        Err(why) => out.done(Err(why)),
+    }
+}
+
+/// If the window is open, show what a command changed there (and the
+/// files a rescan found that aren't in the library, if it's new news).
+fn refresh_window(shared: &Shared, unknown: Option<Vec<Unknown>>, renamed: Option<(&str, &str)>) {
+    let Some(ctx) = shared.ctx.borrow().clone() else { return };
+    if let Some(unknown) = unknown {
+        ctx.library.show_unknown(unknown);
+    }
+    app_page::refresh_open(&ctx, renamed);
+    // (`entwine set` or `entwine sync` may have changed it.)
+    crate::check_sync(&ctx);
+}
+
+
+/// A setting typed as `entwine set [APP] SETTING VALUE` (see `SETTINGS_HELP`).
+fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setting, String> {
+    use ops::Setting;
+    let wrong = |expected: &str| format!("“{value}” isn't a {setting}: it's {expected}");
+    let yes_no = || match value {
+        "yes" | "on" | "true" => Ok(true),
+        "no" | "off" | "false" => Ok(false),
+        _ => Err(wrong("yes or no")),
+    };
+    let none_or = || (!matches!(value, "none" | "")).then(|| value.to_string());
+    let default = for_app && value == "default";
+    Ok(match setting {
+        "version-limit" => Setting::VersionLimit(match value {
+            _ if default => None,
+            "none" | "unlimited" => Some(VersionLimit::Unlimited),
+            _ => match value.parse::<u32>() {
+                Ok(n) if n > 0 => Some(VersionLimit::Keep(n)),
+                _ => return Err(wrong(if for_app { "a number, none or default" } else { "a number or none" })),
+            },
+        }),
+        "auto-update" => Setting::AutoUpdate(match value {
+            _ if default => None,
+            _ => Some(AutoUpdate::ALL.into_iter().find(|s| format!("{s:?}").to_lowercase() == value).ok_or_else(|| {
+                wrong(if for_app { "hourly, daily, off or default" } else { "hourly, daily or off" })
+            })?),
+        }),
+        "when-added" => Setting::AddAction(match value {
+            "copy" => AddAction::Copy,
+            "move" => AddAction::Move,
+            _ => return Err(wrong("copy or move")),
+        }),
+        "make-executable" => Setting::MakeExecutable(yes_no()?),
+        "add-to-path" => Setting::AddToPath(yes_no()?),
+        "layout" => Setting::LibraryLayout(match value {
+            "list" => LibraryLayout::List,
+            "grid" => LibraryLayout::Grid,
+            _ => return Err(wrong("list or grid")),
+        }),
+        "executable" => Setting::Executable(yes_no()?),
+        "run-in" => Setting::RunIn(match value {
+            "home" => RunIn::Home,
+            "data" => RunIn::Data,
+            "version" => RunIn::Version,
+            _ => return Err(wrong("home, data or version")),
+        }),
+        "launch-options" => Setting::LaunchOptions(value.trim().to_string()),
+        "source" => Setting::Source(none_or()),
+        "pattern" => Setting::Pattern(none_or()),
+        "homepage" => Setting::Homepage(none_or()),
+        _ => return Err(format!("There's no setting “{setting}” (see entwine set --help)")),
+    })
+}
+
+/// For `--place NAME=WHERE`.
+fn parse_place(arg: &str) -> Result<(String, Place), String> {
+    let (name, place) = arg.rsplit_once('=').ok_or("Give it as NAME=WHERE, e.g. storage=data")?;
+    let place = match place {
+        "version" => Place::Version,
+        "data" => Place::Data,
+        "leave" => Place::Leave,
+        _ => return Err(format!("“{place}” isn't a place: it's version, data or leave")),
+    };
+    Ok((name.to_string(), place))
+}
+
+/// Carry out a command that changes the library. `renamed` hears of an
+/// app that's renamed (from, to).
+fn change(state: &mut State, command: Command, renamed: &mut Option<(String, String)>) -> Result<ops::Done, String> {
+    match command {
+        Command::Remove { app, version, .. } => {
+            let app = find_app(state, &app)?;
+            match version {
+                Some(version) => ops::remove_version(state, &app, &version),
+                None => ops::remove_app(state, &app),
+            }
+        }
+        Command::Rename { app, new_name } => {
+            let app = find_app(state, &app)?;
+            let (new, done) = ops::rename_app(state, &app, &new_name)?;
+            *renamed = Some((app, new));
+            Ok(done)
+        }
+        Command::Pin { app, version } => ops::pin(state, &find_app(state, &app)?, Some(&version)),
+        Command::Unpin { app } => ops::pin(state, &find_app(state, &app)?, None),
+        Command::Set { args } => {
+            let (app, setting, value) = match &args[..] {
+                [setting, value] => (None, setting, value),
+                [app, setting, value] => (Some(find_app(state, app)?), setting, value),
+                _ => unreachable!("clap takes 2 or 3"),
+            };
+            const LIBRARY_ONLY: [&str; 3] = ["when-added", "make-executable", "layout"];
+            const APP_ONLY: [&str; 6] = ["executable", "run-in", "launch-options", "source", "pattern", "homepage"];
+            if app.is_some() && LIBRARY_ONLY.contains(&setting.as_str()) {
+                return Err(format!("“{setting}” is the library's setting, for every app: leave out the app"));
+            }
+            if app.is_none() && APP_ONLY.contains(&setting.as_str()) {
+                return Err(format!("“{setting}” is an app's option: say which app, as in entwine set APP {setting} {value}"));
+            }
+            let setting = parse_setting(setting, value, app.is_some())?;
+            ops::set(state, app.as_deref(), setting)
+        }
+        _ => unreachable!("handled before"),
+    }
+}
+
+/// The app with the name typed, or else the one whose name differs from
+/// it only in case, if just one does.
+fn find_app(state: &State, typed: &str) -> Result<String, String> {
+    if let Some(app) = state.app(typed) {
+        return Ok(app.name.clone());
+    }
+    let lower = typed.to_lowercase();
+    let mut close = state.apps.iter().filter(|app| app.name.to_lowercase() == lower);
+    match (close.next(), close.next()) {
+        (Some(app), None) => Ok(app.name.clone()),
+        _ => Err(format!("“{typed}” isn't in the library (see entwine list)")),
+    }
+}

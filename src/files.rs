@@ -43,14 +43,15 @@ const CANCELLED: &str = "Cancelled";
 /// complete; if one fails, or `cancel` is cancelled, those already done
 /// are undone (copies removed, moves put back); and when moving to another
 /// drive, the originals are only deleted once everything is in place.
-/// Never replaces anything.
+/// Never replaces anything. Returns what went wrong once everything was
+/// in place (an original that couldn't be removed), if anything did.
 pub async fn install(
     items: &[Item],
     action: AddAction,
     program: Option<&Path>,
     progress: impl Fn(f64),
     cancel: &gio::Cancellable,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Vec<String>, Box<dyn Error>> {
     if let Some(taken) = items.iter().find(|item| item.to.symlink_metadata().is_ok()) {
         return Err(format!("{} already exists", taken.to.display()).into());
     }
@@ -113,6 +114,7 @@ pub async fn install(
         return Err(e);
     }
     // A move to another drive: everything's copied, so remove the originals.
+    let mut problems = Vec::new();
     if action == AddAction::Move {
         for (item, how) in &done {
             if let Done::Copied = how {
@@ -121,12 +123,12 @@ pub async fn install(
                     _ => std::fs::remove_file(&item.from),
                 };
                 if let Err(e) = removed {
-                    eprintln!("Installed, but couldn't remove the original {}: {e}", item.from.display());
+                    problems.push(format!("Added, but couldn't remove the original {}: {e}", item.from.display()));
                 }
             }
         }
     }
-    Ok(())
+    Ok(problems)
 }
 
 /// How `move_folder` moved a folder.
@@ -430,7 +432,7 @@ mod tests {
     /// Run an install to completion on the GLib main loop.
     fn run(items: &[Item], action: AddAction, program: Option<&Path>) -> Result<(), Box<dyn Error>> {
         // A main loop of its own: tests run at the same time, on other threads.
-        glib::MainContext::new().block_on(install(items, action, program, |_| {}, &gio::Cancellable::new()))
+        glib::MainContext::new().block_on(install(items, action, program, |_| {}, &gio::Cancellable::new())).map(|_| ())
     }
 
     fn item(from: &Path, to: &Path) -> Item {

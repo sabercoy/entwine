@@ -1,8 +1,7 @@
 //! Entwine: a GTK 4 + libadwaita app that keeps a library of AppImages,
 //! programs and scripts, added by dropping them onto its window.
 
-mod add_form;
-mod adding;
+mod add;
 mod app_page;
 mod appimage;
 mod cli;
@@ -15,11 +14,11 @@ mod library;
 mod ops;
 mod preferences;
 mod recipe;
-mod recent;
 mod releases;
 mod state;
 mod schedule;
-mod sync;
+mod scan;
+mod system;
 mod version;
 mod widgets;
 
@@ -41,8 +40,8 @@ const DISPLAY_NAME: &str = "Entwine";
 
 fn main() -> glib::ExitCode {
     // `entwine <command>`: see `cli`.
-    let args = match cli::prepare() {
-        Ok(args) => args,
+    let cli::Prepared { args, command } = match cli::prepare() {
+        Ok(prepared) => prepared,
         Err(status) => return status,
     };
     // Every command line (even an empty one) goes to the one process
@@ -53,11 +52,14 @@ fn main() -> glib::ExitCode {
     // a display (over SSH, say, or for the timer's run before the desktop
     // has started). Then it's carried out without GTK. (If the window is
     // open, it's still carried out there.)
-    let app: gio::Application = if cli::has_command(&args) && gtk::init().is_err() {
+    let app: gio::Application = if command && gtk::init().is_err() {
         gio::Application::builder().application_id(APP_ID).flags(flags).build()
     } else {
         let app = adw::Application::builder().application_id(APP_ID).flags(flags).build();
-        app.connect_startup(|_| load_css());
+        app.connect_startup(|_| {
+            load_css();
+            find_own_icon();
+        });
         app.connect_activate(glib::clone!(#[strong] shared, move |app| build_ui(app, &shared)));
         app.upcast()
     };
@@ -119,14 +121,17 @@ fn load_css() {
     }
 }
 
+/// The longest message a toast shows whole, in characters, in the
+/// narrowest window (more is cut off: see `Ctx::toast`).
+const TOAST_LENGTH: usize = 70;
+
 /// What most of the UI needs to reach. Cloning it is cheap: every field is
 /// a reference-counted handle, so clones all point at the same things.
 #[derive(Clone)]
 pub struct Ctx {
-    // `Rc<RefCell<..>>` is the usual way to share mutable state between GTK
-    // callbacks: `Rc` lets several closures own it, `RefCell` lets any of
-    // them change it (checked at runtime instead of by the compiler).
-    pub state: Rc<RefCell<State>>,
+    /// The library, and what's being done to it (shared with commands
+    /// carried out while the window is open: see `Shared`).
+    pub store: ops::Store,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
     /// Pages stack up here: the main view, then an app's page on top.
@@ -134,13 +139,8 @@ pub struct Ctx {
     pub library: Library,
     /// Each app's update check or install (see `app_page::Updates`).
     pub updates: Rc<RefCell<app_page::Updates>>,
-    /// How many installs are running (see `ops::Installing`).
-    pub installing: Rc<Cell<usize>>,
-    /// The apps launched from here that are still running, by name (once
-    /// for each time). Not ones started some other way.
-    pub running: Rc<RefCell<Vec<String>>>,
     /// Dropped programs waiting for their Add to Library form.
-    pub waiting: Rc<RefCell<recent::Waiting>>,
+    pub waiting: Rc<RefCell<add::recent::Waiting>>,
     /// The Recent tab's list: one row per dropped file, newest first.
     pub recent: gtk::ListBox,
     /// Says when the system is out of sync with Auto update or Add to
@@ -149,25 +149,35 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Show a brief message over the window.
+    /// Show a brief message over the window. A toast is one line, cut off
+    /// if it's longer, so a message too long for that has a Details button
+    /// that shows all of it.
     pub fn toast(&self, text: &str) {
-        self.toasts.add_toast(adw::Toast::new(text));
+        // (As plain text: a file name may have `&` or `<` in it.)
+        let toast = adw::Toast::builder().title(text).use_markup(false).build();
+        if text.chars().count() > TOAST_LENGTH {
+            toast.set_button_label(Some("Details"));
+            // Longer than the usual 5 seconds: time to read some, and decide.
+            toast.set_timeout(10);
+            toast.connect_button_clicked(glib::clone!(#[weak(rename_to = window)] self.window, #[to_owned] text, move |_| {
+                let details = adw::AlertDialog::builder().body(text.as_str()).body_use_markup(false).build();
+                details.add_response("close", "_Close");
+                details.present(Some(&window));
+            }));
+        }
+        self.toasts.add_toast(toast);
     }
 
     pub fn save(&self) {
-        if let Err(e) = self.state.borrow().save() {
-            self.toast(&format!("Couldn't save changes to {}: {e}", state::file_path().display()));
+        let problem = self.store.state.borrow().save_problem();
+        if let Some(problem) = problem {
+            self.toast(&problem);
         }
-    }
-
-    /// The library, for `ops` that take a while.
-    pub fn store(&self) -> ops::Store {
-        ops::Store { state: self.state.clone(), installing: self.installing.clone(), running: self.running.clone() }
     }
 
     /// Change the state and save it.
     pub fn update(&self, change: impl FnOnce(&mut State)) {
-        change(&mut self.state.borrow_mut());
+        change(&mut self.store.state.borrow_mut());
         self.save();
     }
 
@@ -189,6 +199,45 @@ impl Ctx {
     }
 }
 
+/// The About dialog: what Entwine is, its version, and (for bug reports)
+/// where it keeps things.
+fn show_about(ctx: &Ctx) {
+    let state = ctx.store.state.borrow();
+    let program = system::this_program().map(|path| system::home_relative(&path)).unwrap_or_else(|why| why);
+    let debug_info = [
+        format!("Entwine {}", env!("CARGO_PKG_VERSION")),
+        format!("Program: {program}"),
+        format!("Library: {}", system::home_relative(&state::file_path())),
+        format!("Library folder: {}", system::home_relative(&state.defaults.library_location)),
+        format!("GTK {}.{}.{}", gtk::major_version(), gtk::minor_version(), gtk::micro_version()),
+        format!("libadwaita {}.{}.{}", adw::major_version(), adw::minor_version(), adw::micro_version()),
+    ]
+    .join("\n");
+    let about = adw::AboutDialog::builder()
+        .application_name(DISPLAY_NAME)
+        .application_icon(APP_ID)
+        .version(env!("CARGO_PKG_VERSION"))
+        .comments("A library of AppImages, programs and scripts, kept up to date from their releases on GitHub.\n\nEverything it does can also be done from a terminal: entwine --help says how.")
+        .debug_info(debug_info)
+        .build();
+    about.present(Some(&ctx.window));
+}
+
+/// Let GTK find Entwine's icon by its name (`APP_ID`): it's shipped next
+/// to the program, or (building it) in `data`. For the About dialog, and
+/// the window's own icon.
+fn find_own_icon() {
+    let Some(display) = gdk::Display::default() else { return };
+    let theme = gtk::IconTheme::for_display(&display);
+    if let Some(folder) = std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent) {
+        theme.add_search_path(folder);
+    }
+    if cfg!(debug_assertions) {
+        theme.add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/data"));
+    }
+    gtk::Window::set_default_icon_name(APP_ID);
+}
+
 fn build_ui(app: &adw::Application, shared: &Shared) {
     // Launching the app again while it's running shows the existing window.
     if let Some(window) = app.active_window() {
@@ -196,11 +245,14 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
         return;
     }
 
+    // As it was when it was last closed.
+    let size = shared.store().state.borrow().window.unwrap_or(state::WindowSize { width: 960, height: 720, maximized: false });
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title(DISPLAY_NAME)
-        .default_width(960)
-        .default_height(720)
+        .default_width(size.width)
+        .default_height(size.height)
+        .maximized(size.maximized)
         .build();
     // "Recent": one row per dropped file, newest first, with its progress.
     let recent_list = gtk::ListBox::builder()
@@ -209,14 +261,12 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
         .css_classes(["boxed-list"])
         .build();
     let ctx = Ctx {
-        state: shared.store().state,
+        store: shared.store(),
         window: window.clone(),
         toasts: adw::ToastOverlay::new(),
         nav: adw::NavigationView::new(),
         library: Library::new(),
         updates: Rc::default(),
-        installing: shared.store().installing,
-        running: shared.store().running,
         waiting: Rc::default(),
         recent: recent_list.clone(),
         sync_banner: adw::Banner::new(""),
@@ -224,8 +274,15 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     ctx.library.connect(&ctx);
     // So commands carried out while it's open can show their changes.
     *shared.ctx.borrow_mut() = Some(ctx.clone());
-    window.connect_close_request(glib::clone!(#[strong] shared, move |_| {
-        shared.ctx.take();
+    window.connect_close_request(glib::clone!(#[strong] shared, move |window| {
+        if let Some(ctx) = shared.ctx.take() {
+            // (Its default size follows its size, except while maximized.)
+            let (width, height) = window.default_size();
+            let size = Some(state::WindowSize { width, height, maximized: window.is_maximized() });
+            if ctx.store.state.borrow().window != size {
+                ctx.update(|state| state.window = size);
+            }
+        }
         glib::Propagation::Proceed
     }));
 
@@ -249,6 +306,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     ctx.library.menu_items.append(Some("Add from _Recipe…"), Some("app.add-recipe"));
     ctx.library.menu_items.append(Some("_Rescan Library Folder"), Some("app.rescan"));
     ctx.library.menu_items.append(Some("_Preferences"), Some("app.preferences"));
+    ctx.library.menu_items.append(Some("_About Entwine"), Some("app.about"));
     let menu_button = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .popover(&ctx.library.menu)
@@ -267,7 +325,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     main_view.add_top_bar(&header);
     main_view.add_top_bar(&ctx.sync_banner);
     ctx.sync_banner.connect_button_clicked(glib::clone!(#[strong] ctx, move |_| {
-        let done = ops::sync_preferences(&ctx.state.borrow());
+        let done = ops::sync_preferences(&ctx.store.state.borrow());
         if !done.message.is_empty() {
             ctx.toast(&done.message);
         }
@@ -321,6 +379,10 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     app.add_action(&preferences);
     app.set_accels_for_action("app.preferences", &["<Control>comma"]);
 
+    let about = gio::SimpleAction::new("about", None);
+    about.connect_activate(glib::clone!(#[strong] ctx, move |_, _| show_about(&ctx)));
+    app.add_action(&about);
+
     // Main menu → Rescan Library Folder, for changes made outside Entwine.
     let rescan = gio::SimpleAction::new("rescan", None);
     rescan.connect_activate(glib::clone!(#[strong] ctx, move |_, _| {
@@ -338,7 +400,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
         move |files: Vec<gio::File>| {
             views.set_visible_child_name("recent");
             for file in files {
-                recent::add_file(&ctx, &file, Target::NewApp, None);
+                add::recent::add_file(&ctx, &file, Target::NewApp, None);
             }
             update_recent();
         }
@@ -354,7 +416,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
                 #[strong] ctx,
                 #[strong] add_apps,
                 async move {
-                    let files = recent::choose_files(&ctx, "Add App").await;
+                    let files = add::recent::choose_files(&ctx, "Add App").await;
                     if !files.is_empty() {
                         add_apps(files);
                     }
@@ -371,7 +433,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
         #[strong] update_recent,
         move |recipe: recipe::Recipe| {
             views.set_visible_child_name("recent");
-            recent::add_recipe(&ctx, recipe);
+            add::recent::add_recipe(&ctx, recipe);
             update_recent();
         }
     ));
@@ -383,7 +445,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
         #[strong] add_recipe,
         move |_, _| {
             let add_recipe = add_recipe.clone();
-            recent::ask_for_recipe(&ctx, move |recipe| add_recipe(recipe));
+            add::recent::ask_for_recipe(&ctx, move |recipe| add_recipe(recipe));
         }
     ));
     app.add_action(&ask_recipe);
@@ -446,11 +508,15 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
 
     window.present();
     // Unless a command is downloading one right now.
-    if ctx.installing.get() == 0 {
+    if ctx.store.installing.get() == 0 {
         releases::clear_downloads();
     }
     // Bring the library in step with its folder (this also fills the list).
     library::check_library(&ctx);
+    // `entwine.json` that couldn't be loaded (see `State::load`).
+    if let Some(problem) = ctx.store.state.borrow_mut().load_problem.take() {
+        ctx.toast(&problem);
+    }
     // Whether the system is in sync with Auto update and Add to PATH:
     // only looked at, not changed (see `check_sync`).
     check_sync(&ctx);
@@ -462,7 +528,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
 /// Preferences say what exactly is out of sync.
 pub fn check_sync(ctx: &Ctx) {
     use ops::AutoUpdateSync;
-    let out = ops::out_of_sync(&ctx.state.borrow());
+    let out = ops::out_of_sync(&ctx.store.state.borrow());
     let (title, button) = match (out.auto_update, out.command_line) {
         (None, false) => {
             ctx.sync_banner.set_revealed(false);

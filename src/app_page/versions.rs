@@ -56,7 +56,7 @@ pub(super) fn versions_group(ctx: &Ctx, app: &App, reload: &Rc<dyn Fn()>, all: b
         #[strong] name,
         move |radio| {
             if radio.is_active() {
-                let result = ops::pin(&mut ctx.state.borrow_mut(), &name, None);
+                let result = ops::pin(&mut ctx.store.state.borrow_mut(), &name, None);
                 ctx.report(result);
                 reload();
             }
@@ -102,7 +102,7 @@ pub(super) fn versions_group(ctx: &Ctx, app: &App, reload: &Rc<dyn Fn()>, all: b
             #[strong] reload,
             move |radio| {
                 if radio.is_active() {
-                    let result = ops::pin(&mut ctx.state.borrow_mut(), &name, Some(&version_name));
+                    let result = ops::pin(&mut ctx.store.state.borrow_mut(), &name, Some(&version_name));
                     ctx.report(result);
                     reload();
                 }
@@ -128,7 +128,7 @@ pub(super) fn versions_group(ctx: &Ctx, app: &App, reload: &Rc<dyn Fn()>, all: b
             #[strong] ctx,
             #[strong] reload,
             move |_| {
-                let result = ops::remove_version(&mut ctx.state.borrow_mut(), &name, &version_name);
+                let result = ops::remove_version(&mut ctx.store.state.borrow_mut(), &name, &version_name);
                 if ctx.report(result) {
                     reload();
                 }
@@ -197,7 +197,7 @@ fn fill_versions_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView, app_rel
             ));
         }
     ));
-    let state = ctx.state.borrow();
+    let state = ctx.store.state.borrow();
     // Gone (its last version was removed): `app_reload` goes back to the library.
     let Some(app) = state.app(name) else { return };
     let page = adw::PreferencesPage::new();
@@ -223,9 +223,9 @@ pub(super) fn version_limit_rows(ctx: &Ctx, state: &State, app: &App, refresh_up
         move |wanted| {
             // Not below the number of versions it already has: the user
             // has to choose which ones to remove.
-            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), ops::Setting::VersionLimit(wanted));
+            let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), ops::Setting::VersionLimit(wanted));
             if !ctx.report(result) {
-                return Err(ctx.state.borrow().app(&name).map_or(1, |app| app.versions.len() as u32));
+                return Err(ctx.store.state.borrow().app(&name).map_or(1, |app| app.versions.len() as u32));
             }
             // The limit decides whether updates have room.
             refresh_updates();

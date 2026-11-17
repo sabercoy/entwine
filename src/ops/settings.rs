@@ -1,0 +1,268 @@
+//! Settings: the library's (Preferences) and each app's own, and syncing
+//! the system with the preferences that reach outside Entwine's own
+//! files.
+
+use super::*;
+
+/// A setting: one of the library's (Preferences), or one of an app's
+/// options (its page). An app can override the library's version limit
+/// and Auto update; `None` there means it uses the library's again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Setting {
+    VersionLimit(Option<VersionLimit>),
+    AutoUpdate(Option<AutoUpdate>),
+    // The library's only.
+    AddAction(AddAction),
+    MakeExecutable(bool),
+    LibraryLayout(LibraryLayout),
+    AddToPath(bool),
+    // An app's only.
+    Executable(bool),
+    RunIn(RunIn),
+    LaunchOptions(String),
+    Source(Option<String>),
+    Pattern(Option<String>),
+    Homepage(Option<String>),
+}
+
+impl Setting {
+    /// What it's called, for the middle of a sentence.
+    fn name(&self) -> &'static str {
+        match self {
+            Setting::VersionLimit(_) => "version limit",
+            Setting::AutoUpdate(_) => "Auto update",
+            Setting::AddAction(_) => "what's done with a file when it's added",
+            Setting::MakeExecutable(_) => "whether new apps are made executable",
+            Setting::LibraryLayout(_) => "how the Library shows apps",
+            Setting::AddToPath(_) => "Add to PATH",
+            Setting::Executable(_) => "whether its files may run as programs",
+            Setting::RunIn(_) => "folder it runs in",
+            Setting::LaunchOptions(_) => "launch options",
+            Setting::Source(_) => "source",
+            Setting::Pattern(_) => "release file pattern",
+            Setting::Homepage(_) => "homepage",
+        }
+    }
+
+    fn for_app(&self) -> bool {
+        !matches!(self, Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_))
+    }
+
+    fn for_library(&self) -> bool {
+        matches!(
+            self,
+            Setting::VersionLimit(Some(_))
+                | Setting::AutoUpdate(Some(_))
+                | Setting::AddAction(_)
+                | Setting::MakeExecutable(_)
+                | Setting::LibraryLayout(_)
+                | Setting::AddToPath(_)
+        )
+    }
+}
+
+/// Change a setting: the library's (`app` `None`), or an app's.
+pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Done, String> {
+    let Some(name) = name else { return set_library(state, setting) };
+    if !setting.for_app() {
+        return Err("That's one of the library's settings, for every app, not one app's".into());
+    }
+    // "Version limit for “Foo”" (not “Foo”'s version limit).
+    let what = {
+        let setting = setting.name();
+        let mut chars = setting.chars();
+        let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+        format!("{first}{} for “{name}”", chars.as_str())
+    };
+    let setting_kind = SettingKind::of(&setting);
+    let app = state.app(name).ok_or_else(|| not_in_library(name))?;
+    let mut done = Done::new(match &setting {
+        Setting::VersionLimit(None) => format!("“{name}” now has the library's version limit ({})", state.defaults.version_limit.label().to_lowercase()),
+        Setting::AutoUpdate(None) => format!("“{name}” now has the library's Auto update ({})", state.defaults.auto_update.label().to_lowercase()),
+        Setting::VersionLimit(Some(VersionLimit::Unlimited)) => format!("“{name}” has no version limit now: it keeps every version"),
+        Setting::VersionLimit(Some(limit)) => format!("{what} is now {}", limit.label()),
+        Setting::AutoUpdate(Some(auto)) => format!("{what} is now {}", auto.label().to_lowercase()),
+        Setting::Executable(true) => format!("“{name}” may run as a program now"),
+        Setting::Executable(false) => format!("“{name}” may no longer run as a program"),
+        Setting::RunIn(run_in) => format!("“{name}” now runs in {}", match run_in {
+            RunIn::Home => "the home folder",
+            RunIn::Data => "its data folder",
+            RunIn::Version => "its version's own folder",
+        }),
+        Setting::LaunchOptions(options) if options.is_empty() => format!("“{name}” has no launch options now"),
+        Setting::LaunchOptions(options) => format!("{what} are now: {options}"),
+        Setting::Source(Some(value)) | Setting::Pattern(Some(value)) | Setting::Homepage(Some(value)) => format!("{what} is now {value}"),
+        Setting::Source(None) | Setting::Pattern(None) | Setting::Homepage(None) => format!("“{name}” has no {} now", setting.name()),
+        Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
+    });
+    // Checked before anything changes.
+    match &setting {
+        Setting::VersionLimit(limit) => {
+            if let Some(problem) = state.limit_problem(app, limit.unwrap_or(state.defaults.version_limit)) {
+                return Err(problem);
+            }
+        }
+        Setting::LaunchOptions(options) => crate::launch::check(options).map_err(|e| format!("Launch options: {e}"))?,
+        Setting::Executable(on) => {
+            for path in state.version_files(name) {
+                if let Err(e) = files::set_executable(&path, *on) {
+                    done.problems.push(format!("Couldn't change the permissions of {}: {e}", path.display()));
+                }
+            }
+        }
+        _ => {}
+    }
+    let app = state.app_mut(name).ok_or_else(|| not_in_library(name))?;
+    match setting {
+        Setting::VersionLimit(limit) => app.overrides.version_limit = limit,
+        Setting::AutoUpdate(auto) => app.overrides.auto_update = auto,
+        Setting::Executable(on) => app.executable = on,
+        Setting::RunIn(run_in) => app.run_in = run_in,
+        Setting::LaunchOptions(options) => app.launch_options = options,
+        // Any page of a GitHub repository means the repository.
+        Setting::Source(url) => app.source_url = url.map(|url| releases::github_repo(&url).unwrap_or(url)),
+        Setting::Pattern(pattern) => app.asset_pattern = pattern,
+        Setting::Homepage(url) => app.homepage_url = url,
+        Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
+    }
+    let auto_update = matches!(setting_kind, SettingKind::AutoUpdate);
+    Ok(scheduled(done.saved(state), state, auto_update))
+}
+
+/// Which setting it was, once it's been used up.
+enum SettingKind {
+    AutoUpdate,
+    AddToPath,
+    Other,
+}
+
+impl SettingKind {
+    fn of(setting: &Setting) -> SettingKind {
+        match setting {
+            Setting::AutoUpdate(_) => SettingKind::AutoUpdate,
+            Setting::AddToPath(_) => SettingKind::AddToPath,
+            _ => SettingKind::Other,
+        }
+    }
+}
+
+/// After Auto update changes: the timer that updates apps in the
+/// background is set up, or taken away, to match (see `schedule`).
+fn scheduled(mut done: Done, state: &State, auto_update: bool) -> Done {
+    if auto_update {
+        match crate::schedule::sync(crate::schedule::wanted(state)) {
+            Ok(Some(change)) => done.message += &format!(". {change}"),
+            Ok(None) => {}
+            Err(why) => done.problems.push(format!("Couldn't change updating in the background: {why}")),
+        }
+    }
+    done
+}
+
+fn set_library(state: &mut State, setting: Setting) -> Result<Done, String> {
+    if !setting.for_library() {
+        return Err(match setting {
+            Setting::VersionLimit(None) | Setting::AutoUpdate(None) => {
+                format!("The library's {} is the default, so it can't be set to the default", setting.name())
+            }
+            _ => "That's one of an app's options: say which app".into(),
+        });
+    }
+    let setting_kind = SettingKind::of(&setting);
+    let message = match &setting {
+        Setting::VersionLimit(Some(limit)) => {
+            if let Some(problem) = state.global_limit_problem(*limit) {
+                return Err(problem);
+            }
+            match limit {
+                VersionLimit::Unlimited => "There's no version limit now: apps keep every version".into(),
+                VersionLimit::Keep(n) => format!("The version limit is now {n}"),
+            }
+        }
+        Setting::AutoUpdate(Some(auto)) => format!("Auto update is now {}", auto.label().to_lowercase()),
+        Setting::AddAction(AddAction::Copy) => "Files added are now copied into the library".into(),
+        Setting::AddAction(AddAction::Move) => "Files added are now moved into the library".into(),
+        Setting::MakeExecutable(true) => "New apps are now made executable".into(),
+        Setting::MakeExecutable(false) => "New apps are no longer made executable".into(),
+        Setting::LibraryLayout(LibraryLayout::List) => "The Library now shows apps as a list".into(),
+        Setting::LibraryLayout(LibraryLayout::Grid) => "The Library now shows apps as a grid".into(),
+        Setting::AddToPath(true) => "Add to PATH is on".into(),
+        Setting::AddToPath(false) => "Add to PATH is off".into(),
+        _ => unreachable!("checked by `for_library`"),
+    };
+    match setting {
+        Setting::VersionLimit(Some(limit)) => state.defaults.version_limit = limit,
+        Setting::AutoUpdate(Some(auto)) => state.defaults.auto_update = auto,
+        Setting::AddAction(action) => state.add_action = action,
+        Setting::MakeExecutable(on) => state.make_executable = on,
+        Setting::LibraryLayout(layout) => state.library_layout = layout,
+        Setting::AddToPath(on) => state.add_to_path = on,
+        _ => unreachable!("checked by `for_library`"),
+    }
+    let mut done = Done::new(message).saved(state);
+    // The link in `~/.local/bin`, made or taken away to match.
+    if matches!(setting_kind, SettingKind::AddToPath) {
+        match crate::on_path::sync(state.add_to_path) {
+            Ok(Some(change)) => done.message = change,
+            Ok(None) => {}
+            Err(why) => done.problems.push(why),
+        }
+    }
+    let auto_update = matches!(setting_kind, SettingKind::AutoUpdate);
+    Ok(scheduled(done, state, auto_update))
+}
+
+/// Which preferences the system is out of sync with: Auto update, whose
+/// timer updates apps in the background (see `schedule`), and Add to
+/// PATH, whose link lets `entwine` be typed in a terminal (see
+/// `on_path`). Opening the window only looks (`out_of_sync`); they're put
+/// in sync only when the user asks (`sync_preferences`), or changes the
+/// setting.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OutOfSync {
+    pub auto_update: Option<AutoUpdateSync>,
+    /// The link isn't as Add to PATH says (and syncing can help).
+    pub command_line: bool,
+}
+
+/// What syncing would do for Auto update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoUpdateSync {
+    /// Set the timer up: it never has been (as for a new library).
+    Enable,
+    /// Mend it, or take it away (Auto update was turned off for every app).
+    Sync,
+}
+
+/// What `sync_preferences` would change, found without changing anything.
+/// (Not what it can't: systemd that can't be asked, or a PATH without
+/// `~/.local/bin`.)
+pub fn out_of_sync(state: &State) -> OutOfSync {
+    let wanted = crate::schedule::wanted(state);
+    let timer = crate::schedule::status();
+    let auto_update = timer.fixable(wanted).then_some(match wanted && !timer.set_up {
+        true => AutoUpdateSync::Enable,
+        false => AutoUpdateSync::Sync,
+    });
+    OutOfSync { auto_update, command_line: crate::on_path::status().fixable(state.add_to_path) }
+}
+
+/// Bring the system in sync with the preferences, as `out_of_sync` finds
+/// it: set the timer up or take it away, and make or remove the link.
+pub fn sync_preferences(state: &State) -> Done {
+    let mut changes = Vec::new();
+    let mut problems = Vec::new();
+    for result in [crate::schedule::sync(crate::schedule::wanted(state)), crate::on_path::sync(state.add_to_path)] {
+        match result {
+            Ok(Some(change)) => changes.push(change),
+            Ok(None) => {}
+            Err(why) => problems.push(why),
+        }
+    }
+    let message = match changes.is_empty() {
+        true if problems.is_empty() => "Already in sync".into(),
+        true => String::new(),
+        false => changes.join(". "),
+    };
+    Done { message, problems }
+}

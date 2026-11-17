@@ -14,18 +14,20 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::adding::{Addition, Place};
+use super::addition::{Addition, Place};
 use crate::files::Item;
-use crate::inspect::{Inspection, Kind, github_repo};
+use crate::inspect::{Inspection, Kind};
+use crate::releases::github_repo;
+use crate::system::home_relative;
 use crate::library::grid_icon_size;
 use crate::recipe::Recipe;
 use crate::state::{
     Details, AddAction, Outcome, Overrides, Plan, RunIn, Target, AutoUpdate, VersionLimit, check_folder_name,
 };
 use crate::widgets::{
-    IconEditor, choose_icon_image, combo_row, home_relative, override_row, show_icon, shown_version_limit, version_limit_rows,
+    IconEditor, choose_icon_image, combo_row, override_row, show_icon, shown_version_limit, version_limit_rows,
 };
-use crate::{Ctx, files, widgets};
+use crate::{Ctx, files, ops, widgets};
 
 /// The choices of the "When added" drop-down, in order.
 const ACTIONS: [AddAction; 2] = [AddAction::Copy, AddAction::Move];
@@ -120,7 +122,7 @@ pub fn show(
     on_add: impl Fn(Chosen) + 'static,
     on_closed: impl Fn(bool) + 'static,
 ) {
-    let state = ctx.state.borrow();
+    let state = ctx.store.state.borrow();
     let mut details = state.details(&info, &target);
     if let Some(recipe) = &recipe {
         recipe.apply(&mut details);
@@ -323,11 +325,11 @@ pub fn show(
                 async move {
                     let start = match &*job.location.borrow() {
                         Some(own) => own.path.clone(),
-                        None => ctx.state.borrow().defaults.library_location.clone(),
+                        None => ctx.store.state.borrow().defaults.library_location.clone(),
                     };
                     let Some(path) = crate::moving::choose_folder(&ctx, "Keep It In", &start).await else { return };
                     let runs_programs = files::can_run_programs(&path).map_err(|e| e.to_string());
-                    let library = ctx.state.borrow().defaults.library_location.clone();
+                    let library = ctx.store.state.borrow().defaults.library_location.clone();
                     // The library folder chosen this way is just the library folder.
                     job.location.replace((path != library).then_some(OwnLocation { path, runs_programs }));
                     form.show_location(&ctx, &job);
@@ -488,7 +490,7 @@ impl Form {
         if let (Some(own), Some(overrides)) = (own.as_ref(), details.overrides.as_mut()) {
             overrides.library_location = Some(own.path.clone());
         }
-        let state = ctx.state.borrow();
+        let state = ctx.store.state.borrow();
         let info = job.info();
         let Some(plan) = state.plan_with(&info, &details, &job.target) else {
             return (None, "It isn't a program".into(), false);
@@ -538,12 +540,12 @@ impl Form {
     /// Where it will go: the library folder, a folder chosen for it, or
     /// (for a new version) wherever its app is.
     fn show_location(&self, ctx: &Ctx, job: &Job) {
-        let state = ctx.state.borrow();
+        let state = ctx.store.state.borrow();
         let library = || format!("Library folder ({})", home_relative(&state.defaults.library_location));
         let subtitle = match (&job.target, &*job.location.borrow()) {
             (Target::VersionOf(name), _) => match state.app(name).and_then(|app| app.overrides.library_location.as_deref()) {
-                Some(location) => format!("With {name}'s other versions, in {}", home_relative(location)),
-                None => format!("With {name}'s other versions, in the library folder"),
+                Some(location) => format!("With the other versions of “{name}”, in {}", home_relative(location)),
+                None => format!("With the other versions of “{name}”, in the library folder"),
             },
             (Target::NewApp, Some(own)) => home_relative(&own.path),
             (Target::NewApp, None) => library(),
@@ -638,7 +640,7 @@ fn hero(ctx: &Ctx, job: &Job, chosen: &Rc<RefCell<Option<Vec<u8>>>>) -> adw::Pre
 /// the app is added.
 fn icon_editor(ctx: &Ctx, info: &Rc<Inspection>, target: &Target, chosen: &Rc<RefCell<Option<Vec<u8>>>>) -> gtk::Overlay {
     // The same size as on an app's page, and in the Library's grid.
-    let icon = gtk::Image::builder().pixel_size(grid_icon_size(&ctx.state.borrow())).build();
+    let icon = gtk::Image::builder().pixel_size(grid_icon_size(&ctx.store.state.borrow())).build();
     let default = default_icon(ctx, info, target);
     show_icon(&icon, default.as_deref(), info.kind.icon_name());
     let editor = IconEditor::new(&icon, false);
@@ -685,7 +687,7 @@ fn icon_editor(ctx: &Ctx, info: &Rc<Inspection>, target: &Target, chosen: &Rc<Re
 /// the icon chosen for its app before, if one was (it covers every
 /// version); else the file's own, if it has one.
 fn default_icon(ctx: &Ctx, info: &Inspection, target: &Target) -> Option<Vec<u8>> {
-    let state = ctx.state.borrow();
+    let state = ctx.store.state.borrow();
     let app_folder = match target {
         Target::NewApp => None,
         Target::VersionOf(name) => state.app_folder(name),
@@ -756,37 +758,10 @@ fn describe(plan: &Plan, action: AddAction, places: &[Place]) -> (String, bool) 
             format!("Adds version {version} to “{name}”, which is already in the library. {active} stays its active version. {destination}"),
             true,
         ),
-        Outcome::AlreadyKnown
-        | Outcome::BelongsTo { .. }
-        | Outcome::DifferentApp { .. }
-        | Outcome::DifferentType { .. }
-        | Outcome::AppGone => {
-            let name = match &plan.target {
-                Target::VersionOf(name) => name,
-                Target::NewApp => name,
-            };
-            (refusal_text(&plan.outcome, name, version), false)
+        refusing => {
+            let why = ops::refused(refusing, meant_for(plan), version, Some(ops::Via::Window)).unwrap_or_default();
+            (format!("{why}."), false)
         }
-        Outcome::AtLimit { limit, pinned } => {
-            let why = match pinned {
-                Some(pinned) => format!("{pinned} is pinned and is the oldest"),
-                None => format!("{version} is older than all of them"),
-            };
-            (
-                format!(
-                    "“{name}” already has {limit} versions, its limit, and {why}. To add this one, raise its \
-                     version limit above, or remove a version on its page in the Library."
-                ),
-                false,
-            )
-        }
-        Outcome::NameTaken => (
-            format!(
-                "An app named “{name}” is already in the library. To add this as a separate app, choose another \
-                 name. If it's a new version of “{name}”, drop it on that app's page instead."
-            ),
-            false,
-        ),
     }
 }
 
@@ -801,37 +776,15 @@ pub fn refusal(plan: &Plan) -> Option<(&'static str, String)> {
         Outcome::AppGone => "App Removed",
         _ => return None,
     };
-    let name = match &plan.target {
+    let why = ops::refused(&plan.outcome, meant_for(plan), &plan.version().version_name, Some(ops::Via::Window))?;
+    Some((heading, format!("{why}.")))
+}
+
+/// The app a planned file was meant for: the one whose page it was
+/// dropped on, or the new app it would be.
+fn meant_for(plan: &Plan) -> &str {
+    match &plan.target {
         Target::VersionOf(name) => name,
         Target::NewApp => &plan.entry.name,
-    };
-    Some((heading, refusal_text(&plan.outcome, name, &plan.version().version_name)))
-}
-
-/// The explanation for an outcome that refuses a file (see `refusal`).
-/// `name`: the app it was meant for.
-pub fn refusal_text(outcome: &Outcome, name: &str, version: &str) -> String {
-    match outcome {
-        Outcome::BelongsTo { app } => format!(
-            "“{app}” is already in the library, and this file is a version of it. To add it as a new version, \
-             drop it on the app's page instead."
-        ),
-        Outcome::DifferentApp { other: Some(other) } => format!(
-            "This file is “{other}”, not “{name}”. To add it as a new version of “{other}”, drop it on that \
-             app's page instead."
-        ),
-        Outcome::DifferentApp { other: None } => format!(
-            "This file isn't a version of “{name}”: its app ID or where it's released is different. To add it \
-             as a new app, drop it on the Library instead."
-        ),
-        Outcome::DifferentType { file, app } => format!(
-            "This file is {}, but “{name}” is {}, so it isn't a version of it. To add it as a new app, drop it \
-             on the Library instead.",
-            file.in_sentence(),
-            app.in_sentence()
-        ),
-        Outcome::AppGone => format!("“{name}” is no longer in the library."),
-        _ => format!("“{name}” {version} is already in the library."),
     }
 }
-

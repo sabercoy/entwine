@@ -49,7 +49,14 @@ pub struct State {
     /// Keep a link to Entwine in `~/.local/bin`, so `entwine` can be typed
     /// in a terminal (see `on_path`).
     pub add_to_path: bool,
+    /// The window's size when it was last closed, to open at again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowSize>,
     pub apps: Vec<App>,
+    /// Why the file couldn't be loaded, if it couldn't (see `load`): for
+    /// the window, or a command, to say once. Not saved.
+    #[serde(skip)]
+    pub load_problem: Option<String>,
 }
 
 /// The global settings an app can override: the defaults behind
@@ -213,9 +220,22 @@ impl Default for State {
             library_layout: LibraryLayout::default(),
             grid_icon_size: DEFAULT_GRID_ICON_SIZE,
             add_to_path: false,
+            window: None,
+            load_problem: None,
             apps: Vec::new(),
         }
     }
+}
+
+/// The window's size (its size when not maximized), and whether it was
+/// maximized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowSize {
+    pub width: i32,
+    pub height: i32,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 /// The grid icon sizes zooming steps through, in pixels. `gridIconSize` in
@@ -404,7 +424,7 @@ pub struct Version {
     #[serde(default)]
     pub asset_id: Option<u64>,
     /// Its file wasn't in the library folder when it was last checked (see
-    /// `sync`). Not saved: it's worked out afresh each time, so a library on
+    /// `scan`). Not saved: it's worked out afresh each time, so a library on
     /// a drive that isn't plugged in yet loses nothing.
     #[serde(skip)]
     pub missing: bool,
@@ -422,10 +442,13 @@ pub fn file_path() -> PathBuf {
 }
 
 impl State {
-    /// Load from disk. A missing file gives defaults; an unreadable one is
-    /// moved aside (never silently overwritten) and also gives defaults.
+    /// Load from disk. A missing file gives defaults; one that can't be
+    /// read, or isn't valid, is moved aside (never overwritten) and also
+    /// gives defaults, with `load_problem` saying so.
     pub fn load() -> Self {
-        read(&file_path())
+        let (mut state, problem) = read::<State>(&file_path());
+        state.load_problem = problem;
+        state
     }
 
     /// Write to a temporary file renamed into place, so a crash mid-write
@@ -433,26 +456,34 @@ impl State {
     pub fn save(&self) -> io::Result<()> {
         write(&file_path(), self)
     }
+
+    /// Save, and say why it couldn't be, if it couldn't.
+    pub fn save_problem(&self) -> Option<String> {
+        let e = self.save().err()?;
+        Some(format!("Couldn't save changes to {}: {e}", crate::system::home_relative(&file_path())))
+    }
 }
 
 /// Read a JSON file, or the defaults if it's missing or can't be read. One
-/// that isn't valid is moved aside to `*.json.broken`, so it isn't lost
-/// when the defaults are saved over it.
-fn read<T: DeserializeOwned + Default>(path: &Path) -> T {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return T::default(),
-        Err(e) => {
-            eprintln!("Can't read {}: {e}", path.display());
-            return T::default();
-        }
+/// that can't be read, or isn't valid, is moved aside to `*.json.broken`,
+/// so it isn't lost when the defaults are saved over it; then the second
+/// value says so.
+fn read<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<String>) {
+    let why = match fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (T::default(), None),
+        Err(e) => format!("couldn't be read ({e})"),
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(value) => return (value, None),
+            Err(e) => format!("isn't valid ({e})"),
+        },
     };
-    serde_json::from_str(&text).unwrap_or_else(|e| {
-        let backup = path.with_extension("json.broken");
-        eprintln!("{} is not valid ({e}); moving it to {}", path.display(), backup.display());
-        let _ = fs::rename(path, &backup);
-        T::default()
-    })
+    let shown = crate::system::home_relative(path);
+    let backup = path.with_extension("json.broken");
+    let kept = match fs::rename(path, &backup) {
+        Ok(()) => format!("it's kept as {}", crate::system::home_relative(&backup)),
+        Err(e) => format!("and couldn't be moved aside ({e}), so changes may not be saved"),
+    };
+    (T::default(), Some(format!("{shown} {why}, so Entwine started with an empty library; {kept}")))
 }
 
 /// Write JSON to a temporary file and rename it into place.
