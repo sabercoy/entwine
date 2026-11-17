@@ -65,10 +65,7 @@ impl Source {
         if newest.file_name.contains('/') {
             return Err("Apps added as a folder can't be updated from releases yet");
         }
-        let pattern = match &app.asset_pattern {
-            Some(pattern) => pattern.clone(),
-            None => newest.file_name.replacen(&newest.version_name, "*", 1),
-        };
+        let pattern = app.asset_pattern.clone().unwrap_or_else(|| default_pattern(newest));
         Ok(Source::of_repo(&repo, Some(pattern)))
     }
 
@@ -77,6 +74,13 @@ impl Source {
     pub fn of_repo(repo: &str, pattern: Option<String>) -> Source {
         Source { api_url: repo.replacen("https://github.com/", "https://api.github.com/repos/", 1) + "/releases/latest", pattern }
     }
+}
+
+/// The release file pattern for an app that has none of its own: its
+/// newest version's file name, with `*` for the version
+/// (`App-2.0-x86_64.AppImage` -> `App-*-x86_64.AppImage`).
+pub fn default_pattern(newest: &crate::state::Version) -> String {
+    newest.file_name.replacen(&newest.version_name, "*", 1)
 }
 
 /// Ask GitHub for the latest release's file. Downloads only the release's

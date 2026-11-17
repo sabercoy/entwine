@@ -202,7 +202,7 @@ fn fill_versions_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView, app_rel
     let Some(app) = state.app(name) else { return };
     let page = adw::PreferencesPage::new();
     page.add(&versions_group(ctx, app, &reload, true));
-    toolbar.set_content(Some(&page));
+    super::replace_page(toolbar, &page);
 }
 
 /// This app's own version limit (see `widgets::version_limit_rows`).

@@ -189,12 +189,42 @@ fn fill_app_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
     versions.add(&keep);
     page.add(&versions);
     page.add(&updates);
-    if let Some(group) = links_group(ctx, app) {
-        page.add(&group);
-    }
     page.add(&folder_group(ctx, name));
     page.add(&remove_group(ctx, name));
-    toolbar.set_content(Some(&page));
+    replace_page(toolbar, &page);
+}
+
+/// Show `page` in place of the one there, scrolled as far down as that
+/// one was: rebuilding after a change (to a row near the bottom, say)
+/// doesn't jump back to the top.
+pub(super) fn replace_page(toolbar: &adw::ToolbarView, page: &adw::PreferencesPage) {
+    let scrolled = |widget: &gtk::Widget| {
+        let mut next = widget.first_child();
+        while let Some(child) = next {
+            if let Ok(scrolled) = child.clone().downcast::<gtk::ScrolledWindow>() {
+                return Some(scrolled);
+            }
+            next = child.next_sibling();
+        }
+        None
+    };
+    let was = toolbar.content().as_ref().and_then(scrolled).map(|old| old.vadjustment().value());
+    toolbar.set_content(Some(page));
+    let Some(was) = was.filter(|was| *was > 0.0) else { return };
+    let Some(adjustment) = scrolled(page.upcast_ref()).map(|new| new.vadjustment()) else { return };
+    // The new page has no height until it's laid out: scroll once it has,
+    // and after that layout (scrolling during it moves the scrollbar, but
+    // not what's shown). As far as it was, or as far as a shorter page goes.
+    let handler = Rc::new(std::cell::Cell::new(None));
+    let id = adjustment.connect_upper_notify(glib::clone!(#[strong] handler, move |adjustment| {
+        if let Some(id) = handler.take() {
+            adjustment.disconnect(id);
+        }
+        glib::idle_add_local_once(glib::clone!(#[weak] adjustment, move || {
+            adjustment.set_value(was.min(adjustment.upper() - adjustment.page_size()));
+        }));
+    }));
+    handler.set(Some(id));
 }
 
 /// The app's big icon, with a pencil button on its corner for choosing a
@@ -273,8 +303,8 @@ fn launch_button(ctx: &Ctx, state: &State, app: &App) -> gtk::Button {
     button
 }
 
-/// The app's name and whether it may run: things about the app itself,
-/// with no counterpart in Preferences.
+/// The app's name, where it's kept, its homepage and how it runs: things
+/// about the app itself, with no counterpart in Preferences.
 fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder().title("General").build();
     let name = app.name.clone();
@@ -301,6 +331,8 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
     ));
     group.add(&name_row);
     group.add(&location_row(ctx, app, toolbar));
+    let rebuild: Rc<dyn Fn()> = Rc::new(glib::clone!(#[strong] ctx, #[strong] name, #[weak] toolbar, move || rebuild_later(&ctx, &name, &toolbar)));
+    group.add(&optional_row(ctx, &name, "Homepage", app.homepage_url.as_deref(), ops::Setting::Homepage, true, &rebuild));
 
     let executable = adw::SwitchRow::builder()
         .title("Executable")
@@ -403,29 +435,49 @@ fn location_row(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Action
     row
 }
 
-/// Links to where the app comes from, if we know.
-fn links_group(ctx: &Ctx, app: &App) -> Option<adw::PreferencesGroup> {
-    let links = [("Source", &app.source_url), ("Homepage", &app.homepage_url)];
-    if links.iter().all(|(_, url)| url.is_none()) {
-        return None;
-    }
-    let group = adw::PreferencesGroup::builder().title("Links").build();
-    for (title, url) in links {
-        let Some(url) = url else { continue };
-        let row = adw::ActionRow::builder()
-            .title(title)
-            .subtitle(url.as_str())
-            .use_markup(false)
-            .activatable(true)
+/// One of an app's options that it can be without (its Source, Pattern
+/// or Homepage), as text: saved with the ✓ button (or Enter), and taken
+/// away by emptying it. `link`: it's a web address, with a button that
+/// opens it. `after`: what to redraw once it's saved.
+pub(super) fn optional_row(
+    ctx: &Ctx,
+    name: &str,
+    title: &str,
+    value: Option<&str>,
+    setting: fn(Option<String>) -> ops::Setting,
+    link: bool,
+    after: &Rc<dyn Fn()>,
+) -> adw::EntryRow {
+    let row = adw::EntryRow::builder().title(title).text(value.unwrap_or_default()).show_apply_button(true).build();
+    if link {
+        let open = gtk::Button::builder()
+            .icon_name("adw-external-link-symbolic")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .tooltip_text("Open Link")
             .build();
-        row.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
-        let url = url.clone();
-        row.connect_activated(glib::clone!(#[strong] ctx, move |_| {
-            gtk::UriLauncher::new(&url).launch(Some(&ctx.window), gio::Cancellable::NONE, |_| {});
+        let can_open = |text: &str| text.starts_with("https://") || text.starts_with("http://");
+        open.set_sensitive(can_open(value.unwrap_or_default()));
+        row.connect_changed(glib::clone!(#[weak] open, move |row| open.set_sensitive(can_open(row.text().trim()))));
+        open.connect_clicked(glib::clone!(#[strong] ctx, #[weak] row, move |_| {
+            gtk::UriLauncher::new(row.text().trim()).launch(Some(&ctx.window), gio::Cancellable::NONE, |_| {});
         }));
-        group.add(&row);
+        row.add_suffix(&open);
     }
-    Some(group)
+    row.connect_apply(glib::clone!(
+        #[strong] ctx,
+        #[strong] after,
+        #[to_owned] name,
+        move |row| {
+            let text = row.text().trim().to_string();
+            let result = ops::set(&mut ctx.state.borrow_mut(), Some(&name), setting((!text.is_empty()).then_some(text)));
+            ctx.report(result);
+            // Shown as it was saved (a GitHub page as its repository), or as
+            // it still is, if it couldn't be.
+            after();
+        }
+    ));
+    row
 }
 
 fn folder_group(ctx: &Ctx, name: &str) -> adw::PreferencesGroup {
