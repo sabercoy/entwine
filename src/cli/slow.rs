@@ -3,6 +3,7 @@
 //! scheduled update the timer runs.
 
 use super::*;
+use crate::update_log::{self, Origin};
 
 /// Carry out a command that takes a while. `cwd`: the folder it was typed
 /// in, which a file it names is in (this process may be elsewhere).
@@ -46,7 +47,7 @@ pub(super) async fn add(store: &ops::Store, path: &std::path::Path, to: Option<S
         choices.target = Target::VersionOf(find_app(&store.state.borrow(), &app)?);
     }
     let ops::AddPlan { addition, info, plan, items, action } = ops::plan_add(&store.state.borrow(), path, choices)?;
-    let (outcome, done) = ops::install(store, &info, plan, &items, action, out.progress(String::new())).await?;
+    let ops::Installed { outcome, done, .. } = ops::install(store, &info, plan, &items, action, out.progress(String::new())).await?;
     if action == AddAction::Move {
         addition.tidy_up();
     }
@@ -85,7 +86,7 @@ pub(super) async fn check(store: &ops::Store, apps: &[String], out: &Out) -> gli
     };
     let mut status = glib::ExitCode::SUCCESS;
     for name in names {
-        match ops::check_update(store, &name).await {
+        match ops::check_update(store, &name, Origin::CommandLine).await {
             Ok(Found::UpToDate(version)) => out.out(&format!("{name}: up to date ({version} is the latest release)")),
             Ok(Found::Newer(release)) => {
                 let state = store.state.borrow();
@@ -110,7 +111,7 @@ pub(super) async fn update(store: &ops::Store, apps: &[String], out: &Out) -> gl
     };
     let mut status = glib::ExitCode::SUCCESS;
     for name in names {
-        let result = ops::update(store, &name, out.progress(format!("{name}: "))).await;
+        let result = ops::update(store, &name, Origin::CommandLine, out.progress(format!("{name}: "))).await;
         if out.done(result.map(|(done, _)| done).map_err(|why| format!("{name}: {why}"))) != glib::ExitCode::SUCCESS {
             status = glib::ExitCode::FAILURE;
         }
@@ -175,13 +176,20 @@ pub(super) async fn move_apps(store: &ops::Store, app: Option<&str>, to: &std::p
 /// saying only what was installed, or what went wrong. Each update
 /// installed gets a notification too.
 pub(super) async fn scheduled_update(store: &ops::Store, out: &Out) -> glib::ExitCode {
-    let names: Vec<String> = {
+    let mut names = Vec::new();
+    {
         let state = store.state.borrow();
-        state.apps.iter().filter(|app| ops::due(&state, app)).map(|app| app.name.clone()).collect()
-    };
+        for app in &state.apps {
+            match ops::due(&state, app) {
+                ops::Due::Yes => names.push(app.name.clone()),
+                ops::Due::Skip(why) => ops::log_skipped(&app.name, &why),
+                ops::Due::No => {}
+            }
+        }
+    }
     let mut status = glib::ExitCode::SUCCESS;
     for name in names {
-        match ops::update(store, &name, |_| {}).await {
+        match ops::update(store, &name, Origin::Background, |_| {}).await {
             Ok((done, Some(version))) => {
                 // Said already, unless a pinned version still runs.
                 let body = if done.message.starts_with("Updated") { String::new() } else { done.message.clone() };
@@ -193,6 +201,10 @@ pub(super) async fn scheduled_update(store: &ops::Store, out: &Out) -> glib::Exi
             Ok((_, None)) => {}
             Err(why) => {
                 out.err(&format!("{name}: {why}"));
+                // Once, not every hour it goes on failing the same way.
+                if update_log::is_new_failure(&name, Origin::Background) {
+                    crate::system::notify(&format!("Couldn't update “{name}”"), &why).await;
+                }
                 status = glib::ExitCode::FAILURE;
             }
         }

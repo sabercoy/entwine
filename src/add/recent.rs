@@ -440,7 +440,7 @@ pub async fn install(ctx: &Ctx, info: &Inspection, plan: Plan, items: &[Item], a
     let name = plan.entry.name.clone();
     let version = plan.version().version_name.clone();
     let result = ops::install(&ctx.store, info, plan, items, action, &status).await;
-    let (outcome, done) = match result {
+    let ops::Installed { outcome, done, .. } = match result {
         Ok(installed) => installed,
         Err(why) => {
             status(&why);

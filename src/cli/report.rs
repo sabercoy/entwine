@@ -177,3 +177,15 @@ pub(super) fn list(state: &State, json: bool) -> String {
         .collect();
     lines.join("\n")
 }
+
+/// What `entwine log` prints.
+pub(super) fn update_log_text(app: Option<String>, failed: bool) -> String {
+    use crate::update_log::{self, Filter, Kind};
+    let filter = Filter { app, kind: failed.then_some(Kind::Failed), origin: None };
+    let lines: Vec<String> = update_log::read()
+        .iter()
+        .filter(|entry| filter.matches(entry))
+        .map(|entry| format!("{}  {}  {}  ({})", entry.when(), entry.app, entry.summary(), entry.origin.label().to_lowercase()))
+        .collect();
+    if lines.is_empty() { "Nothing in the update log".into() } else { lines.join("\n") }
+}

@@ -146,7 +146,7 @@ fn installing_an_addition() {
     };
     let AddPlan { addition, info, plan, items, action } = plan_add(&store.state.borrow(), &script, choices).unwrap();
     let installing = install(&store, &info, plan, &items, action, |_| {});
-    let (outcome, done) = glib::MainContext::new().block_on(installing).unwrap();
+    let Installed { outcome, done, .. } = glib::MainContext::new().block_on(installing).unwrap();
     addition.tidy_up();
     assert_eq!(outcome, Outcome::NewApp, "{}", done.message);
     assert!(done.problems.is_empty(), "{:?}", done.problems);
@@ -230,7 +230,7 @@ fn moving_an_app_and_the_library() {
 fn due_by_auto_update() {
     let mut state = library(&[("Foo", &["1.0"]), ("Bar", &["1.0"])]);
     state.app_mut("Foo").unwrap().source_url = Some("https://github.com/owner/foo".into());
-    let due = |state: &State, name: &str| due(state, state.app(name).unwrap());
+    let due = |state: &State, name: &str| due(state, state.app(name).unwrap()) == Due::Yes;
     assert!(due(&state, "Foo"), "never checked");
     assert!(!due(&state, "Bar"), "can't be checked: no source");
 
@@ -257,4 +257,68 @@ fn a_refusal_says_what_to_do_where_it_was_tried() {
     assert!(command_line.contains("--to \"Foo\""), "{command_line}");
     assert_eq!(refused(&belongs, "Bar", "2.0", None).unwrap(), "“Foo” is already in the library, and this is a version of it");
     assert_eq!(refused(&Outcome::Active, "Foo", "2.0", Some(Via::Window)), None, "not refused");
+}
+
+#[test]
+fn updates_are_logged_and_a_failed_one_is_tried_again() {
+    use crate::update_log::{self, Kind, Origin, Stage};
+    let (root, script, state) = script_and_library("update-log");
+    let _ = std::fs::remove_file(state::file_path().with_file_name("update-log.jsonl"));
+    let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
+    fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+        glib::MainContext::new().block_on(future)
+    }
+
+    let choices = AddChoices { version: Some("1.0".into()), ..Default::default() };
+    let AddPlan { info, plan, items, action, .. } = plan_add(&store.state.borrow(), &script, choices).unwrap();
+    wait(install(&store, &info, plan, &items, action, |_| {})).map(|_| ()).unwrap();
+    {
+        let mut state = store.state.borrow_mut();
+        let app = state.app_mut("tool").unwrap();
+        app.source_url = Some("https://github.com/owner/tool".into());
+        app.last_checked = Some(state::timestamp_now());
+    }
+    let download = root.join("tool-2.0.sh");
+    std::fs::write(&download, "#!/bin/sh\necho two\n").unwrap();
+    let release = |sha256: Option<&str>| Release {
+        version: "2.0".into(),
+        published: String::new(),
+        page: Some("https://github.com/owner/tool/releases/tag/2.0".into()),
+        file_name: "tool-2.0.sh".into(),
+        url: String::new(),
+        size: 20,
+        asset_id: 7,
+        sha256: sha256.map(str::to_string),
+    };
+    let is_due = |store: &Store| {
+        let state = store.state.borrow();
+        due(&state, state.app("tool").unwrap())
+    };
+    assert_eq!(is_due(&store), Due::No, "just checked");
+
+    // A damaged download: logged, and tried again though just checked.
+    let result = wait(install_file(&store, "tool", &release(Some("wrong")), Origin::Background, &download)).map(|_| ());
+    assert!(result.is_err());
+    let failed = update_log::read().pop().unwrap();
+    assert_eq!((failed.kind, failed.stage, failed.from.as_deref()), (Kind::Failed, Some(Stage::Checksum), Some("1.0")));
+    assert!(update_log::is_new_failure("tool", Origin::Background));
+    assert_eq!(is_due(&store), Due::Yes);
+
+    // It works this time: logged, and back to its usual schedule.
+    wait(install_file(&store, "tool", &release(None), Origin::Background, &download)).map(|_| ()).unwrap();
+    let installed = update_log::read().pop().unwrap();
+    assert_eq!((installed.kind, installed.from.as_deref(), installed.to.as_deref()), (Kind::Installed, Some("1.0"), Some("2.0")));
+    assert!(installed.release_url.is_some());
+    assert_eq!(is_due(&store), Due::No);
+
+    // No room for a newer version: it's time, but skipped, with why.
+    {
+        let mut state = store.state.borrow_mut();
+        state.pin_version("tool", Some("1.0"));
+        let app = state.app_mut("tool").unwrap();
+        app.overrides.version_limit = Some(VersionLimit::Keep(2));
+        app.retry_update = true;
+    }
+    assert!(matches!(is_due(&store), Due::Skip(why) if why.contains("pinned")));
+    std::fs::remove_dir_all(&root).unwrap();
 }

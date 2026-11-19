@@ -728,6 +728,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         homepage_url: details.homepage_url.clone(),
         overrides: details.overrides.clone().unwrap_or_default(),
         last_checked: None,
+        retry_update: false,
         run_in: details.run_in.unwrap_or_default(),
         launch_options: details.launch_options.clone().unwrap_or_default(),
     })

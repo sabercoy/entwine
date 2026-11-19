@@ -153,6 +153,14 @@ enum Command {
         #[arg(long, conflicts_with = "apps")]
         scheduled: bool,
     },
+    /// Show every attempt to check for or install an update, oldest first
+    Log {
+        /// Only this app's
+        app: Option<String>,
+        /// Only the attempts that failed
+        #[arg(long)]
+        failed: bool,
+    },
     /// Compare the library folder with the library: report missing files,
     /// and files in the folder that aren't in the library
     Rescan {
@@ -353,6 +361,10 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
             }
         }
         Command::Sync => Ok(Some(ops::sync_preferences(&store.state.borrow()))),
+        Command::Log { app, failed } => {
+            out.out(&update_log_text(app, failed));
+            Ok(None)
+        }
         command => change(&mut store.state.borrow_mut(), command, &mut renamed).map(Some),
     };
     let renamed = renamed.as_ref().map(|(old, new): &(String, String)| (old.as_str(), new.as_str()));
@@ -374,6 +386,8 @@ fn refresh_window(shared: &Shared, unknown: Option<Vec<Unknown>>, renamed: Optio
     app_page::refresh_open(&ctx, renamed);
     // (`entwine set` or `entwine sync` may have changed it.)
     crate::check_sync(&ctx);
+    // (And an update may have been checked for or installed.)
+    crate::update_log_page::refresh(&ctx);
 }
 
 

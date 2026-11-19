@@ -163,13 +163,21 @@ pub fn refused(outcome: &Outcome, name: &str, version: &str, via: Option<Via>) -
     })
 }
 
+/// How an install went (see [`install`]).
+pub struct Installed {
+    pub outcome: Outcome,
+    pub done: Done,
+    /// The versions moved to the Trash to keep to the version limit.
+    pub trashed: Vec<String>,
+}
+
 /// Copy or move a planned program (and `items`: everything that goes with
 /// it, the program included) into the library, and record it there: the
 /// part of adding that's the same for a file added and for an update.
 /// `status` hears how it's going. `Err`: the files couldn't be copied or
 /// moved. Otherwise the outcome, which may still be that it wasn't added
 /// (the library changed while it was being copied).
-pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item], action: AddAction, status: impl Fn(&str)) -> Result<(Outcome, Done), String> {
+pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item], action: AddAction, status: impl Fn(&str)) -> Result<Installed, String> {
     let _installing = Installing::start(&store.installing);
     let name = plan.entry.name.clone();
     let version = plan.version().version_name.clone();
@@ -226,5 +234,5 @@ pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item
         done.message += &format!(" · moved {} to Trash", trashed.join(", "));
     }
     let done = done.saved(&store.state.borrow());
-    Ok((committed.outcome, done))
+    Ok(Installed { outcome: committed.outcome, done, trashed })
 }

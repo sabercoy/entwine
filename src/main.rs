@@ -19,6 +19,8 @@ mod state;
 mod schedule;
 mod scan;
 mod system;
+mod update_log;
+mod update_log_page;
 mod version;
 mod widgets;
 
@@ -146,6 +148,8 @@ pub struct Ctx {
     /// Says when the system is out of sync with Auto update or Add to
     /// PATH, with a button that syncs it (see `check_sync`).
     pub sync_banner: adw::Banner,
+    /// Redraws the Update Log page, while it's open.
+    pub update_log_view: Rc<RefCell<Option<update_log_page::Redraw>>>,
 }
 
 impl Ctx {
@@ -270,6 +274,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
         waiting: Rc::default(),
         recent: recent_list.clone(),
         sync_banner: adw::Banner::new(""),
+        update_log_view: Rc::default(),
     };
     ctx.library.connect(&ctx);
     // So commands carried out while it's open can show their changes.
@@ -305,6 +310,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     // The main menu. The Library puts "Icon size" above these in Grid view.
     ctx.library.menu_items.append(Some("Add from _Recipe…"), Some("app.add-recipe"));
     ctx.library.menu_items.append(Some("_Rescan Library Folder"), Some("app.rescan"));
+    ctx.library.menu_items.append(Some("Update _Log"), Some("app.update-log"));
     ctx.library.menu_items.append(Some("_Preferences"), Some("app.preferences"));
     ctx.library.menu_items.append(Some("_About Entwine"), Some("app.about"));
     let menu_button = gtk::MenuButton::builder()
@@ -378,6 +384,10 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     preferences.connect_activate(glib::clone!(#[strong] ctx, move |_, _| preferences::show(&ctx)));
     app.add_action(&preferences);
     app.set_accels_for_action("app.preferences", &["<Control>comma"]);
+
+    let update_log = gio::SimpleAction::new("update-log", None);
+    update_log.connect_activate(glib::clone!(#[strong] ctx, move |_, _| update_log_page::open(&ctx, None)));
+    app.add_action(&update_log);
 
     let about = gio::SimpleAction::new("about", None);
     about.connect_activate(glib::clone!(#[strong] ctx, move |_, _| show_about(&ctx)));

@@ -26,6 +26,8 @@ pub struct Release {
     pub version: String,
     /// When it was published, e.g. `2026-11-06T00:48:33Z`.
     pub published: String,
+    /// Its page on GitHub, which says what changed.
+    pub page: Option<String>,
     pub file_name: String,
     pub url: String,
     pub size: u64,
@@ -143,6 +145,7 @@ fn pick(release: &serde_json::Value, pattern: Option<&str>) -> Result<Release, S
     }
     Ok(Release {
         published: release["published_at"].as_str().unwrap_or_default().to_string(),
+        page: release["html_url"].as_str().map(str::to_string),
         file_name,
         url: asset["browser_download_url"].as_str().ok_or("The release file has no download link")?.to_string(),
         size: asset["size"].as_u64().unwrap_or(0),

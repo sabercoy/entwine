@@ -10,7 +10,8 @@ use gtk::glib;
 use crate::widgets::{self, override_row};
 use crate::releases::{self, Found, Release};
 use crate::state::{App, Outcome, State, AutoUpdate};
-use crate::{Ctx, ops};
+use crate::update_log::Origin;
+use crate::{Ctx, ops, update_log_page};
 
 /// Each app's update check or install, by app name: kept here rather than
 /// on its page, so they carry on (and still show) however often the page
@@ -81,6 +82,10 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
     let button = gtk::Button::builder().valign(gtk::Align::Center).build();
     latest.add_suffix(&button);
     group.add(&latest);
+
+    let log = widgets::button_row("View Update Log", Some("document-open-recent-symbolic"));
+    widgets::on_activated(&log, glib::clone!(#[strong] ctx, #[strong] name, move || update_log_page::open(&ctx, Some(&name))));
+    group.add(&log);
 
     let refresh: Rc<dyn Fn()> = Rc::new(glib::clone!(
         #[strong] ctx,
@@ -171,11 +176,15 @@ fn draw_updates(state: &State, app: &App, update: Option<UpdateState>, auto: &ad
 fn set_update_state(ctx: &Ctx, name: &str, update: UpdateState) {
     let view = {
         let mut updates = ctx.updates.borrow_mut();
-        updates.states.insert(name.to_string(), update);
+        updates.states.insert(name.to_string(), update.clone());
         updates.views.get(name).cloned()
     };
     if let Some(view) = view {
         view();
+    }
+    // Each of these ends an attempt, which is now in the log.
+    if matches!(update, UpdateState::Found(_) | UpdateState::Failed(_)) {
+        update_log_page::refresh(ctx);
     }
 }
 
@@ -188,7 +197,7 @@ fn check_for_update(ctx: &Ctx, name: &str) {
         #[strong] ctx,
         #[to_owned] name,
         async move {
-            let update = match ops::check_update(&ctx.store, &name).await {
+            let update = match ops::check_update(&ctx.store, &name, Origin::Window).await {
                 Ok(found) => UpdateState::Found(found),
                 Err(why) => UpdateState::Failed(format!("Couldn't check: {why}")),
             };
@@ -206,7 +215,7 @@ fn install_update(ctx: &Ctx, name: &str, release: Release, reload: &Rc<dyn Fn()>
         #[to_owned] name,
         async move {
             let status = |status: &str| set_update_state(&ctx, &name, UpdateState::Installing(status.to_string()));
-            match ops::install_update(&ctx.store, &name, &release, status).await {
+            match ops::install_update(&ctx.store, &name, &release, Origin::Window, status).await {
                 Ok(updated) => {
                     if let Outcome::NotActive { active } = &updated.outcome {
                         ctx.toast(&format!("“{name}” {} was added, but {active} is still the active version", updated.version));

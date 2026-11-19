@@ -191,6 +191,15 @@ fn command_line_group(ctx: &Ctx) -> adw::PreferencesGroup {
 fn background_rows(ctx: &Ctx) -> (adw::ActionRow, adw::ActionRow, Rc<dyn Fn()>) {
     let background = SyncRow::new("In the background", "Set the timer up and start it, or take it away, as Auto update says");
     let last_run = adw::ActionRow::builder().title("Last run").use_markup(false).build();
+    let log = gtk::Button::builder().label("View Log").valign(gtk::Align::Center).tooltip_text("Every update attempt, and how it went").build();
+    log.connect_clicked(glib::clone!(#[strong] ctx, move |button| {
+        // It opens in the window, behind this dialog.
+        if let Some(dialog) = button.ancestor(adw::Dialog::static_type()).and_downcast::<adw::Dialog>() {
+            dialog.close();
+        }
+        crate::update_log_page::open(&ctx, None);
+    }));
+    last_run.add_suffix(&log);
     let refresh: Rc<dyn Fn()> = Rc::new(glib::clone!(
         #[strong] ctx,
         #[weak(rename_to = row)] background.row,

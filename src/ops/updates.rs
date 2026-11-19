@@ -2,30 +2,74 @@
 //! downloading and installing it, and when a scheduled update is due.
 
 use super::*;
+use crate::update_log::{self, Entry, Kind, Origin, Stage};
+
+/// Check an app for a newer release, without installing it, and log how
+/// it went.
+pub async fn check_update(store: &Store, name: &str, origin: Origin) -> Result<Found, String> {
+    let from = running_version(store, name);
+    let result = look_up(store, name).await;
+    update_log::record(match &result {
+        Ok(Found::UpToDate(version)) => up_to_date_entry(name, origin, version),
+        Ok(Found::Newer(release)) => release_entry(Entry { from, ..Entry::new(name, origin, Kind::Found) }, release),
+        Err(why) => failure_entry(Entry::new(name, origin, Kind::Failed), Stage::Check, why),
+    });
+    result
+}
 
 /// Look up an app's latest release on GitHub (its details, not its file),
 /// and compare it with what's installed.
-pub async fn check_update(store: &Store, name: &str) -> Result<Found, String> {
+async fn look_up(store: &Store, name: &str) -> Result<Found, String> {
     let source = {
         let state = store.state.borrow();
         releases::Source::of(state.app(name).ok_or_else(|| not_in_library(name))?)?
     };
     let release = releases::latest(&source).await?;
     // So a scheduled update knows when it's next due.
-    {
-        let mut state = store.state.borrow_mut();
-        if let Some(app) = state.app_mut(name) {
-            app.last_checked = Some(state::timestamp_now());
-        }
-        // (Saved again by the next change, which says if it fails then.)
-        if let Some(problem) = state.save_problem() {
-            eprintln!("{problem}");
-        }
-    }
+    update_app(store, name, |app| app.last_checked = Some(state::timestamp_now()));
     hash_installed(store, name, &release).await;
-    let state = store.state.borrow();
-    let app = state.app(name).ok_or("It's no longer in the library")?;
-    Ok(releases::decide(release, app))
+    let found = {
+        let state = store.state.borrow();
+        releases::decide(release, state.app(name).ok_or("It's no longer in the library")?)
+    };
+    if matches!(found, Found::UpToDate(_)) {
+        update_app(store, name, |app| app.retry_update = false);
+    }
+    Ok(found)
+}
+
+/// Change an app's entry and save it. (If that fails, the next change
+/// saves it, and says if it fails then.)
+fn update_app(store: &Store, name: &str, change: impl FnOnce(&mut state::App)) {
+    let mut state = store.state.borrow_mut();
+    if let Some(app) = state.app_mut(name) {
+        change(app);
+    }
+    if let Some(problem) = state.save_problem() {
+        eprintln!("{problem}");
+    }
+}
+
+fn running_version(store: &Store, name: &str) -> Option<String> {
+    store.state.borrow().app(name)?.active().map(|version| version.version_name.clone())
+}
+
+fn up_to_date_entry(name: &str, origin: Origin, version: &str) -> Entry {
+    Entry { to: Some(version.to_string()), ..Entry::new(name, origin, Kind::UpToDate) }
+}
+
+fn release_entry(entry: Entry, release: &Release) -> Entry {
+    Entry {
+        to: Some(release.version.clone()),
+        file: Some(release.file_name.clone()),
+        size: Some(release.size),
+        release_url: release.page.clone(),
+        ..entry
+    }
+}
+
+fn failure_entry(entry: Entry, stage: Stage, why: &str) -> Entry {
+    Entry { stage: Some(stage), reason: Some(why.to_string()), ..entry }
 }
 
 /// Work out (and save) the SHA-256 of installed files that don't have one
@@ -64,92 +108,188 @@ pub struct Updated {
     /// `Active`, or `NotActive` (the pinned version still runs).
     pub outcome: Outcome,
     pub done: Done,
+    /// The version that was running before.
+    pub replaced: Option<String>,
+    /// The versions moved to the Trash to make room.
+    pub trashed: Vec<String>,
+}
+
+/// Why installing an update failed, and at which step.
+struct Failure {
+    stage: Stage,
+    why: String,
+}
+
+impl Failure {
+    fn at(stage: Stage) -> impl Fn(String) -> Failure {
+        move |why| Failure { stage, why }
+    }
 }
 
 /// Download a release and add it to the library as a new version of its
-/// app (moved, not copied: the download is only a temporary file).
-/// `status` hears how it's going.
-pub async fn install_update(store: &Store, name: &str, release: &Release, status: impl Fn(&str)) -> Result<Updated, String> {
+/// app (moved, not copied: the download is only a temporary file), and log
+/// how it went. If it fails, a scheduled update tries again at its next
+/// run. `status` hears how it's going.
+pub async fn install_update(store: &Store, name: &str, release: &Release, origin: Origin, status: impl Fn(&str)) -> Result<Updated, String> {
+    let result = download_and_install(store, name, release, &status).await;
+    finish_install(store, name, release, origin, result)
+}
+
+async fn download_and_install(store: &Store, name: &str, release: &Release, status: &impl Fn(&str)) -> Result<Updated, Failure> {
     status("Downloading…");
     let progress = |fraction: f64| status(&format!("Downloading… {:.0}%", fraction * 100.0));
-    let path = releases::download(release, progress).await.map_err(|why| format!("Couldn't download {}: {why}", release.version))?;
-    let result = install_download(store, name, release, &path, &status).await;
+    let path = releases::download(release, progress)
+        .await
+        .map_err(|why| Failure { stage: Stage::Download, why: format!("Couldn't download {}: {why}", release.version) })?;
+    let result = install_download(store, name, release, &path, status).await;
     let _ = std::fs::remove_file(&path); // still there if it wasn't installed
     result
 }
 
-async fn install_download(store: &Store, name: &str, release: &Release, path: &Path, status: &impl Fn(&str)) -> Result<Updated, String> {
-    status("Checking the download…");
-    let sha256 = files::sha256(path).await.map_err(|e| format!("Couldn't read the download: {e}"))?;
-    if release.sha256.as_ref().is_some_and(|expected| *expected != sha256) {
-        return Err("The download was damaged (it doesn't match GitHub's checksum); try again".into());
+/// `install_update`, for a file that's already here.
+#[cfg(test)]
+pub(super) async fn install_file(store: &Store, name: &str, release: &Release, origin: Origin, path: &Path) -> Result<Updated, String> {
+    let result = install_download(store, name, release, path, &|_: &str| {}).await;
+    finish_install(store, name, release, origin, result)
+}
+
+/// Log how installing `release` went, and remember whether to try again.
+fn finish_install(store: &Store, name: &str, release: &Release, origin: Origin, result: Result<Updated, Failure>) -> Result<Updated, String> {
+    update_app(store, name, |app| app.retry_update = result.is_err());
+    let entry = |kind| release_entry(Entry { from: None, ..Entry::new(name, origin, kind) }, release);
+    match result {
+        Ok(updated) => {
+            update_log::record(match &updated.outcome {
+                Outcome::AlreadyKnown => up_to_date_entry(name, origin, &updated.version),
+                outcome => Entry {
+                    to: Some(updated.version.clone()),
+                    from: updated.replaced.clone(),
+                    still_active: match outcome {
+                        Outcome::NotActive { active } => Some(active.clone()),
+                        _ => None,
+                    },
+                    trashed: updated.trashed.clone(),
+                    ..entry(Kind::Installed)
+                },
+            });
+            Ok(updated)
+        }
+        Err(Failure { stage, why }) => {
+            update_log::record(failure_entry(Entry { from: running_version(store, name), ..entry(Kind::Failed) }, stage, &why));
+            Err(why)
+        }
     }
-    let mut info = inspect::inspect(path).map_err(|e| format!("Couldn't read the download: {e}"))?;
+}
+
+async fn install_download(store: &Store, name: &str, release: &Release, path: &Path, status: &impl Fn(&str)) -> Result<Updated, Failure> {
+    let failed = Failure::at(Stage::Install);
+    let replaced = running_version(store, name);
+    status("Checking the download…");
+    let sha256 = files::sha256(path).await.map_err(|e| Failure { stage: Stage::Checksum, why: format!("Couldn't read the download: {e}") })?;
+    if release.sha256.as_ref().is_some_and(|expected| *expected != sha256) {
+        return Err(Failure { stage: Stage::Checksum, why: "The download was damaged (it doesn't match GitHub's checksum); try again".into() });
+    }
+    let mut info = inspect::inspect(path).map_err(|e| failed(format!("Couldn't read the download: {e}")))?;
     // Named after the release's tag (not whatever the file says), like
     // every version that came from a release.
     let version = {
         let state = store.state.borrow();
-        releases::version_name(release, state.app(name).ok_or("It's no longer in the library")?)
+        releases::version_name(release, state.app(name).ok_or_else(|| failed("It's no longer in the library".into()))?)
     };
     info.meta.version = Some(version.clone());
-    let mut plan = store.state.borrow().plan_update(&info, name).ok_or("The downloaded file isn't a program")?;
+    let mut plan = store.state.borrow().plan_update(&info, name).ok_or_else(|| failed("The downloaded file isn't a program".into()))?;
     // So later checks know this file without reading it again.
     plan.entry.versions[0].sha256 = Some(sha256);
     plan.entry.versions[0].asset_id = Some(release.asset_id);
     match &plan.outcome {
         Outcome::DifferentApp { .. } | Outcome::DifferentType { .. } | Outcome::BelongsTo { .. } | Outcome::NameTaken => {
-            return Err("The downloaded file seems to be a different app".into());
+            return Err(failed("The downloaded file seems to be a different app".into()));
         }
-        Outcome::AppGone => return Err("It's no longer in the library".into()),
+        Outcome::AppGone => return Err(failed("It's no longer in the library".into())),
         Outcome::AlreadyKnown => {
-            return Ok(Updated { version: version.clone(), outcome: Outcome::AlreadyKnown, done: Done::new(format!("“{name}” {version} is already in the library")) });
+            let done = Done::new(format!("“{name}” {version} is already in the library"));
+            return Ok(Updated { version, outcome: Outcome::AlreadyKnown, done, replaced, trashed: Vec::new() });
         }
         Outcome::AtLimit { .. } => {
             let state = store.state.borrow();
             let why = state.app(name).and_then(|app| state.update_blocked(app));
-            return Err(why.unwrap_or_else(|| "The version limit is reached".into()));
+            return Err(failed(why.unwrap_or_else(|| "The version limit is reached".into())));
         }
         Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. } => {}
     }
     let items = [Item { from: info.path.clone(), to: plan.destination.clone() }];
-    let (outcome, done) = install(store, &info, plan, &items, AddAction::Move, status).await?;
+    let Installed { outcome, done, trashed } = install(store, &info, plan, &items, AddAction::Move, status).await.map_err(&failed)?;
     match outcome {
-        Outcome::Active | Outcome::NotActive { .. } => Ok(Updated { version, outcome, done }),
-        _ => Err(done.message),
+        Outcome::Active | Outcome::NotActive { .. } => Ok(Updated { version, outcome, done, replaced, trashed }),
+        _ => Err(failed(done.message)),
     }
 }
 
-/// Whether a scheduled update should check this app now: its Auto
-/// update is on, its releases can be checked, a newer version would have
-/// room, and it was last checked long enough ago. (A little under an hour
-/// or a day: the timer that runs it isn't to the minute.)
-pub fn due(state: &State, app: &crate::state::App) -> bool {
+/// What a scheduled update should do about an app now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Due {
+    /// Nothing: Auto update is off, it has no releases to look at, or it
+    /// was checked recently enough.
+    No,
+    Yes,
+    /// It's time, but it can't be done, for this reason.
+    Skip(String),
+}
+
+/// Whether a scheduled update should check this app now: its Auto update
+/// is on, it was last checked long enough ago (or its last install
+/// failed), its releases can be checked, and a newer version would have
+/// room. (A little under an hour or a day: the timer that runs it isn't to
+/// the minute.)
+pub fn due(state: &State, app: &state::App) -> Due {
     let every = match state.auto_update(app) {
-        AutoUpdate::Off => return false,
+        AutoUpdate::Off => return Due::No,
         AutoUpdate::Hourly => std::time::Duration::from_secs(45 * 60),
         AutoUpdate::Daily => std::time::Duration::from_secs(23 * 60 * 60),
     };
-    if releases::Source::of(app).is_err() || state.update_blocked(app).is_some() {
-        return false;
+    let time = app.retry_update || app.last_checked.as_deref().and_then(state::time_since).is_none_or(|since| since >= every);
+    if !time {
+        return Due::No;
     }
-    app.last_checked.as_deref().and_then(state::time_since).is_none_or(|since| since >= every)
+    match releases::Source::of(app) {
+        // (Most apps without a source were never meant to have updates.)
+        Err(_) if app.source_url.is_none() => return Due::No,
+        Err(why) => return Due::Skip(why.to_string()),
+        Ok(_) => {}
+    }
+    state.update_blocked(app).map_or(Due::Yes, Due::Skip)
 }
 
-/// Check an app for an update, and install it if there is one. Returns
-/// how it went, and the version installed, if one was.
-pub async fn update(store: &Store, name: &str, status: impl Fn(&str)) -> Result<(Done, Option<String>), String> {
+/// Log that a scheduled update couldn't try an app (see [`Due::Skip`]).
+pub fn log_skipped(name: &str, why: &str) {
+    update_log::record(Entry { reason: Some(why.to_string()), ..Entry::new(name, Origin::Background, Kind::Skipped) });
+}
+
+/// Check an app for an update, and install it if there is one, logging
+/// how it went. Returns that, and the version installed, if one was.
+pub async fn update(store: &Store, name: &str, origin: Origin, status: impl Fn(&str)) -> Result<(Done, Option<String>), String> {
     status("Checking for its latest release…");
-    let release = match check_update(store, name).await? {
-        Found::UpToDate(version) => return Ok((Done::new(format!("“{name}” is up to date: {version} is the latest release")), None)),
-        Found::Newer(release) => release,
-    };
-    {
-        let state = store.state.borrow();
-        if let Some(why) = state.app(name).and_then(|app| state.update_blocked(app)) {
-            return Err(format!("{} is available, but can't be installed: {why}", release.version));
+    let release = match look_up(store, name).await {
+        Ok(Found::UpToDate(version)) => {
+            update_log::record(up_to_date_entry(name, origin, &version));
+            return Ok((Done::new(format!("“{name}” is up to date: {version} is the latest release")), None));
         }
+        Ok(Found::Newer(release)) => release,
+        Err(why) => {
+            update_log::record(failure_entry(Entry::new(name, origin, Kind::Failed), Stage::Check, &why));
+            return Err(why);
+        }
+    };
+    let blocked = {
+        let state = store.state.borrow();
+        state.app(name).and_then(|app| state.update_blocked(app))
+    };
+    if let Some(why) = blocked {
+        let skipped = Entry { reason: Some(why.clone()), ..Entry::new(name, origin, Kind::Skipped) };
+        update_log::record(release_entry(skipped, &release));
+        return Err(format!("{} is available, but can't be installed: {why}", release.version));
     }
-    let updated = install_update(store, name, &release, status).await?;
+    let updated = install_update(store, name, &release, origin, status).await?;
     let mut done = updated.done;
     if let Outcome::Active = updated.outcome {
         done.message = format!("Updated “{name}” to {}", updated.version);

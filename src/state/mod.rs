@@ -371,6 +371,10 @@ pub struct App {
     /// so a scheduled update knows when it's next due (see `ops::due`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked: Option<String>,
+    /// The last attempt to install an update failed: a scheduled update
+    /// tries again at its next run, however recently it was checked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_update: bool,
 
     /// This app's own values for the library's `defaults`.
     #[serde(default)]
