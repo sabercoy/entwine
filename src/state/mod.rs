@@ -77,11 +77,21 @@ pub struct Defaults {
 impl Default for Defaults {
     fn default() -> Self {
         Defaults {
-            library_location: glib::home_dir().join(crate::DISPLAY_NAME),
+            library_location: default_library_location(),
             auto_update: AutoUpdate::default(),
             version_limit: VersionLimit::Keep(3),
         }
     }
+}
+
+/// `~/Entwine`.
+fn default_library_location() -> PathBuf {
+    // Renaming an app renames its folder, so tests must never be pointed at
+    // the real library (see `file_path`).
+    if cfg!(test) {
+        return file_path().with_file_name(crate::DISPLAY_NAME);
+    }
+    glib::home_dir().join(crate::DISPLAY_NAME)
 }
 
 /// For paths the user chooses: one in the home folder is saved as `~/...`,

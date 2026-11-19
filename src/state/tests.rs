@@ -464,6 +464,12 @@ fn form_details_start_from_the_file() {
 }
 
 #[test]
+fn tests_never_use_the_real_library() {
+    let location = State::default().defaults.library_location;
+    assert!(location.starts_with(std::env::temp_dir()), "{}", location.display());
+}
+
+#[test]
 fn form_details_use_the_library_name_for_a_new_version() {
     let mut state = State::default();
     drop_file(&mut state, "1.0");
