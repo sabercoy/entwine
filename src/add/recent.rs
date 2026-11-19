@@ -160,6 +160,12 @@ pub fn add_recipe(ctx: &Ctx, mut recipe: Recipe) {
                     return;
                 }
             };
+            // Its icon, if it says where it is: shown in the form (and why
+            // not, if it can't be fetched).
+            if let Some(url) = recipe.icon_url.clone() {
+                status("Fetching its icon…");
+                recipe.icon = Some(crate::icon_url::fetch(&url).await);
+            }
             // From here it's like any dropped file, with a row of its own.
             ctx.recent.remove(&row);
             recipe.release = Some(releases::Release { sha256: Some(sha256), ..release });
@@ -222,6 +228,9 @@ pub fn ask_for_recipe(ctx: &Ctx, on_recipe: impl Fn(Recipe) + 'static) {
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&adw::HeaderBar::new());
     toolbar.set_content(Some(&content));
+    // The folder of the recipe file opened, if one was: its `iconUrl` may be
+    // a path relative to it (see `Recipe::in_folder`).
+    let folder: Rc<RefCell<Option<std::path::PathBuf>>> = Rc::default();
     let dialog = adw::Dialog::builder().title("Add from Recipe").content_width(560).child(&toolbar).build();
 
     // Say whether what's there can be used, as it's typed or pasted.
@@ -258,15 +267,20 @@ pub fn ask_for_recipe(ctx: &Ctx, on_recipe: impl Fn(Recipe) + 'static) {
     open.connect_clicked(glib::clone!(
         #[strong] ctx,
         #[weak] text,
+        #[strong] folder,
         move |_| {
             glib::spawn_future_local(glib::clone!(
                 #[strong] ctx,
                 #[weak] text,
+                #[strong] folder,
                 async move {
                     let chooser = gtk::FileDialog::builder().title("Open Recipe").build();
                     let Ok(file) = chooser.open_future(Some(&ctx.window)).await else { return };
                     match file.load_contents_future().await {
-                        Ok((bytes, _)) => text.buffer().set_text(&String::from_utf8_lossy(&bytes)),
+                        Ok((bytes, _)) => {
+                            folder.replace(file.parent().and_then(|parent| parent.path()));
+                            text.buffer().set_text(&String::from_utf8_lossy(&bytes));
+                        }
                         Err(e) => ctx.toast(&format!("Couldn't open it: {}", e.message())),
                     }
                 }
@@ -276,9 +290,13 @@ pub fn ask_for_recipe(ctx: &Ctx, on_recipe: impl Fn(Recipe) + 'static) {
     add.connect_clicked(glib::clone!(
         #[weak] dialog,
         #[weak] text,
+        #[strong] folder,
         move |_| {
             let buffer = text.buffer();
-            let Ok(recipe) = Recipe::parse(&buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)) else { return };
+            let Ok(mut recipe) = Recipe::parse(&buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)) else { return };
+            if let Some(folder) = &*folder.borrow() {
+                recipe = recipe.in_folder(folder);
+            }
             dialog.close();
             on_recipe(recipe);
         }
@@ -363,7 +381,9 @@ fn show_next(ctx: &Ctx) {
                     #[strong] on_done,
                     #[strong] recipe,
                     async move {
-                        let form::Chosen { mut plan, info, action, icon, items } = chosen;
+                        let form::Chosen { mut plan, info, action, icon, icon_url, items } = chosen;
+                        // Remembered, so the icon can be fetched again if it's lost.
+                        plan.entry.icon_url = icon_url;
                         // Downloaded for a recipe: so update checks know this
                         // file without reading it again (as for updates).
                         if let Some(release) = recipe.as_ref().and_then(|recipe| recipe.release.as_ref()) {

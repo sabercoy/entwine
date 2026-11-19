@@ -6,6 +6,7 @@ mod app_page;
 mod appimage;
 mod cli;
 mod files;
+mod icon_url;
 mod inspect;
 mod launch;
 mod moving;

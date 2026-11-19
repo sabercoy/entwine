@@ -383,12 +383,33 @@ fn icon_paths(folder: &Path, stem: &str) -> [PathBuf; 2] {
     [folder.join(format!("{stem}.png")), folder.join(format!("{stem}.svg"))]
 }
 
+/// An image, made ready to save as an icon (see `save_icon`): an SVG as it
+/// is (it's sharp at any size), anything else GTK can read as a PNG, no
+/// bigger than `ICON_PIXELS`. `None` if it isn't an image.
+pub fn icon_image(bytes: &[u8]) -> Option<Vec<u8>> {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_lowercase();
+    // (A web page can have an SVG in it, too.)
+    if head.contains("<svg") && !head.contains("<html") {
+        return Some(bytes.to_vec());
+    }
+    let image = read_image(bytes)?;
+    shrunk(&image).unwrap_or(image).save_to_bufferv("png", &[]).ok()
+}
+
 /// An image shrunk to `ICON_PIXELS` (either way, keeping its shape), as a
 /// PNG. `None` if it's no bigger than that already, or isn't an image GTK
 /// can read: then it's saved as it is.
 fn shrink_icon(bytes: &[u8]) -> Option<Vec<u8>> {
+    shrunk(&read_image(bytes)?)?.save_to_bufferv("png", &[]).ok()
+}
+
+fn read_image(bytes: &[u8]) -> Option<gdk_pixbuf::Pixbuf> {
     let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(bytes));
-    let image = gdk_pixbuf::Pixbuf::from_stream(&stream, gio::Cancellable::NONE).ok()?;
+    gdk_pixbuf::Pixbuf::from_stream(&stream, gio::Cancellable::NONE).ok()
+}
+
+/// `image` shrunk to `ICON_PIXELS`; `None` if it's no bigger than that.
+fn shrunk(image: &gdk_pixbuf::Pixbuf) -> Option<gdk_pixbuf::Pixbuf> {
     let (width, height) = (image.width(), image.height());
     let max = crate::state::ICON_PIXELS as i32;
     if width.max(height) <= max {
@@ -397,8 +418,7 @@ fn shrink_icon(bytes: &[u8]) -> Option<Vec<u8>> {
     let scale = max as f64 / width.max(height) as f64;
     let size = |n: i32| ((n as f64 * scale).round() as i32).max(1);
     // `Hyper`: the slowest and best-looking way to shrink; it's done once.
-    let small = image.scale_simple(size(width), size(height), gdk_pixbuf::InterpType::Hyper)?;
-    small.save_to_bufferv("png", &[]).ok()
+    image.scale_simple(size(width), size(height), gdk_pixbuf::InterpType::Hyper)
 }
 
 /// The icon the user chose for an app, if there is one.

@@ -350,15 +350,43 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
             found.and_then(|app| ops::launch(&store, &app, &args, quit_early)).map(Some)
         }
         Command::Rescan { add } => {
-            let state = &mut store.state.borrow_mut();
-            out.out(&rescan_report(state, &scanned, add));
-            if add && !scanned.unknown.is_empty() {
-                let done = ops::add_unknown(state, &scanned.unknown);
-                scanned = ops::rescan(state, installing);
-                Ok(Some(done))
-            } else {
-                Ok(None)
+            let result = {
+                let state = &mut store.state.borrow_mut();
+                out.out(&rescan_report(state, &scanned, add));
+                if add && !scanned.unknown.is_empty() {
+                    let done = ops::add_unknown(state, &scanned.unknown);
+                    scanned = ops::rescan(state, installing);
+                    Ok(Some(done))
+                } else {
+                    Ok(None)
+                }
+            };
+            // Icons gone from apps' folders, fetched again from their
+            // `iconUrl` (see `ops::restore_icons`): that can take a moment,
+            // so like the commands above, it carries on without blocking.
+            let lost = ops::lost_icons(&store.state.borrow());
+            if !lost.is_empty() {
+                let status = match result {
+                    Ok(Some(done)) => out.done(Ok(done)),
+                    _ => glib::ExitCode::SUCCESS,
+                };
+                let hold = app.hold();
+                let shared = shared.clone();
+                let unknown = scanned.unknown;
+                glib::spawn_future_local(async move {
+                    for result in ops::restore_icons(lost).await {
+                        match result {
+                            Ok(restored) => out.out(&restored),
+                            Err(why) => out.err(&why),
+                        }
+                    }
+                    refresh_window(&shared, Some(unknown), None);
+                    out.finish(status, &shared);
+                    drop(hold);
+                });
+                return glib::ExitCode::SUCCESS;
             }
+            result
         }
         Command::Sync => Ok(Some(ops::sync_preferences(&store.state.borrow()))),
         Command::Log { app, failed } => {

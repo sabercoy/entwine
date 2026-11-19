@@ -276,6 +276,13 @@ fn icon_editor(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn Fn()>) -> gt
         return gtk::Overlay::builder().child(&icon).halign(gtk::Align::Center).build();
     };
     let editor = IconEditor::new(&icon, files::find_icon(&app_folder).is_some());
+    // An icon from the app's `iconUrl` is no longer fetched again from
+    // there, once the user has chosen another or gone back to its own.
+    let forget_url = glib::clone!(#[strong] ctx, #[to_owned(rename_to = name)] app.name, move || {
+        if let Some(problem) = ops::forget_icon_url(&mut ctx.store.state.borrow_mut(), &name) {
+            ctx.toast(&problem);
+        }
+    });
 
     let actions = gio::SimpleActionGroup::new();
     let choose = gio::SimpleAction::new("choose", None);
@@ -283,15 +290,20 @@ fn icon_editor(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn Fn()>) -> gt
         #[strong] ctx,
         #[strong] reload,
         #[strong] app_folder,
+        #[strong] forget_url,
         move |_, _| {
             glib::spawn_future_local(glib::clone!(
                 #[strong] ctx,
                 #[strong] reload,
                 #[strong] app_folder,
+                #[strong] forget_url,
                 async move {
                     let Some(image) = choose_icon_image(&ctx).await else { return };
                     match files::save_icon(&app_folder, &image) {
-                        Ok(()) => reload(),
+                        Ok(()) => {
+                            forget_url();
+                            reload();
+                        }
                         Err(e) => ctx.toast(&format!("Couldn't save the icon: {e}")),
                     }
                 }
@@ -306,7 +318,10 @@ fn icon_editor(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn Fn()>) -> gt
         #[strong] app_folder,
         move |_, _| {
             match files::remove_icon(&app_folder) {
-                Ok(()) => reload(),
+                Ok(()) => {
+                    forget_url();
+                    reload();
+                }
                 Err(e) => ctx.toast(&format!("Couldn't remove the icon: {e}")),
             }
         }

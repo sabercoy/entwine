@@ -305,6 +305,29 @@ pub fn check_library(ctx: &Ctx) {
     }
     ctx.library.show_unknown(scanned.unknown);
     ctx.library.refresh(ctx);
+    restore_icons(ctx);
+}
+
+/// Fetch again the icons apps got from their `iconUrl`, whose files are
+/// gone (see `ops::restore_icons`), and show them once they're back.
+fn restore_icons(ctx: &Ctx) {
+    let lost = ops::lost_icons(&ctx.store.state.borrow());
+    if lost.is_empty() {
+        return;
+    }
+    glib::spawn_future_local(glib::clone!(
+        #[strong] ctx,
+        async move {
+            let results = ops::restore_icons(lost).await;
+            for result in &results {
+                ctx.toast(result.as_ref().unwrap_or_else(|why| why));
+            }
+            if results.iter().any(Result::is_ok) {
+                ctx.library.refresh(&ctx);
+                crate::app_page::refresh_open(&ctx, None);
+            }
+        }
+    ));
 }
 
 /// Add the files the banner is about to the library, where they are.

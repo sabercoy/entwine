@@ -70,6 +70,8 @@ pub struct Chosen {
     pub action: AddAction,
     /// The icon chosen for the app, if one was.
     pub icon: Option<Vec<u8>>,
+    /// Where it came from, if that's the recipe's `iconUrl` (see `App::icon_url`).
+    pub icon_url: Option<String>,
     /// Everything to copy or move: the program, and what comes along.
     pub items: Vec<Item>,
 }
@@ -203,8 +205,10 @@ pub fn show(
     // The icon chosen for the app, if one has been: shared by the icon's
     // buttons and "Add to Library".
     let chosen_icon: Rc<RefCell<Option<Vec<u8>>>> = Rc::default();
+    // Whether the app's icon is still the recipe's (see `icon_editor`).
+    let recipe_icon = Rc::new(Cell::new(true));
     let page = adw::PreferencesPage::new();
-    page.add(&hero(ctx, &job, &chosen_icon));
+    page.add(&hero(ctx, &job, &chosen_icon, &recipe_icon));
     if let Some(recipe) = &job.recipe {
         page.add(&recipe_group(recipe));
         // Downloaded into the cache: always moved from there, never copied.
@@ -376,7 +380,8 @@ pub fn show(
             let items = job.addition.items(&job.program(), &form.places(), &plan.core_folder(), &plan.data_folder());
             added.set(true);
             let icon = chosen_icon.borrow().clone();
-            on_add(Chosen { plan, info: job.info(), action: form.add_action(), icon, items });
+            let icon_url = job.recipe.as_ref().and_then(|recipe| recipe.icon_url.clone()).filter(|_| recipe_icon.get());
+            on_add(Chosen { plan, info: job.info(), action: form.add_action(), icon, icon_url, items });
             form.dialog.close();
         }
     ));
@@ -594,7 +599,7 @@ impl Form {
 
 /// The app's icon (with a button to choose a different one), the dropped
 /// file or folder's name, and what kind of program it is.
-fn hero(ctx: &Ctx, job: &Job, chosen: &Rc<RefCell<Option<Vec<u8>>>>) -> adw::PreferencesGroup {
+fn hero(ctx: &Ctx, job: &Job, chosen: &Rc<RefCell<Option<Vec<u8>>>>, recipe_icon: &Rc<Cell<bool>>) -> adw::PreferencesGroup {
     let info = job.info();
     let mut facts = info.kind.label().to_string();
     if let Some(interpreter) = &info.interpreter {
@@ -616,7 +621,8 @@ fn hero(ctx: &Ctx, job: &Job, chosen: &Rc<RefCell<Option<Vec<u8>>>>) -> adw::Pre
     };
 
     let hero = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
-    hero.append(&icon_editor(ctx, &info, &job.target, chosen));
+    let from_recipe = job.recipe.as_ref().and_then(|recipe| recipe.icon.clone()).and_then(Result::ok);
+    hero.append(&icon_editor(ctx, &info, &job.target, chosen, from_recipe, recipe_icon));
     hero.append(
         &gtk::Label::builder()
             .label(title)
@@ -635,31 +641,44 @@ fn hero(ctx: &Ctx, job: &Job, chosen: &Rc<RefCell<Option<Vec<u8>>>>) -> adw::Pre
     group
 }
 
-/// The icon the app will have (see `default_icon`), with a pencil button
-/// for choosing another. A chosen one goes in `chosen`, and is saved once
-/// the app is added.
-fn icon_editor(ctx: &Ctx, info: &Rc<Inspection>, target: &Target, chosen: &Rc<RefCell<Option<Vec<u8>>>>) -> gtk::Overlay {
+/// The icon the app will have: the one fetched for its recipe
+/// (`from_recipe`), else its own (see `default_icon`). With a pencil
+/// button for choosing another, or going back to its own. A chosen one
+/// (or the recipe's) goes in `chosen`, and is saved once the app is added.
+/// `recipe_icon` hears when it's no longer the recipe's.
+fn icon_editor(
+    ctx: &Ctx,
+    info: &Rc<Inspection>,
+    target: &Target,
+    chosen: &Rc<RefCell<Option<Vec<u8>>>>,
+    from_recipe: Option<Vec<u8>>,
+    recipe_icon: &Rc<Cell<bool>>,
+) -> gtk::Overlay {
     // The same size as on an app's page, and in the Library's grid.
     let icon = gtk::Image::builder().pixel_size(grid_icon_size(&ctx.store.state.borrow())).build();
     let default = default_icon(ctx, info, target);
-    show_icon(&icon, default.as_deref(), info.kind.icon_name());
-    let editor = IconEditor::new(&icon, false);
+    show_icon(&icon, from_recipe.as_deref().or(default.as_deref()), info.kind.icon_name());
+    let editor = IconEditor::new(&icon, from_recipe.is_some());
+    chosen.replace(from_recipe);
 
     let actions = gio::SimpleActionGroup::new();
     let choose = gio::SimpleAction::new("choose", None);
     choose.connect_activate(glib::clone!(
         #[strong] ctx,
         #[strong] chosen,
+        #[strong] recipe_icon,
         #[weak] icon,
         #[weak] editor,
         move |_, _| {
             glib::spawn_future_local(glib::clone!(
                 #[strong] ctx,
                 #[strong] chosen,
+                #[strong] recipe_icon,
                 async move {
                     let Some(image) = choose_icon_image(&ctx).await else { return };
                     show_icon(&icon, Some(&image), "image-missing");
                     chosen.replace(Some(image));
+                    recipe_icon.set(false);
                     editor.set_custom(true);
                 }
             ));
@@ -670,10 +689,12 @@ fn icon_editor(ctx: &Ctx, info: &Rc<Inspection>, target: &Target, chosen: &Rc<Re
     let fallback = info.kind.icon_name();
     reset.connect_activate(glib::clone!(
         #[strong] chosen,
+        #[strong] recipe_icon,
         #[weak] icon,
         #[weak] editor,
         move |_, _| {
             chosen.replace(None);
+            recipe_icon.set(false);
             show_icon(&icon, default.as_deref(), fallback);
             editor.set_custom(false);
         }
@@ -715,6 +736,18 @@ fn recipe_group(recipe: &Recipe) -> adw::PreferencesGroup {
             recipe.source_url
         ))
         .build();
+    if let Some(url) = &recipe.icon_url {
+        let row = adw::ActionRow::builder().title("Icon").subtitle(url).use_markup(false).subtitle_selectable(true).build();
+        if let Some(Err(why)) = &recipe.icon {
+            row.set_subtitle(&format!(
+                "{url}\nCouldn't be used: {why}. It's tried again later (when Entwine starts or rescans the library, \
+                 and when it updates apps in the background), until another icon is chosen."
+            ));
+            row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+            row.add_css_class("warning");
+        }
+        group.add(&row);
+    }
     for (setting, value) in recipe.to_review() {
         let row = adw::ActionRow::builder().title(setting).subtitle(value).use_markup(false).subtitle_selectable(true).build();
         row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));

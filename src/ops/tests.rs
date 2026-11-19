@@ -322,3 +322,41 @@ fn updates_are_logged_and_a_failed_one_is_tried_again() {
     assert!(matches!(is_due(&store), Due::Skip(why) if why.contains("pinned")));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn an_icon_from_its_url_is_restored_until_another_is_chosen() {
+    let root = std::env::temp_dir().join(format!("entwine-ops-icons-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut state = library(&[("Tool", &["1.0"]), ("Plain", &["1.0"]), ("Away", &["1.0"])]);
+    state.defaults.library_location = root.join("library");
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#;
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("tool.svg"), svg).unwrap();
+    let url = root.join("tool.svg").display().to_string();
+    for name in ["Tool", "Plain"] {
+        std::fs::create_dir_all(state.app_folder(name).unwrap()).unwrap();
+    }
+    state.app_mut("Tool").unwrap().icon_url = Some(url.clone());
+    // Its folder isn't there (a drive that isn't connected, say): left alone.
+    state.app_mut("Away").unwrap().icon_url = Some(url.clone());
+
+    let lost: Vec<String> = lost_icons(&state).into_iter().map(|lost| lost.app).collect();
+    assert_eq!(lost, ["Tool"], "only an app with an iconUrl, whose folder is there");
+    let results = glib::MainContext::new().block_on(restore_icons(lost_icons(&state)));
+    assert_eq!(results, [Ok(format!("Restored the icon of “Tool” from {url}"))]);
+    let saved = files::find_icon(&state.app_folder("Tool").unwrap()).unwrap();
+    assert_eq!(std::fs::read(saved).unwrap(), svg);
+    assert!(lost_icons(&state).is_empty(), "it's back");
+
+    // Gone from where it came from: says why.
+    files::remove_icon(&state.app_folder("Tool").unwrap()).unwrap();
+    std::fs::remove_file(root.join("tool.svg")).unwrap();
+    let results = glib::MainContext::new().block_on(restore_icons(lost_icons(&state)));
+    assert!(results[0].as_ref().unwrap_err().starts_with("Couldn't restore the icon of “Tool”"), "{results:?}");
+
+    // The user chose another: no longer restored from there.
+    assert_eq!(forget_icon_url(&mut state, "Tool"), None);
+    assert_eq!(state.app("Tool").unwrap().icon_url, None);
+    assert!(lost_icons(&state).iter().all(|lost| lost.app != "Tool"));
+    std::fs::remove_dir_all(&root).unwrap();
+}

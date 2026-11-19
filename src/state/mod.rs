@@ -369,6 +369,13 @@ pub struct App {
     pub asset_pattern: Option<String>,
     #[serde(default)]
     pub homepage_url: Option<String>,
+    /// Where its icon came from (a web address, or a path on this computer
+    /// or a drive connected to it), from the recipe it was added with. The
+    /// icon is saved as the app's own; if that file goes, it's fetched
+    /// again from here (see `ops::restore_icons`). Forgotten once the user
+    /// chooses another icon, or goes back to the app's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     /// The folder it's started in, where it finds (and makes) files given
     /// without a full path.
     #[serde(default)]

@@ -92,6 +92,9 @@ pub(super) fn show(state: &State, name: Option<&str>) -> String {
     if let Some(app_id) = &app.app_id {
         lines.push(format!("App ID:           {app_id}"));
     }
+    if let Some(url) = &app.icon_url {
+        lines.push(format!("Icon from:        {url}"));
+    }
     if let Err(why) = ops::launch_command(state, app, &[]) {
         lines.push(format!("Can't launch:     {why}"));
     }

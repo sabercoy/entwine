@@ -289,7 +289,7 @@ async fn download_to(release: &Release, path: &std::path::Path, progress: impl F
     Ok(())
 }
 
-fn session() -> soup::Session {
+pub(crate) fn session() -> soup::Session {
     let session = soup::Session::new();
     // GitHub refuses requests without one.
     session.set_user_agent(crate::DISPLAY_NAME);

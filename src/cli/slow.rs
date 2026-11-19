@@ -176,6 +176,15 @@ pub(super) async fn move_apps(store: &ops::Store, app: Option<&str>, to: &std::p
 /// saying only what was installed, or what went wrong. Each update
 /// installed gets a notification too.
 pub(super) async fn scheduled_update(store: &ops::Store, out: &Out) -> glib::ExitCode {
+    // Icons gone from apps' folders, fetched again from their `iconUrl`
+    // while it's at it. (How that went doesn't count towards the result.)
+    let lost = ops::lost_icons(&store.state.borrow());
+    for result in ops::restore_icons(lost).await {
+        match result {
+            Ok(restored) => out.out(&restored),
+            Err(why) => out.err(&why),
+        }
+    }
     let mut names = Vec::new();
     {
         let state = store.state.borrow();

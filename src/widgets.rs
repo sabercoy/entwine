@@ -157,9 +157,8 @@ impl IconEditor {
 }
 
 /// Ask for an image to use as an app's icon. Returns it ready to save with
-/// `files::save_icon`: SVGs as they are (so they stay sharp at any size),
-/// anything else GTK can open as a PNG. `None` if cancelled, or (after
-/// saying why) if it can't be used.
+/// `files::save_icon` (see `files::icon_image`). `None` if cancelled, or
+/// (after saying why) if it can't be used.
 pub async fn choose_icon_image(ctx: &Ctx) -> Option<Vec<u8>> {
     let images = gtk::FileFilter::new();
     images.set_name(Some("Images"));
@@ -176,17 +175,11 @@ pub async fn choose_icon_image(ctx: &Ctx) -> Option<Vec<u8>> {
             return None;
         }
     };
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
-    if head.contains("<svg") {
-        return Some(bytes.to_vec());
+    let image = crate::files::icon_image(&bytes);
+    if image.is_none() {
+        ctx.toast("That file isn't an image that can be used as an icon");
     }
-    match gdk::Texture::from_bytes(&bytes) {
-        Ok(texture) => Some(texture.save_to_png_bytes().to_vec()),
-        Err(_) => {
-            ctx.toast("That file isn't an image that can be used as an icon");
-            None
-        }
-    }
+    image
 }
 
 /// A drop-down whose first choice is "Default (…)" (`None`), followed by

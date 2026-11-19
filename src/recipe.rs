@@ -10,14 +10,15 @@
 //!   "sourceUrl": "https://github.com/storytold/photocraft",
 //!   "assetPattern": "photocraft-*-x86_64.AppImage",
 //!   "homepageUrl": "https://photocraft.example",
+//!   "iconUrl": "https://photocraft.example/icon.svg",
 //!   "runIn": "home",
 //!   "launchOptions": "--no-telemetry"
 //! }
 //! ```
 //!
 //! Only `sourceUrl`, a GitHub repository, is needed: adding from a recipe
-//! downloads its latest release, then opens the Add to Library form filled
-//! in from it. Anything only true on one computer (versions, pins, folders)
+//! downloads its latest release (and its `iconUrl`'s icon, see `icon_url`),
+//! then opens the Add to Library form filled in from it. Anything only true on one computer (versions, pins, folders)
 //! or that's the user's own choice (how often to update, how many versions
 //! to keep) is ignored, and isn't exported.
 
@@ -53,6 +54,10 @@ pub struct Recipe {
     pub asset_pattern: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homepage_url: Option<String>,
+    /// Where to fetch the app's icon from (see `icon_url`), to use instead
+    /// of the one its file has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_in: Option<RunIn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,6 +66,10 @@ pub struct Recipe {
     /// SHA-256 of what was downloaded.
     #[serde(skip)]
     pub release: Option<Release>,
+    /// The icon fetched from `icon_url` (not part of a recipe), ready to
+    /// save, or why it couldn't be.
+    #[serde(skip)]
+    pub icon: Option<Result<Vec<u8>, String>>,
 }
 
 impl Recipe {
@@ -80,6 +89,7 @@ impl Recipe {
         }
         recipe.source_url = github_repo(recipe.source_url.trim())
             .ok_or("Its “sourceUrl” isn't a GitHub repository: only apps released on GitHub can be added from a recipe")?;
+        recipe.icon_url = recipe.icon_url.map(|url| url.trim().to_string()).filter(|url| !url.is_empty());
         if let Some(options) = &recipe.launch_options {
             crate::launch::check(options).map_err(|e| format!("Its launch options can't be used: {e}"))?;
         }
@@ -88,14 +98,23 @@ impl Recipe {
 
     /// The recipe in a file, if it's one: `None` if it isn't JSON at all
     /// (then it may be a program); `Err` if it's JSON, but not a recipe
-    /// that can be used. Any file name will do.
+    /// that can be used. Any file name will do. An `iconUrl` that's a
+    /// relative path is the file's neighbour (see `in_folder`).
     pub fn read_file(path: &std::path::Path) -> Option<Result<Recipe, String>> {
         let meta = std::fs::metadata(path).ok()?;
         if !meta.is_file() || meta.len() > MAX_SIZE {
             return None;
         }
         let text = std::fs::read_to_string(path).ok()?;
-        text.trim_start().starts_with('{').then(|| Recipe::parse(&text))
+        let folder = path.parent().unwrap_or(std::path::Path::new("/"));
+        text.trim_start().starts_with('{').then(|| Recipe::parse(&text).map(|recipe| recipe.in_folder(folder)))
+    }
+
+    /// The recipe, read from a file in `folder`: an `iconUrl` that's a path
+    /// relative to it, made a full path.
+    pub fn in_folder(mut self, folder: &std::path::Path) -> Recipe {
+        self.icon_url = self.icon_url.map(|url| crate::icon_url::relative_to(&url, folder));
+        self
     }
 
     /// The recipe for an app in the library, to share: what anyone adding
@@ -117,9 +136,11 @@ impl Recipe {
             source_url,
             asset_pattern,
             homepage_url: app.homepage_url.clone(),
+            icon_url: app.icon_url.clone(),
             run_in: Some(app.run_in),
             launch_options: Some(app.launch_options.clone()).filter(|options| !options.is_empty()),
             release: None,
+            icon: None,
         })
     }
 
@@ -215,13 +236,14 @@ mod tests {
             "name": "PhotoCraft", "type": "appImage", "appId": "ai.storyteller.photocraft",
             "sourceUrl": "https://github.com/storytold/photocraft",
             "versions": [{ "versionName": "2.0", "fileName": "photocraft-2.0-x86_64.AppImage", "size": 1, "added": "" }],
-            "launchOptions": "%command% --fast",
+            "launchOptions": "%command% --fast", "iconUrl": "https://photocraft.example/icon.svg",
             "overrides": { "libraryLocation": "/mnt/mine", "versionLimit": 9 }
         }))
         .unwrap();
         let recipe = Recipe::of(&app).unwrap();
         assert_eq!(recipe.asset_pattern.as_deref(), Some("photocraft-*-x86_64.AppImage"), "the pattern updates would use");
         assert_eq!(recipe.schema_version, Some(FORMAT));
+        assert_eq!(recipe.icon_url.as_deref(), Some("https://photocraft.example/icon.svg"), "so it brings its icon along");
         let json = recipe.to_json();
         assert!(json.contains(r#""schemaVersion": 1"#));
         assert!(!json.contains("/mnt/mine") && !json.contains("versionLimit") && !json.contains("release\""));
@@ -257,6 +279,14 @@ mod tests {
             Recipe::read_file(&dir.join(name))
         };
         assert!(file("anything.txt", br#"  { "sourceUrl": "https://github.com/a/b" }"#).unwrap().is_ok(), "any name");
+        let icon = |text: &[u8]| file("icon.json", text).unwrap().unwrap().icon_url;
+        assert_eq!(
+            icon(br#"{ "sourceUrl": "https://github.com/a/b", "iconUrl": "icons/app.svg" }"#),
+            Some(dir.join("icons/app.svg").display().to_string()),
+            "next to the recipe"
+        );
+        assert_eq!(icon(br#"{ "sourceUrl": "https://github.com/a/b", "iconUrl": "https://a.b/i.png" }"#).as_deref(), Some("https://a.b/i.png"));
+        assert_eq!(icon(br#"{ "sourceUrl": "https://github.com/a/b", "iconUrl": "  " }"#), None);
         assert!(file("broken.json", b"{ nope").unwrap().is_err(), "JSON-ish but broken: says why");
         assert!(file("app.AppImage", b"\x7fELF\x02\x01").is_none(), "a program isn't one");
         assert!(file("script.sh", b"#!/bin/sh\n").is_none());
