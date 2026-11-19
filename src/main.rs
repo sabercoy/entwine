@@ -146,6 +146,8 @@ pub struct Ctx {
     pub waiting: Rc<RefCell<add::recent::Waiting>>,
     /// The Recent tab's list: one row per dropped file, newest first.
     pub recent: gtk::ListBox,
+    /// The main view's tabs: "library" and "recent".
+    pub views: adw::ViewStack,
     /// Says when the system is out of sync with Auto update or Add to
     /// PATH, with a button that syncs it (see `check_sync`).
     pub sync_banner: adw::Banner,
@@ -274,6 +276,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
         updates: Rc::default(),
         waiting: Rc::default(),
         recent: recent_list.clone(),
+        views: adw::ViewStack::new(),
         sync_banner: adw::Banner::new(""),
         update_log_view: Rc::default(),
     };
@@ -302,7 +305,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     recent.add_named(&scrolled_list(&recent_list), Some("files"));
 
     // The two main views, switched between by tabs in the header bar.
-    let views = adw::ViewStack::new();
+    let views = ctx.views.clone();
     views.add_titled_with_icon(&ctx.library.widget, Some("library"), "Library", "view-grid-symbolic");
     views.add_titled_with_icon(&recent, Some("recent"), "Recent", "document-open-recent-symbolic");
     let switcher = adw::ViewSwitcher::builder().stack(&views).policy(adw::ViewSwitcherPolicy::Wide).build();

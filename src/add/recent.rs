@@ -30,6 +30,31 @@ pub struct Waiting {
     queue: VecDeque<Dropped>,
     /// A form is open now; the next waits until it closes.
     showing: bool,
+    /// How many recipes' apps are downloading, each to have a form next.
+    downloading: usize,
+}
+
+impl Waiting {
+    /// Whether a form is open, or more are to come.
+    fn busy(&self) -> bool {
+        self.showing || !self.queue.is_empty() || self.downloading > 0
+    }
+}
+
+/// A recipe's app downloading (see `Waiting::downloading`), while it lasts.
+struct Downloading(Rc<RefCell<Waiting>>);
+
+impl Downloading {
+    fn start(waiting: &Rc<RefCell<Waiting>>) -> Self {
+        waiting.borrow_mut().downloading += 1;
+        Downloading(waiting.clone())
+    }
+}
+
+impl Drop for Downloading {
+    fn drop(&mut self) {
+        self.0.borrow_mut().downloading -= 1;
+    }
 }
 
 /// What to do once a dropped file's install ends: hears its outcome
@@ -137,6 +162,9 @@ pub fn add_recipe(ctx: &Ctx, mut recipe: Recipe) {
     glib::spawn_future_local(glib::clone!(
         #[strong] ctx,
         async move {
+            // Its form is to come: until it's queued (or this fails), so
+            // the Library waits for it (see `show_in_library`).
+            let _downloading = Downloading::start(&ctx.waiting);
             let source = releases::Source::of_repo(&recipe.source_url, recipe.asset_pattern.clone());
             let release = match releases::latest(&source).await {
                 Ok(release) => release,
@@ -405,6 +433,9 @@ fn show_next(ctx: &Ctx) {
                         {
                             save_chosen_icon(&ctx, &name, &icon);
                         }
+                        if outcome == Some(Outcome::NewApp) {
+                            show_in_library(&ctx);
+                        }
                         if let Some(on_done) = on_done {
                             on_done(outcome.as_ref(), &last.borrow());
                         }
@@ -423,6 +454,18 @@ fn show_next(ctx: &Ctx) {
             }
         ),
     );
+}
+
+/// Once a new app is in the library, go to the Library to show it there:
+/// unless there are more forms to fill in (or recipes downloading, each to
+/// have one), anything is still being added, or the user has gone
+/// elsewhere since (an app's page, say).
+fn show_in_library(ctx: &Ctx) {
+    let on_recent = ctx.views.visible_child_name().as_deref() == Some("recent")
+        && ctx.nav.visible_page().and_then(|page| page.tag()).as_deref() == Some("main");
+    if on_recent && !ctx.waiting.borrow().busy() && ctx.store.installing.get() == 0 && ctx.window.visible_dialog().is_none() {
+        ctx.views.set_visible_child_name("library");
+    }
 }
 
 /// Save the icon chosen in the form as the app's own (in its folder, the
