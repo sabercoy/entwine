@@ -17,7 +17,8 @@ pub fn launch_command(state: &State, app: &crate::state::App, args: &[String]) -
         RunIn::Data => state.data_folder(name),
         RunIn::Version => state.core_folder(name, &version.version_name),
     };
-    let command = crate::launch::command(&app.launch_options, &path, args).map_err(|e| format!("Launch options: {e}"))?;
+    let folders = crate::launch::Folders::of(state, app).ok_or_else(unsafe_name)?;
+    let command = crate::launch::command(&app.launch_options, &path, args, &folders).map_err(|e| format!("Launch options: {e}"))?;
     Ok((command, folder.ok_or_else(unsafe_name)?))
 }
 
@@ -27,7 +28,7 @@ pub fn launch_command(state: &State, app: &crate::state::App, args: &[String]) -
 /// error, or crashes, straight away (an AppImage that needs FUSE, or a
 /// mistake in its launch options, say): if Entwine is still running then.
 pub fn launch(store: &Store, name: &str, args: &[String], quit_early: impl Fn(String) + 'static) -> Result<Done, String> {
-    let (command, folder, terminal, hint) = {
+    let (command, folder, terminal, hint, made) = {
         let state = store.state.borrow();
         let app = state.app(name).ok_or_else(|| not_in_library(name))?;
         let (command, folder) = launch_command(&state, app, args)?;
@@ -42,12 +43,15 @@ pub fn launch(store: &Store, name: &str, args: &[String], quit_early: impl Fn(St
         };
         // (`launch_command` has checked these are there.)
         let terminal = match app.open_in_terminal {
-            true => Some(crate::desktop_entry::in_terminal(app, &state.version_file(name, app.active().ok_or("It has no versions")?).ok_or("Its folder name isn't safe to use")?, args, &folder)?),
+            true => Some(crate::desktop_entry::in_terminal(&state, app, &state.version_file(name, app.active().ok_or("It has no versions")?).ok_or("Its folder name isn't safe to use")?, args, &folder)?),
             false => None,
         };
-        (command, folder, terminal, hint.unwrap_or_default())
+        let folders = crate::launch::Folders::of(&state, app).ok_or("Its folder name isn't safe to use")?;
+        let made = folders.make_data_folder(&app.launch_options).map_err(|e| format!("Couldn't make {}: {e}", folders.data.display()));
+        (command, folder, terminal, hint.unwrap_or_default(), made)
     };
     // The data folder is only made when it's first needed.
+    made?;
     std::fs::create_dir_all(&folder).map_err(|e| format!("Couldn't make {}: {e}", folder.display()))?;
     // In a terminal of its own, as its desktop entry starts it. (Not
     // followed once it's started: that's the terminal's.)

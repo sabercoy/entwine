@@ -337,7 +337,10 @@ fn build(state: &State, app: &App) -> Result<Option<String>, String> {
     }
     file.set_string(GROUP, "Type", "Application");
     file.set_string(GROUP, "Name", &app.name);
-    file.set_string(GROUP, "Exec", &exec(app, &program, &[], field.as_deref()));
+    let folders = crate::launch::Folders::of(state, app).ok_or_else(unsafe_name)?;
+    // As for Run in, below.
+    let _ = folders.make_data_folder(&app.launch_options);
+    file.set_string(GROUP, "Exec", &exec(app, &program, &[], field.as_deref(), &folders));
     let icon = files::find_icon(&app_folder).or_else(|| files::find_version_icon(&version_folder)).map(|icon| launcher_icon(&app_folder, icon));
     file.set_string(GROUP, "Icon", &icon.map_or_else(|| kind_icon(app).to_string(), |path| path.display().to_string()));
     file.set_boolean(GROUP, "Terminal", app.open_in_terminal);
@@ -363,7 +366,7 @@ fn build(state: &State, app: &App) -> Result<Option<String>, String> {
             Some(args) if !args.is_empty() => {
                 let args: Vec<String> = args[1..].iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
                 let (field, args): (Vec<String>, Vec<String>) = args.into_iter().partition(|arg| is_field_code(arg));
-                file.set_string(&group, "Exec", &exec(app, &program, &args, field.first().map(String::as_str)));
+                file.set_string(&group, "Exec", &exec(app, &program, &args, field.first().map(String::as_str), &folders));
                 kept.push(action);
             }
             _ => {
@@ -440,11 +443,12 @@ fn packaged(version_folder: &Path, program: &Path) -> Option<String> {
 /// terminal (see `App::open_in_terminal`), with `args` after its program:
 /// for Entwine's own Launch, so it opens in a terminal the same way, the
 /// one the desktop picks. `folder`: where it runs (see `RunIn`).
-pub fn in_terminal(app: &App, program: &Path, args: &[String], folder: &Path) -> Result<gio_unix::DesktopAppInfo, String> {
+pub fn in_terminal(state: &State, app: &App, program: &Path, args: &[String], folder: &Path) -> Result<gio_unix::DesktopAppInfo, String> {
+    let folders = crate::launch::Folders::of(state, app).ok_or("Its folder name isn't safe to use")?;
     let file = glib::KeyFile::new();
     file.set_string(GROUP, "Type", "Application");
     file.set_string(GROUP, "Name", &app.name);
-    file.set_string(GROUP, "Exec", &exec(app, program, args, None));
+    file.set_string(GROUP, "Exec", &exec(app, program, args, None, &folders));
     file.set_boolean(GROUP, "Terminal", true);
     file.set_string(GROUP, "Path", &folder.display().to_string());
     gio_unix::DesktopAppInfo::from_keyfile(&file).ok_or_else(|| format!("Couldn't start “{}” in a terminal", app.name))
@@ -464,8 +468,9 @@ fn field_code(exec: &str) -> Option<String> {
 /// The `Exec` that starts `program` the way Entwine launches it: with its
 /// launch options, and (`open_in_terminal`) keeping the terminal open
 /// once it ends. `args` go right after the program, then the files or
-/// links it's opened with (`field`).
-fn exec(app: &App, program: &Path, args: &[String], field: Option<&str>) -> String {
+/// links it's opened with (`field`). `folders`: what the launch options'
+/// variables name.
+fn exec(app: &App, program: &Path, args: &[String], field: Option<&str>, folders: &crate::launch::Folders) -> String {
     let options = app.launch_options.trim();
     let mut words: Vec<String> = if options.is_empty() && !app.open_in_terminal {
         std::iter::once(program.display().to_string()).chain(args.iter().cloned()).map(|word| exec_quote(&word)).collect()
@@ -486,6 +491,7 @@ fn exec(app: &App, program: &Path, args: &[String], field: Option<&str>) -> Stri
         if app.open_in_terminal {
             script = format!("{script}; status=$?; echo; echo 'Press Enter to close'; read -r line; exit $status");
         }
+        let script = folders.set_in(options, script);
         ["/bin/sh", "-c", &script, "sh"].iter().map(|word| exec_quote(word)).collect()
     };
     words.extend(field.map(String::from));
@@ -612,14 +618,18 @@ mod tests {
         app
     }
 
+    fn folders() -> crate::launch::Folders {
+        crate::launch::Folders { data: "/home/sam/Entwine/My App/data $1 100%".into(), version: "/home/sam/Entwine/My App/versions/1.0/core".into() }
+    }
+
     #[test]
     fn exec_starts_it_as_entwine_does() {
         let program = Path::new("/home/sam/Entwine/My App/versions/1.0 (beta)/core/app$1 100%");
-        let plain = exec(&app("", false), program, &[], Some("%F"));
+        let plain = exec(&app("", false), program, &[], Some("%F"), &folders());
         assert!(plain.ends_with(" %F"), "files go last: {plain}");
         assert_eq!(argv(&plain), [program.display().to_string()]);
 
-        let with_options = exec(&app("MANGOHUD=1 %command% --fast", false), program, &["--new".into()], Some("%U"));
+        let with_options = exec(&app("MANGOHUD=1 %command% --fast", false), program, &["--new".into()], Some("%U"), &folders());
         let words = argv(&with_options);
         assert_eq!(words[..2], ["/bin/sh", "-c"]);
         assert_eq!(words[3], "sh", "$0, so the files are \"$@\"");
@@ -627,8 +637,13 @@ mod tests {
         let out = std::process::Command::new("/bin/sh").args(["-c", &words[2].replace(&glib::shell_quote(program.as_os_str()).to_string_lossy().to_string(), "printf '%s|'"), "sh", "a b.png"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "--new|a b.png|--fast|", "{}", words[2]);
 
-        let terminal = argv(&exec(&app("", true), program, &[], None));
+        let terminal = argv(&exec(&app("", true), program, &[], None, &folders()));
         assert!(terminal[2].contains("Press Enter to close") && terminal[2].contains("\"$@\""), "{terminal:?}");
+
+        // The app's folders, as launch options name them.
+        let words = argv(&exec(&app("%command% \"$ENTWINE_DATA_FOLDER\"", false), Path::new("/bin/echo"), &[], None, &folders()));
+        let out = std::process::Command::new(&words[0]).args(&words[1..]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "/home/sam/Entwine/My App/data $1 100%\n", "{words:?}");
     }
 
     #[test]

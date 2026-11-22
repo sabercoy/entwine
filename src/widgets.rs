@@ -348,5 +348,6 @@ pub const RUN_IN: &str = "The folder it's started in";
 /// they're in (the add form's Options, and an app's General).
 pub const RUN_IN_AND_LAUNCH_OPTIONS: &str = "An app finds, and makes, files it's given without a full path in the folder \
      it's run in. “Launch options” are added after the program, or, with %command% where the program \
-     goes, are the whole command, as in Steam (MANGOHUD=1 %command% --fullscreen).";
+     goes, are the whole command, as in Steam (MANGOHUD=1 %command% --fullscreen). In them, \
+     $ENTWINE_DATA_FOLDER and $ENTWINE_VERSION_FOLDER are the app's data folder and its version's folder.";
 

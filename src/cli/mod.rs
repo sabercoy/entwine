@@ -194,7 +194,10 @@ An app's options (entwine set APP SETTING VALUE):
   auto-update      hourly, daily, off, or default (the library's)
   executable       yes or no: whether its files may run as programs
   run-in           home, data or version: the folder it runs in
-  launch-options   e.g. \"%command% --verbose\" (\"\" for none)
+  launch-options   e.g. \"%command% --verbose\" (\"\" for none); in them,
+                   $ENTWINE_DATA_FOLDER and $ENTWINE_VERSION_FOLDER are its
+                   data folder and its version's folder, e.g.
+                   'SAVES=\"$ENTWINE_DATA_FOLDER\" %command%'
   source           its GitHub repository, for updates (none for none)
   pattern          which of a release's files is its, with * for the version (none for none)
   homepage         a link (none for none)
