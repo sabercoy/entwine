@@ -27,16 +27,25 @@ pub fn launch_command(state: &State, app: &crate::state::App, args: &[String]) -
 /// error, or crashes, straight away (an AppImage that needs FUSE, or a
 /// mistake in its launch options, say): if Entwine is still running then.
 pub fn launch(store: &Store, name: &str, args: &[String], quit_early: impl Fn(String) + 'static) -> Result<Done, String> {
-    let (command, folder, terminal) = {
+    let (command, folder, terminal, hint) = {
         let state = store.state.borrow();
         let app = state.app(name).ok_or_else(|| not_in_library(name))?;
         let (command, folder) = launch_command(&state, app, args)?;
+        // If it quits straight away, the likeliest reason for an app that
+        // came with other files: it looks for them where it's started.
+        let hint = match app.active() {
+            Some(version) if app.run_in != RunIn::Version => state
+                .core_folder(name, &version.version_name)
+                .is_some_and(|core| came_with_files(&core, &version.file_name))
+                .then_some(" · Try Run in: Version's folder, as it may need the files added with it"),
+            _ => None,
+        };
         // (`launch_command` has checked these are there.)
         let terminal = match app.open_in_terminal {
             true => Some(crate::desktop_entry::in_terminal(app, &state.version_file(name, app.active().ok_or("It has no versions")?).ok_or("Its folder name isn't safe to use")?, args, &folder)?),
             false => None,
         };
-        (command, folder, terminal)
+        (command, folder, terminal, hint.unwrap_or_default())
     };
     // The data folder is only made when it's first needed.
     std::fs::create_dir_all(&folder).map_err(|e| format!("Couldn't make {}: {e}", folder.display()))?;
@@ -70,11 +79,35 @@ pub fn launch(store: &Store, name: &str, args: &[String], quit_early: impl Fn(St
             }
             let quick = started.elapsed() < std::time::Duration::from_secs(5);
             if quick && process.has_exited() && process.exit_status() != 0 {
-                quit_early(format!("“{name}” quit straight away with exit code {}", process.exit_status()));
+                quit_early(format!("“{name}” quit straight away with exit code {}{hint}", process.exit_status()));
             } else if quick && process.has_signaled() {
-                quit_early(format!("“{name}” crashed straight away (signal {})", process.term_sig()));
+                quit_early(format!("“{name}” crashed straight away (signal {}){hint}", process.term_sig()));
             }
         }
     ));
     Ok(Done::new(format!("Launching “{name}”…")))
+}
+
+/// Whether a version's `core` folder has more in it than its `program`
+/// (a path within it): files that were added with it.
+fn came_with_files(core: &Path, program: &str) -> bool {
+    program.contains('/')
+        || std::fs::read_dir(core).is_ok_and(|entries| entries.filter_map(Result::ok).any(|entry| entry.file_name() != program))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whether_files_came_with_it() {
+        let core = std::env::temp_dir().join(format!("entwine-came-with-{}", std::process::id()));
+        std::fs::create_dir_all(&core).unwrap();
+        std::fs::write(core.join("app"), b"").unwrap();
+        assert!(!came_with_files(&core, "app"), "just the program");
+        assert!(came_with_files(&core, "bin/app"), "in a folder of its own");
+        std::fs::create_dir_all(core.join("assets")).unwrap();
+        assert!(came_with_files(&core, "app"));
+        std::fs::remove_dir_all(&core).unwrap();
+    }
 }

@@ -151,6 +151,13 @@ impl Addition {
         program == entry.name || program.strip_prefix(&entry.name).is_some_and(|rest| rest.starts_with('/'))
     }
 
+    /// Whether other files come with the program (a folder, or several
+    /// files). It may look for them in the folder it's started in, so a new
+    /// app is suggested to run in its version's folder.
+    pub fn brings_files(&self) -> bool {
+        self.folder || self.entries.len() > 1
+    }
+
     /// What to copy or move where: everything into the version's `core`
     /// folder.
     pub fn items(&self, core_folder: &Path) -> Vec<Item> {

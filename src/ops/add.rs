@@ -44,6 +44,9 @@ pub fn plan_add(state: &State, paths: &[PathBuf], choices: AddChoices) -> Result
     let info = addition.program(&program).map_err(|e| format!("Couldn't read {program}: {e}"))?;
 
     let mut details = state.details(&info, &choices.target);
+    if choices.target == Target::NewApp && addition.brings_files() {
+        details.run_in = Some(RunIn::Version);
+    }
     if let Some(name) = choices.name {
         details.name = state::check_folder_name(&name).map_err(|e| format!("Name: {e}"))?;
     }

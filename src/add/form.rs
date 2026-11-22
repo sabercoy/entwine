@@ -45,6 +45,9 @@ struct Job {
     /// The name and version suggested for the program chosen: they follow
     /// another program chosen, unless they've been changed.
     suggested: RefCell<(String, String)>,
+    /// Run in starts as the version's folder because other files come with
+    /// the program (see `Addition::brings_files`): the form says why.
+    run_in_suggested: bool,
 }
 
 /// A folder chosen to keep a new app in, and whether programs can run from
@@ -132,9 +135,14 @@ pub fn show(
 ) {
     let state = ctx.store.state.borrow();
     let mut details = state.details(&info, &target);
+    // (As `ops::plan_add` does; a recipe's own choice comes first.)
+    if target == Target::NewApp && addition.brings_files() {
+        details.run_in = Some(RunIn::Version);
+    }
     if let Some(recipe) = &recipe {
         recipe.apply(&mut details);
     }
+    let run_in_suggested = target == Target::NewApp && addition.brings_files() && details.run_in == Some(RunIn::Version);
     let job = Rc::new(Job {
         addition: addition.clone(),
         info: RefCell::new(info.clone()),
@@ -142,6 +150,7 @@ pub fn show(
         location: RefCell::new(None),
         recipe,
         suggested: RefCell::new((details.name.clone(), details.version.clone())),
+        run_in_suggested,
     });
     let own = details.overrides.clone().unwrap_or_default();
     let entry = |title: &str, text: Option<&str>| {
@@ -563,6 +572,12 @@ impl Form {
                 (false, false) => "File",
             });
         }
+        let version_folder = RunIn::ALL.get(self.run_in.selected() as usize) == Some(&RunIn::Version);
+        self.run_in.set_subtitle(if job.run_in_suggested && version_folder {
+            "It may look for the files added with it where it starts. If it saves files there, choose Data folder."
+        } else {
+            ""
+        });
         self.outcome.set_label(&text);
         if ok {
             self.outcome.remove_css_class("error");

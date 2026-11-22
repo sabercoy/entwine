@@ -127,6 +127,9 @@ fn planning_an_addition() {
     assert_eq!(plan.plan.entry.name, "Tool");
     let to: Vec<PathBuf> = plan.items.iter().map(|item| item.to.clone()).collect();
     assert_eq!(to, [plan.plan.core_folder().join("tool.sh"), plan.plan.core_folder().join("storage")]);
+    assert_eq!(plan.plan.entry.run_in, RunIn::Version, "where it may look for what came with it");
+    let alone = plan_add(&state, std::slice::from_ref(&script), AddChoices::default()).unwrap();
+    assert_eq!(alone.plan.entry.run_in, RunIn::Home);
 
     let wrong = AddChoices { program: Some("nope".into()), ..Default::default() };
     assert!(plan_add(&state, &both, wrong).err().unwrap().contains("there's: tool.sh"));
