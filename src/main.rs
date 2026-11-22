@@ -5,6 +5,7 @@ mod add;
 mod app_page;
 mod appimage;
 mod cli;
+mod desktop_entry;
 mod files;
 mod icon_url;
 mod inspect;
@@ -122,6 +123,46 @@ fn load_css() {
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
+}
+
+/// While the window is open, an app making (or removing) its own menu
+/// entry is seen within a second or two: Entwine's own entry for it goes
+/// (see `desktop_entry`), and an open app page shows what's there now.
+fn watch_app_menu(ctx: &Ctx) {
+    let folder = desktop_entry::applications_folder();
+    let _ = std::fs::create_dir_all(&folder);
+    let Ok(monitor) = gio::File::for_path(&folder).monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) else { return };
+    let statuses = |ctx: &Ctx| {
+        let state = ctx.store.state.borrow();
+        state.apps.iter().map(|app| desktop_entry::status(&state, app)).collect::<Vec<_>>()
+    };
+    let shown = Rc::new(RefCell::new(statuses(ctx)));
+    let pending: Rc<Cell<Option<glib::SourceId>>> = Rc::default();
+    monitor.connect_changed(glib::clone!(#[strong] ctx, move |_, _, _, _| {
+        // Once things settle: an app (or Entwine) writes several in a row.
+        if let Some(id) = pending.take() {
+            id.remove();
+        }
+        let id = glib::timeout_add_local_once(std::time::Duration::from_secs(1), glib::clone!(
+            #[strong] ctx,
+            #[strong] pending,
+            #[strong] shown,
+            move || {
+                pending.set(None);
+                let _ = desktop_entry::sync(&ctx.store.state.borrow());
+                let now = statuses(&ctx);
+                if *shown.borrow() != now {
+                    shown.replace(now);
+                    app_page::refresh_open(&ctx, None);
+                }
+            }
+        ));
+        pending.set(Some(id));
+    }));
+    // Kept watching as long as the window is open.
+    ctx.window.connect_destroy(move |_| {
+        monitor.cancel();
+    });
 }
 
 /// The longest message a toast shows whole, in characters, in the
@@ -527,6 +568,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     }
     // Bring the library in step with its folder (this also fills the list).
     library::check_library(&ctx);
+    watch_app_menu(&ctx);
     // `entwine.json` that couldn't be loaded (see `State::load`).
     if let Some(problem) = ctx.store.state.borrow_mut().load_problem.take() {
         ctx.toast(&problem);

@@ -198,7 +198,14 @@ An app's options (entwine set APP SETTING VALUE):
   launch-options   e.g. \"%command% --verbose\" (\"\" for none)
   source           its GitHub repository, for updates (none for none)
   pattern          which of a release's files is its, with * for the version (none for none)
-  homepage         a link (none for none)";
+  homepage         a link (none for none)
+  desktop-entry    yes or no: whether Entwine makes it a desktop entry file, for
+                   the desktop's app launcher (one it made itself is left to it)
+  terminal         yes or no: whether its desktop entry opens a terminal to run
+                   it in
+  keywords         words it's found by in the app launcher, besides its name,
+                   separated by commas, semicolons or spaces, e.g.
+                   \"photo, editor\" (none for none)";
 
 /// The arguments to hand on (see `prepare`), and whether they're a
 /// command, rather than just opening the window.
@@ -380,6 +387,7 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
                             Err(why) => out.err(&why),
                         }
                     }
+                    let _ = crate::desktop_entry::sync(&store.state.borrow());
                     refresh_window(&shared, Some(unknown), None);
                     out.finish(status, &shared);
                     drop(hold);
@@ -468,6 +476,9 @@ fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setti
         "source" => Setting::Source(none_or()),
         "pattern" => Setting::Pattern(none_or()),
         "homepage" => Setting::Homepage(none_or()),
+        "desktop-entry" => Setting::DesktopEntry(yes_no()?),
+        "terminal" => Setting::Terminal(yes_no()?),
+        "keywords" => Setting::Keywords(none_or().map(|words| crate::state::parse_keywords(&words)).unwrap_or_default()),
         _ => return Err(format!("There's no setting “{setting}” (see entwine set --help)")),
     })
 }
@@ -510,7 +521,7 @@ fn change(state: &mut State, command: Command, renamed: &mut Option<(String, Str
                 _ => unreachable!("clap takes 2 or 3"),
             };
             const LIBRARY_ONLY: [&str; 3] = ["when-added", "make-executable", "layout"];
-            const APP_ONLY: [&str; 6] = ["executable", "run-in", "launch-options", "source", "pattern", "homepage"];
+            const APP_ONLY: [&str; 9] = ["executable", "run-in", "launch-options", "source", "pattern", "homepage", "desktop-entry", "terminal", "keywords"];
             if app.is_some() && LIBRARY_ONLY.contains(&setting.as_str()) {
                 return Err(format!("“{setting}” is the library's setting, for every app: leave out the app"));
             }

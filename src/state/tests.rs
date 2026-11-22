@@ -464,6 +464,12 @@ fn form_details_start_from_the_file() {
 }
 
 #[test]
+fn keywords_as_typed() {
+    assert_eq!(parse_keywords(" photo, image;editor  PHOTO,, "), ["photo", "image", "editor"]);
+    assert!(parse_keywords(" , ").is_empty());
+}
+
+#[test]
 fn tests_never_use_the_real_library() {
     let location = State::default().defaults.library_location;
     assert!(location.starts_with(std::env::temp_dir()), "{}", location.display());

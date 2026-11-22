@@ -11,6 +11,7 @@
 //!   "assetPattern": "photocraft-*-x86_64.AppImage",
 //!   "homepageUrl": "https://photocraft.example",
 //!   "iconUrl": "https://photocraft.example/icon.svg",
+//!   "keywords": ["photo", "image", "editor"],
 //!   "runIn": "home",
 //!   "launchOptions": "--no-telemetry"
 //! }
@@ -58,6 +59,9 @@ pub struct Recipe {
     /// of the one its file has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_url: Option<String>,
+    /// Words it's found by in the app launcher (see `App::keywords`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_in: Option<RunIn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,6 +141,7 @@ impl Recipe {
             asset_pattern,
             homepage_url: app.homepage_url.clone(),
             icon_url: app.icon_url.clone(),
+            keywords: app.keywords.clone(),
             run_in: Some(app.run_in),
             launch_options: Some(app.launch_options.clone()).filter(|options| !options.is_empty()),
             release: None,
@@ -164,6 +169,9 @@ impl Recipe {
         details.source_url = Some(self.source_url.clone());
         details.asset_pattern = self.asset_pattern.clone().or(details.asset_pattern.take());
         details.homepage_url = self.homepage_url.clone().or(details.homepage_url.take());
+        if !self.keywords.is_empty() {
+            details.keywords = crate::state::merge_keywords([self.keywords.clone()]);
+        }
         if self.run_in.is_some() {
             details.run_in = self.run_in;
         }
@@ -258,10 +266,12 @@ mod tests {
     fn it_fills_in_the_form() {
         let mut details = Details { name: "photocraft-2.0-x86_64".into(), app_id: Some("from.the.file".into()), ..Default::default() };
         let recipe = Recipe::parse(
-            r#"{ "name": "PhotoCraft", "sourceUrl": "https://github.com/a/b", "launchOptions": "--fast", "runIn": "version" }"#,
+            r#"{ "name": "PhotoCraft", "sourceUrl": "https://github.com/a/b", "launchOptions": "--fast", "runIn": "version",
+                 "keywords": ["photo", "Photo", "editor"] }"#,
         )
         .unwrap();
         recipe.apply(&mut details);
+        assert_eq!(details.keywords, ["photo", "editor"], "once each");
         assert_eq!(details.name, "PhotoCraft");
         assert_eq!(details.app_id.as_deref(), Some("from.the.file"), "kept where the recipe says nothing");
         assert_eq!(details.source_url.as_deref(), Some("https://github.com/a/b"));

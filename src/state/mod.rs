@@ -25,7 +25,7 @@ use gtk::glib;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use rules::{ASSETS, CORE, DATA, Details, Outcome, Plan, Target, VERSIONS, check_folder_name, is_plain, time_since, timestamp_now, unavailable};
+pub use rules::{ASSETS, CORE, DATA, Details, Outcome, Plan, Target, VERSIONS, check_folder_name, is_plain, merge_keywords, parse_keywords, time_since, timestamp_now, unavailable};
 
 /// Bump this when the format changes in a way that needs migrating old files.
 const SCHEMA_VERSION: u32 = 1;
@@ -388,6 +388,20 @@ pub struct App {
     /// so a scheduled update knows when it's next due (see `ops::due`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked: Option<String>,
+    /// Whether Entwine makes it a desktop entry, so it's in the desktop's
+    /// app launcher (see `desktop_entry`):
+    /// on for AppImages added, off for programs and scripts, and for apps
+    /// added before Entwine did this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_entry: bool,
+    /// Words its desktop entry is found by, besides its name, when searching
+    /// the app launcher (see `desktop_entry`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    /// Its desktop entry opens a terminal to run it in (for a program with no
+    /// window of its own), kept open once it ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open_in_terminal: bool,
     /// The last attempt to install an update failed: a scheduled update
     /// tries again at its next run, however recently it was checked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

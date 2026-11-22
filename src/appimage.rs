@@ -79,6 +79,16 @@ pub fn read_metadata(path: &Path) -> Result<Metadata, Error> {
     Ok(meta)
 }
 
+/// The `.desktop` file packed at the root of an AppImage, as it is.
+pub fn read_desktop_entry(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let offset = squashfs_offset(&file).ok()?;
+    let fs = FilesystemReader::from_reader_with_offset(BufReader::new(file), offset).ok()?;
+    let tree = Tree::new(&fs);
+    let desktop = tree.find(|p| p.parent() == Some(Path::new("/")) && p.extension().is_some_and(|e| e == "desktop"))?;
+    tree.read_text(desktop)
+}
+
 /// The string in the runtime's `.upd_info` ELF section, if it has one.
 fn update_info(file: &File) -> Result<Option<String>, Error> {
     // ReadCache reads only the parts of the file `object` asks for, rather

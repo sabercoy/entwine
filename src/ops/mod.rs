@@ -91,11 +91,13 @@ impl Done {
         Done { message: message.into(), problems: Vec::new() }
     }
 
-    /// Save the state, noting it if that fails.
+    /// Save the state, noting it if that fails, and bring the desktop entries
+    /// in step with it (see `desktop_entry::sync`).
     fn saved(mut self, state: &State) -> Done {
         if let Some(problem) = state.save_problem() {
             self.problems.push(problem);
         }
+        self.problems.extend(crate::desktop_entry::sync(state).problems);
         self
     }
 

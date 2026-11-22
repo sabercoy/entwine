@@ -474,7 +474,13 @@ fn save_chosen_icon(ctx: &Ctx, name: &str, icon: &[u8]) {
     let folder = ctx.store.state.borrow().app_folder(name);
     let Some(folder) = folder else { return };
     match files::save_icon(&folder, icon) {
-        Ok(()) => ctx.library.refresh(ctx),
+        Ok(()) => {
+            // Its desktop entry shows it too.
+            for problem in crate::desktop_entry::sync(&ctx.store.state.borrow()).problems {
+                ctx.toast(&problem);
+            }
+            ctx.library.refresh(ctx);
+        }
         Err(e) => ctx.toast(&format!("Couldn't save the icon of “{name}”: {e}")),
     }
 }

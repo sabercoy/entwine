@@ -1,0 +1,643 @@
+//! Apps' desktop entries: the `.desktop` files in `~/.local/share/applications`
+//! that the desktop's app launcher lists (GNOME's app grid, KDE's
+//! application launcher...).
+//!
+//! - Entwine makes an entry for an app whose "Show in app launcher" is on
+//!   (see `App::desktop_entry`), unless there's one for it already. It's named
+//!   `<appId>.desktop` when the app has an app ID (the desktop matches an
+//!   app's windows to the entry of that name, so they're grouped under it
+//!   in the dock), else `entwine-<name>.desktop`, and marked as Entwine's
+//!   (`X-Entwine-App`). It's kept in step with the app: its active version,
+//!   name, icon, Run in and launch options. It's removed when the switch is
+//!   turned off, or the app is removed.
+//! - An entry the app made itself (some AppImages do, when they run) wins:
+//!   Entwine removes its own, so the launcher never lists it twice. Entwine changes
+//!   the app's entry only to keep its paths into the app's folder right,
+//!   when the active version changes or the app moves, and marks that it
+//!   did (`X-Entwine-Changed-Exec`: what it was before).
+//!
+//! `sync` does all this, and runs after every change to the library and
+//! at every check of it (see `ops::rescan`).
+
+use std::path::{Path, PathBuf};
+
+use gtk::glib;
+
+use crate::files;
+use crate::launch::PLACEHOLDER;
+use crate::state::{ASSETS, App, AppType, RunIn, State};
+
+/// Marks an entry Entwine made, with its app's name.
+const OWNER: &str = "X-Entwine-App";
+/// The app's folder, in an entry Entwine made: so one whose app isn't in
+/// the library is only removed once its folder is gone too (see `sync`).
+const FOLDER: &str = "X-Entwine-Folder";
+/// Marks an app's own entry that Entwine changed, with its `Exec` before.
+const CHANGED: &str = "X-Entwine-Changed-Exec";
+const GROUP: &str = "Desktop Entry";
+/// An AppImage's own `.desktop` file, kept in its version's `assets`
+/// folder (see `packaged`).
+const PACKAGED: &str = "app.desktop";
+
+/// `~/.local/share/applications`.
+pub fn applications_folder() -> PathBuf {
+    // Tests make entries too, but never among the real ones (see `state::file_path`).
+    if cfg!(test) {
+        return crate::state::file_path().with_file_name("applications");
+    }
+    glib::user_data_dir().join("applications")
+}
+
+/// Which desktop entry an app has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    None,
+    /// The entry Entwine made (its file name).
+    Entwines(String),
+    /// One the app made itself (its file name), and whether Entwine has
+    /// changed it (see `CHANGED`).
+    Apps { file: String, changed: bool },
+}
+
+/// Which desktop entry an app has now.
+pub fn status(state: &State, app: &App) -> Status {
+    status_in(&read_entries(), state, app)
+}
+
+/// How `sync` went.
+#[derive(Debug, Default)]
+pub struct Synced {
+    /// Whether any entry was made, changed or removed.
+    pub changed: bool,
+    pub problems: Vec<String>,
+}
+
+/// Bring the desktop entries in step with the library (see the module's notes).
+pub fn sync(state: &State) -> Synced {
+    let folder = applications_folder();
+    let entries = read_entries();
+    let mut synced = Synced::default();
+    let mut link_types = false;
+    // Entwine's entries still wanted (the rest are removed below).
+    let mut keep: Vec<PathBuf> = Vec::new();
+    for app in &state.apps {
+        let Some(app_folder) = state.app_folder(&app.name) else { continue };
+        let ours = || entries.iter().filter(|e| e.owner.as_deref() == Some(app.name.as_str())).map(|e| e.path.clone());
+        // On a drive that isn't connected: left as it is until it's back.
+        if state.location_problem(&app.name).is_some() {
+            keep.extend(ours());
+            continue;
+        }
+        let theirs: Vec<&Entry> = entries.iter().filter(|e| e.is_apps(app, &app_folder)).collect();
+        if !theirs.is_empty() {
+            // The app's own wins (Entwine's go, below), kept pointing at the
+            // active version.
+            let Some(active) = active_file(state, app) else { continue };
+            for entry in theirs {
+                let repointed = edit_exec_paths(&entry.text, &app_folder, |path| {
+                    (Path::new(path).starts_with(app_folder.join(crate::state::VERSIONS)) && Path::new(path) != active)
+                        .then(|| active.display().to_string())
+                });
+                if let Some(text) = repointed {
+                    write(&entry.path, &text, &mut synced);
+                    link_types |= entry.has_link_types();
+                }
+            }
+            continue;
+        }
+        if !app.desktop_entry {
+            continue;
+        }
+        match build(state, app) {
+            Ok(Some(text)) => {
+                let path = folder.join(file_name_for(app));
+                match entries.iter().find(|e| e.path == path) {
+                    // Someone else's, by the same name (it doesn't run this app).
+                    Some(entry) if entry.owner.is_none() => {
+                        synced.problems.push(format!(
+                            "No desktop entry was made for “{}”: there's already a desktop entry file named {} that isn't Entwine's",
+                            app.name,
+                            file_name_for(app)
+                        ));
+                        continue;
+                    }
+                    Some(entry) if entry.text == text => {}
+                    _ => {
+                        write(&path, &text, &mut synced);
+                        link_types |= text.contains("\nMimeType=");
+                    }
+                }
+                keep.push(path);
+            }
+            // Its active version isn't there: left as it is.
+            Ok(None) => keep.extend(ours()),
+            Err(why) => synced.problems.push(format!("Couldn't make the desktop entry for “{}”: {why}", app.name)),
+        }
+    }
+    for entry in entries.iter().filter(|e| e.owner.is_some() && !keep.contains(&e.path)) {
+        let owner = entry.owner.as_deref().unwrap_or_default();
+        // An app not in the library whose folder is still there: kept. (The
+        // library may just not have loaded; its files say it's still around.)
+        if state.app(owner).is_none() && entry.own_folder.as_ref().is_some_and(|folder| folder.exists()) {
+            continue;
+        }
+        match std::fs::remove_file(&entry.path) {
+            Ok(()) => {
+                synced.changed = true;
+                link_types |= entry.has_link_types();
+            }
+            Err(e) => synced.problems.push(format!("Couldn't remove the desktop entry {}: {e}", entry.path.display())),
+        }
+    }
+    // Launchers keep a list of which entries open which links and files.
+    if link_types && !cfg!(test) {
+        let _ = std::process::Command::new("update-desktop-database").arg(&folder).status();
+    }
+    synced
+}
+
+/// An app's folder moved, or was renamed, from `from` to `to`: point the
+/// app's own entries there (Entwine's are made anew by `sync`).
+pub fn moved(from: &Path, to: &Path) -> Vec<String> {
+    let mut synced = Synced::default();
+    let prefix = format!("{}/", from.display());
+    for entry in read_entries().iter().filter(|e| e.owner.is_none() && e.runs_from(from)) {
+        let edited = edit_exec_paths(&entry.text, from, |path| {
+            Some(format!("{}/{}", to.display(), path.strip_prefix(&prefix)?))
+        });
+        if let Some(text) = edited {
+            write(&entry.path, &text, &mut synced);
+        }
+    }
+    synced.problems
+}
+
+/// An app is being removed: move the app's own entries Entwine changed to
+/// the Trash too (they run only its files). Its own that Entwine never
+/// changed stay. (Entwine's own are removed by `sync`.)
+pub fn removing(state: &State, app: &App) -> Vec<String> {
+    let Some(folder) = state.app_folder(&app.name) else { return Vec::new() };
+    let mut problems = Vec::new();
+    for entry in read_entries().iter().filter(|e| e.is_apps(app, &folder) && e.changed) {
+        if let Err(e) = files::trash(&entry.path) {
+            problems.push(format!("Couldn't move the desktop entry {} to the Trash: {}", entry.path.display(), e.message()));
+        }
+    }
+    problems
+}
+
+/// A `.desktop` file in `applications_folder()`.
+struct Entry {
+    path: PathBuf,
+    text: String,
+    /// The app's name, in an entry Entwine made.
+    owner: Option<String>,
+    /// The app's folder, in an entry Entwine made.
+    own_folder: Option<PathBuf>,
+    /// An app's own entry that Entwine changed.
+    changed: bool,
+}
+
+impl Entry {
+    fn file_name(&self) -> String {
+        self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
+    /// Whether it starts anything in `folder`.
+    fn runs_from(&self, folder: &Path) -> bool {
+        let prefix = format!("{}/", folder.display());
+        exec_values(&self.text).any(|value| value.contains(&prefix))
+    }
+
+    /// Whether it's one the app made for itself: by its app ID's name, or
+    /// starting something in its folder.
+    fn is_apps(&self, app: &App, folder: &Path) -> bool {
+        self.owner.is_none() && (app_id_file(app).is_some_and(|name| self.file_name() == name) || self.runs_from(folder))
+    }
+
+    /// Whether it says which links or files it opens.
+    fn has_link_types(&self) -> bool {
+        self.text.contains("\nMimeType=")
+    }
+}
+
+fn read_entries() -> Vec<Entry> {
+    let Ok(dir) = std::fs::read_dir(applications_folder()) else { return Vec::new() };
+    let mut entries: Vec<Entry> = dir
+        .filter_map(Result::ok)
+        .map(|item| item.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "desktop") && path.is_file())
+        .filter(|path| !path.file_name().unwrap_or_default().to_string_lossy().starts_with('.'))
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(&path).ok()?;
+            let file = glib::KeyFile::new();
+            file.load_from_data(&text, glib::KeyFileFlags::NONE).ok()?;
+            let get = |key: &str| file.string(GROUP, key).ok().map(String::from);
+            Some(Entry { owner: get(OWNER), own_folder: get(FOLDER).map(PathBuf::from), changed: get(CHANGED).is_some(), path, text })
+        })
+        .collect();
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    entries
+}
+
+fn status_in(entries: &[Entry], state: &State, app: &App) -> Status {
+    let Some(folder) = state.app_folder(&app.name) else { return Status::None };
+    if let Some(entry) = entries.iter().find(|e| e.is_apps(app, &folder)) {
+        return Status::Apps { file: entry.file_name(), changed: entry.changed };
+    }
+    match entries.iter().find(|e| e.owner.as_deref() == Some(app.name.as_str())) {
+        Some(entry) => Status::Entwines(entry.file_name()),
+        None => Status::None,
+    }
+}
+
+/// `<appId>.desktop`, if the app has an app ID fit for a file name.
+fn app_id_file(app: &App) -> Option<String> {
+    let id = app.app_id.as_deref()?;
+    let fit = !id.is_empty() && !id.starts_with('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    fit.then(|| format!("{id}.desktop"))
+}
+
+/// The name of the entry Entwine makes for an app.
+fn file_name_for(app: &App) -> String {
+    app_id_file(app).unwrap_or_else(|| {
+        let name: String = app.name.chars().map(|c| if c.is_ascii_alphanumeric() || "_-".contains(c) { c } else { '-' }).collect();
+        format!("entwine-{name}.desktop")
+    })
+}
+
+/// The active version's file, if it's there.
+fn active_file(state: &State, app: &App) -> Option<PathBuf> {
+    let version = app.active().filter(|v| !v.missing)?;
+    state.version_file(&app.name, version)
+}
+
+/// Write an entry, in one go (a launcher never reads half of one).
+fn write(path: &Path, text: &str, synced: &mut Synced) {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let tmp = folder.join(format!(".{}.entwine-tmp", path.file_name().unwrap_or_default().to_string_lossy()));
+    let result = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&tmp, text)).and_then(|()| std::fs::rename(&tmp, path));
+    match result {
+        Ok(()) => synced.changed = true,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            synced.problems.push(format!("Couldn't write the desktop entry {}: {e}", path.display()));
+        }
+    }
+}
+
+/// The entry Entwine makes for an app. `None` if there's nothing to run
+/// (its active version's file isn't there).
+fn build(state: &State, app: &App) -> Result<Option<String>, String> {
+    let Some(program) = active_file(state, app) else { return Ok(None) };
+    let version = app.active().ok_or("It has no versions")?;
+    let unsafe_name = || "Its folder name isn't safe to use".to_string();
+    let app_folder = state.app_folder(&app.name).ok_or_else(unsafe_name)?;
+    let version_folder = state.version_folder(&app.name, &version.version_name).ok_or_else(unsafe_name)?;
+
+    // An AppImage's own entry, as it's packaged: what it opens, its
+    // categories and actions come along.
+    let file = glib::KeyFile::new();
+    if app.kind == AppType::AppImage
+        && let Some(text) = packaged(&version_folder, &program)
+    {
+        let _ = file.load_from_data(&text, glib::KeyFileFlags::KEEP_TRANSLATIONS);
+    }
+    let packaged_name = file.string(GROUP, "Name").ok().map(String::from);
+    // Files or links it's given, as its packaged entry hands them on.
+    let field = file.string(GROUP, "Exec").ok().and_then(|exec| field_code(&exec));
+    for key in ["TryExec", "DBusActivatable", "Exec", "Icon", "Terminal", "Path", OWNER, FOLDER, CHANGED] {
+        let _ = file.remove_key(GROUP, key);
+    }
+    // Named otherwise in the library: its translated names would show
+    // instead. (Its own name stays findable, below.)
+    let renamed = packaged_name.as_deref().filter(|packaged| *packaged != app.name);
+    if renamed.is_some() {
+        let keys = file.keys(GROUP).unwrap_or_default();
+        for key in keys.iter().filter(|key| key.starts_with("Name[")) {
+            let _ = file.remove_key(GROUP, key);
+        }
+    }
+    // Searched for besides its name: its own keywords, the name it came
+    // with, and the user's. Also in each language its keywords are in
+    // (those are used in place of the plain ones there).
+    let added: Vec<String> = crate::state::merge_keywords([renamed.map(String::from).into_iter().collect(), app.keywords.clone()]);
+    let keys = file.keys(GROUP).unwrap_or_default();
+    let mut keyword_keys: Vec<String> = keys.iter().map(|key| key.to_string()).filter(|key| key.starts_with("Keywords[")).collect();
+    keyword_keys.insert(0, "Keywords".into());
+    for key in keyword_keys {
+        let own: Vec<String> = file.string(GROUP, &key).map(|list| list.split(';').map(String::from).collect()).unwrap_or_default();
+        let keywords = crate::state::merge_keywords([own, added.clone()]);
+        if keywords.is_empty() {
+            continue;
+        }
+        // (A list, as the spec writes it: each ending with `;`.)
+        let list: String = keywords.iter().map(|word| format!("{};", word.replace('\\', "\\\\").replace(';', "\\;"))).collect();
+        file.set_value(GROUP, &key, &list);
+    }
+    file.set_string(GROUP, "Type", "Application");
+    file.set_string(GROUP, "Name", &app.name);
+    file.set_string(GROUP, "Exec", &exec(app, &program, &[], field.as_deref()));
+    let icon = files::find_icon(&app_folder).or_else(|| files::find_version_icon(&version_folder));
+    file.set_string(GROUP, "Icon", &icon.map_or_else(|| kind_icon(app).to_string(), |path| path.display().to_string()));
+    file.set_boolean(GROUP, "Terminal", app.open_in_terminal);
+    let run_in = match app.run_in {
+        RunIn::Home => None,
+        RunIn::Data => state.data_folder(&app.name),
+        RunIn::Version => state.core_folder(&app.name, &version.version_name),
+    };
+    if let Some(folder) = run_in {
+        // The data folder is made when it's first needed: now.
+        let _ = std::fs::create_dir_all(&folder);
+        file.set_string(GROUP, "Path", &folder.display().to_string());
+    }
+
+    // Its actions (a right-click's "New Window", say) start its program
+    // the same way, with their own arguments.
+    let actions: Vec<String> = file.string_list(GROUP, "Actions").map(|list| list.iter().map(|s| s.to_string()).collect()).unwrap_or_default();
+    let mut kept = Vec::new();
+    for action in actions {
+        let group = format!("Desktop Action {action}");
+        let args = file.string(&group, "Exec").ok().and_then(|exec| glib::shell_parse_argv(exec.as_str()).ok());
+        match args {
+            Some(args) if !args.is_empty() => {
+                let args: Vec<String> = args[1..].iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+                let (field, args): (Vec<String>, Vec<String>) = args.into_iter().partition(|arg| is_field_code(arg));
+                file.set_string(&group, "Exec", &exec(app, &program, &args, field.first().map(String::as_str)));
+                kept.push(action);
+            }
+            _ => {
+                let _ = file.remove_group(&group);
+            }
+        }
+    }
+    if kept.is_empty() {
+        let _ = file.remove_key(GROUP, "Actions");
+    } else {
+        // (A list, as the spec writes it: each ending with `;`.)
+        file.set_value(GROUP, "Actions", &format!("{};", kept.join(";")));
+    }
+
+    file.set_string(GROUP, OWNER, &app.name);
+    file.set_string(GROUP, FOLDER, &app_folder.display().to_string());
+    Ok(Some(file.to_data().to_string()))
+}
+
+/// The theme's icon for an app's kind, for an app with no icon of its own.
+fn kind_icon(app: &App) -> &'static str {
+    match app.kind {
+        AppType::Script => "text-x-script",
+        AppType::AppImage | AppType::Program => "application-x-executable",
+    }
+}
+
+/// An AppImage's own `.desktop` file, as packaged: kept in its version's
+/// `assets` folder once it's read, so it's read from the AppImage once.
+fn packaged(version_folder: &Path, program: &Path) -> Option<String> {
+    let kept = version_folder.join(ASSETS).join(PACKAGED);
+    if let Ok(text) = std::fs::read_to_string(&kept) {
+        return Some(text);
+    }
+    let text = crate::appimage::read_desktop_entry(program)?;
+    if std::fs::create_dir_all(version_folder.join(ASSETS)).is_ok() {
+        let _ = std::fs::write(&kept, &text);
+    }
+    Some(text)
+}
+
+/// `%f`, `%F`, `%u` or `%U`: where a launcher puts the files or links an
+/// app is opened with.
+fn is_field_code(word: &str) -> bool {
+    matches!(word, "%f" | "%F" | "%u" | "%U")
+}
+
+/// The field code an `Exec` ends with, if any.
+fn field_code(exec: &str) -> Option<String> {
+    exec.split_whitespace().find(|word| is_field_code(word)).map(String::from)
+}
+
+/// The `Exec` that starts `program` the way Entwine launches it: with its
+/// launch options, and (`open_in_terminal`) keeping the terminal open
+/// once it ends. `args` go right after the program, then the files or
+/// links it's opened with (`field`).
+fn exec(app: &App, program: &Path, args: &[String], field: Option<&str>) -> String {
+    let options = app.launch_options.trim();
+    let mut words: Vec<String> = if options.is_empty() && !app.open_in_terminal {
+        std::iter::once(program.display().to_string()).chain(args.iter().cloned()).map(|word| exec_quote(&word)).collect()
+    } else {
+        // As `launch::command` runs it: by `sh`, with the files or links
+        // handed on after the program ("$@").
+        let quote = |word: &str| glib::shell_quote(word).to_string_lossy().into_owned();
+        let mut command = std::iter::once(quote(&program.display().to_string())).chain(args.iter().map(|arg| quote(arg))).collect::<Vec<_>>();
+        command.push("\"$@\"".into());
+        let command = command.join(" ");
+        let mut script = if options.contains(PLACEHOLDER) {
+            options.replace(PLACEHOLDER, &command)
+        } else if options.is_empty() {
+            command
+        } else {
+            format!("{command} {options}")
+        };
+        if app.open_in_terminal {
+            script = format!("{script}; status=$?; echo; echo 'Press Enter to close'; read -r line; exit $status");
+        }
+        ["/bin/sh", "-c", &script, "sh"].iter().map(|word| exec_quote(word)).collect()
+    };
+    words.extend(field.map(String::from));
+    words.join(" ")
+}
+
+/// A word of an `Exec`, quoted as the desktop entry spec says: in double
+/// quotes if it has anything the launcher would read otherwise, with `"`,
+/// `` ` ``, `$` and `\` escaped; and `%` doubled (a single one would be a
+/// field code).
+fn exec_quote(word: &str) -> String {
+    let reserved = |c: char| c.is_whitespace() || "\"'\\><~|&;$*?#()`".contains(c);
+    let word = if word.is_empty() || word.contains(reserved) {
+        let mut quoted = String::from("\"");
+        for c in word.chars() {
+            if "\"`$\\".contains(c) {
+                quoted.push('\\');
+            }
+            quoted.push(c);
+        }
+        quoted + "\""
+    } else {
+        word.to_string()
+    };
+    word.replace('%', "%%")
+}
+
+/// The values of an entry's `Exec` and `TryExec` lines (of every group:
+/// actions have them too), as they're written.
+fn exec_values(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        matches!(key.trim(), "Exec" | "TryExec").then_some(value)
+    })
+}
+
+/// An app's own entry with the paths into `folder` on its `Exec` and
+/// `TryExec` lines changed by `change` (`None`: left as it is), and marked
+/// as changed by Entwine (see `CHANGED`). Everything else stays as the app
+/// wrote it. `None` if nothing changed.
+///
+/// A path that's quoted (`"…"`) ends at the closing quote; one that isn't,
+/// at a space. One with a backslash in it (written escaped, so it may not
+/// be what it seems), or a new one with a character the quoting would
+/// need escaped, is left alone.
+fn edit_exec_paths(text: &str, folder: &Path, change: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let prefix = format!("{}/", folder.display());
+    let mut lines: Vec<String> = Vec::new();
+    let mut original_exec = None;
+    let mut group = String::new();
+    let mut changed = false;
+    for line in text.lines() {
+        if line.starts_with('[') {
+            group = line.trim().to_string();
+        }
+        let Some((key, value)) = line.split_once('=').filter(|(key, _)| matches!(key.trim(), "Exec" | "TryExec")) else {
+            lines.push(line.to_string());
+            continue;
+        };
+        let mut new = String::new();
+        let mut rest = value;
+        while let Some(at) = rest.find(&prefix) {
+            let quoted = rest[..at].ends_with('"');
+            let end = match quoted {
+                true => rest[at..].find('"').map_or(rest.len(), |i| at + i),
+                false => rest[at..].find(char::is_whitespace).map_or(rest.len(), |i| at + i),
+            };
+            let path = &rest[at..end];
+            let replacement = change(path).filter(|new| !path.contains('\\') && !new.contains(['"', '`', '$', '\\', '%', '\n']));
+            new.push_str(&rest[..at]);
+            match replacement {
+                Some(replacement) if quoted || !replacement.contains(char::is_whitespace) => new.push_str(&replacement),
+                Some(replacement) => new.push_str(&format!("\"{replacement}\"")),
+                None => new.push_str(path),
+            }
+            rest = &rest[end..];
+        }
+        new.push_str(rest);
+        if new != value {
+            changed = true;
+            if group == format!("[{GROUP}]") && key.trim() == "Exec" {
+                original_exec = Some(value.to_string());
+            }
+        }
+        lines.push(format!("{key}={new}"));
+    }
+    if !changed {
+        return None;
+    }
+    // What it was before Entwine first changed it (a second change keeps that).
+    if let Some(original) = original_exec.filter(|_| !text.lines().any(|line| line.starts_with(&format!("{CHANGED}=")))) {
+        let header = lines.iter().position(|line| line.trim() == format!("[{GROUP}]"));
+        let at = header.map_or(lines.len(), |header| {
+            let next = lines.iter().skip(header + 1).position(|line| line.starts_with('[')).map_or(lines.len(), |i| header + 1 + i);
+            // Before any blank lines at the end of the group.
+            let mut at = next;
+            while at > header + 1 && lines[at - 1].trim().is_empty() {
+                at -= 1;
+            }
+            at
+        });
+        lines.insert(at, format!("{CHANGED}={original}"));
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a launcher runs for an `Exec`: its field code taken out, `%%`
+    /// made `%`, and the rest read as GLib reads it (as a shell would).
+    fn argv(exec: &str) -> Vec<String> {
+        let exec = exec.split(' ').filter(|word| !is_field_code(word)).collect::<Vec<_>>().join(" ").replace("%%", "%");
+        glib::shell_parse_argv(exec.as_str()).unwrap().iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    }
+
+    fn app(options: &str, terminal: bool) -> App {
+        let mut app: App = serde_json::from_value(serde_json::json!({ "name": "My App", "type": "program" })).unwrap();
+        app.launch_options = options.into();
+        app.open_in_terminal = terminal;
+        app
+    }
+
+    #[test]
+    fn exec_starts_it_as_entwine_does() {
+        let program = Path::new("/home/sam/Entwine/My App/versions/1.0 (beta)/core/app$1 100%");
+        let plain = exec(&app("", false), program, &[], Some("%F"));
+        assert!(plain.ends_with(" %F"), "files go last: {plain}");
+        assert_eq!(argv(&plain), [program.display().to_string()]);
+
+        let with_options = exec(&app("MANGOHUD=1 %command% --fast", false), program, &["--new".into()], Some("%U"));
+        let words = argv(&with_options);
+        assert_eq!(words[..2], ["/bin/sh", "-c"]);
+        assert_eq!(words[3], "sh", "$0, so the files are \"$@\"");
+        // Run as the launcher would, with a file to open.
+        let out = std::process::Command::new("/bin/sh").args(["-c", &words[2].replace(&glib::shell_quote(program.as_os_str()).to_string_lossy().to_string(), "printf '%s|'"), "sh", "a b.png"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "--new|a b.png|--fast|", "{}", words[2]);
+
+        let terminal = argv(&exec(&app("", true), program, &[], None));
+        assert!(terminal[2].contains("Press Enter to close") && terminal[2].contains("\"$@\""), "{terminal:?}");
+    }
+
+    #[test]
+    fn only_the_paths_into_the_app_folder_change() {
+        let folder = Path::new("/home/sam/Entwine/PhotoCraft");
+        let entry = "\
+[Desktop Entry]
+# Written by PhotoCraft
+Name=PhotoCraft
+Exec=\"/home/sam/Entwine/PhotoCraft/versions/0.23.1/core/photocraft.AppImage\" %F
+TryExec=/home/sam/Entwine/PhotoCraft/versions/0.23.1/core/photocraft.AppImage
+Icon=ai.storyteller.photocraft
+
+[Desktop Action new]
+Exec=/home/sam/Entwine/PhotoCraft/versions/0.23.1/core/photocraft.AppImage --new-instance
+";
+        let active = "/home/sam/Entwine/PhotoCraft/versions/0.24.0/core/photocraft.AppImage";
+        let to_active = |path: &str| (path != active).then(|| active.to_string());
+        let edited = edit_exec_paths(entry, folder, to_active).unwrap();
+        assert_eq!(
+            edited,
+            "\
+[Desktop Entry]
+# Written by PhotoCraft
+Name=PhotoCraft
+Exec=\"/home/sam/Entwine/PhotoCraft/versions/0.24.0/core/photocraft.AppImage\" %F
+TryExec=/home/sam/Entwine/PhotoCraft/versions/0.24.0/core/photocraft.AppImage
+Icon=ai.storyteller.photocraft
+X-Entwine-Changed-Exec=\"/home/sam/Entwine/PhotoCraft/versions/0.23.1/core/photocraft.AppImage\" %F
+
+[Desktop Action new]
+Exec=/home/sam/Entwine/PhotoCraft/versions/0.24.0/core/photocraft.AppImage --new-instance
+"
+        );
+        assert_eq!(edit_exec_paths(&edited, folder, to_active), None, "already right: untouched");
+
+        // Moved somewhere with a space: an unquoted path gets quotes; the
+        // first `Exec` before Entwine changed it stays recorded.
+        let moved = edit_exec_paths(&edited, folder, |path| Some(path.replace("/home/sam/Entwine", "/media/USB Drive/Apps"))).unwrap();
+        assert!(moved.contains("TryExec=\"/media/USB Drive/Apps/PhotoCraft/versions/0.24.0/core/photocraft.AppImage\"\n"), "{moved}");
+        assert_eq!(moved.matches("X-Entwine-Changed-Exec=").count(), 1);
+        assert!(moved.contains("X-Entwine-Changed-Exec=\"/home/sam/Entwine/PhotoCraft/versions/0.23.1/"));
+
+        // Paths elsewhere are never touched.
+        assert_eq!(edit_exec_paths("[Desktop Entry]\nExec=/opt/other/app\n", folder, |_| Some("/x".into())), None);
+    }
+
+    #[test]
+    fn entry_names() {
+        let mut app = app("", false);
+        assert_eq!(file_name_for(&app), "entwine-My-App.desktop");
+        app.app_id = Some("ai.storyteller.photocraft".into());
+        assert_eq!(file_name_for(&app), "ai.storyteller.photocraft.desktop", "the dock matches windows to it");
+        app.app_id = Some("not/a file".into());
+        assert_eq!(file_name_for(&app), "entwine-My-App.desktop");
+    }
+}

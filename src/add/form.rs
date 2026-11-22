@@ -90,6 +90,8 @@ pub struct Form {
     version: adw::EntryRow,
     app_id: adw::EntryRow,
     homepage: adw::EntryRow,
+    /// Search keywords, for its desktop entry (a new app only).
+    keywords: adw::EntryRow,
     source: adw::EntryRow,
     pattern: adw::EntryRow,
     auto_update: adw::ComboRow,
@@ -158,6 +160,7 @@ pub fn show(
         version: entry("Version", Some(&details.version)),
         app_id: entry("App ID", details.app_id.as_deref()),
         homepage: entry("Homepage", details.homepage_url.as_deref()),
+        keywords: entry("Search keywords, separated by commas, semicolons or spaces", Some(&details.keywords.join(", "))),
         source: entry("Source (GitHub repository)", details.source_url.as_deref()),
         pattern: entry("Release file pattern", details.asset_pattern.as_deref()),
         auto_update: override_row(
@@ -239,6 +242,10 @@ pub fn show(
     form.app_id.set_visible(is_appimage);
     app.add(&form.app_id);
     app.add(&form.homepage);
+    // Found by in the app launcher, besides its name (see `desktop_entry`).
+    form.keywords.set_visible(job.target == Target::NewApp);
+    form.keywords.set_tooltip_text(Some("Words it's found by in the app launcher, besides its name"));
+    app.add(&form.keywords);
     page.add(&app);
 
     page.add(&extras_group(&form, &addition));
@@ -423,8 +430,8 @@ fn extras_group(form: &Form, addition: &Addition) -> adw::PreferencesGroup {
 }
 
 impl Form {
-    fn entries(&self) -> [&adw::EntryRow; 7] {
-        [&self.name, &self.version, &self.app_id, &self.homepage, &self.source, &self.pattern, &self.launch]
+    fn entries(&self) -> [&adw::EntryRow; 8] {
+        [&self.name, &self.version, &self.app_id, &self.homepage, &self.keywords, &self.source, &self.pattern, &self.launch]
     }
 
     fn extra_rows(&self) -> Vec<adw::ComboRow> {
@@ -472,6 +479,7 @@ impl Form {
             }),
             run_in: RunIn::ALL.get(self.run_in.selected() as usize).copied(),
             launch_options: launch_check.map(|()| Some(launch_options))?,
+            keywords: crate::state::parse_keywords(&self.keywords.text()),
         })
     }
 

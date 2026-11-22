@@ -23,6 +23,12 @@ pub enum Setting {
     Source(Option<String>),
     Pattern(Option<String>),
     Homepage(Option<String>),
+    /// "Show in app launcher": its desktop entry (see `desktop_entry`).
+    DesktopEntry(bool),
+    /// Its desktop entry opens a terminal to run it in.
+    Terminal(bool),
+    /// Words it's found by in the app launcher (see `App::keywords`).
+    Keywords(Vec<String>),
 }
 
 impl Setting {
@@ -41,6 +47,9 @@ impl Setting {
             Setting::Source(_) => "source",
             Setting::Pattern(_) => "release file pattern",
             Setting::Homepage(_) => "homepage",
+            Setting::DesktopEntry(_) => "desktop entry",
+            Setting::Terminal(_) => "whether it opens in a terminal",
+            Setting::Keywords(_) => "search keywords",
         }
     }
 
@@ -93,6 +102,17 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::LaunchOptions(options) => format!("{what} are now: {options}"),
         Setting::Source(Some(value)) | Setting::Pattern(Some(value)) | Setting::Homepage(Some(value)) => format!("{what} is now {value}"),
         Setting::Source(None) | Setting::Pattern(None) | Setting::Homepage(None) => format!("“{name}” has no {} now", setting.name()),
+        // An entry it made itself is left to it either way.
+        Setting::DesktopEntry(on) => match (crate::desktop_entry::status(state, app), on) {
+            (crate::desktop_entry::Status::Apps { file, .. }, true) => format!("“{name}” made its own desktop entry ({file}), so Entwine doesn't create one"),
+            (crate::desktop_entry::Status::Apps { file, .. }, false) => format!("“{name}” made its own desktop entry ({file}); Entwine leaves it as it is"),
+            (_, true) => format!("Created a desktop entry for “{name}”"),
+            (_, false) => format!("Removed the desktop entry for “{name}”"),
+        },
+        Setting::Terminal(true) => format!("“{name}”'s desktop entry opens it in a terminal now"),
+        Setting::Terminal(false) => format!("“{name}”'s desktop entry no longer opens it in a terminal"),
+        Setting::Keywords(words) if words.is_empty() => format!("“{name}” has no search keywords now"),
+        Setting::Keywords(words) => format!("{what} are now: {}", words.join(", ")),
         Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     });
     // Checked before anything changes.
@@ -123,6 +143,9 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::Source(url) => app.source_url = url.map(|url| releases::github_repo(&url).unwrap_or(url)),
         Setting::Pattern(pattern) => app.asset_pattern = pattern,
         Setting::Homepage(url) => app.homepage_url = url,
+        Setting::DesktopEntry(on) => app.desktop_entry = on,
+        Setting::Terminal(on) => app.open_in_terminal = on,
+        Setting::Keywords(words) => app.keywords = crate::state::merge_keywords([words]),
         Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     }
     let auto_update = matches!(setting_kind, SettingKind::AutoUpdate);

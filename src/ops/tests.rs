@@ -360,3 +360,69 @@ fn an_icon_from_its_url_is_restored_until_another_is_chosen() {
     assert!(lost_icons(&state).iter().all(|lost| lost.app != "Tool"));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn desktop_entries_follow_the_app_and_give_way_to_its_own() {
+    use crate::desktop_entry::{Status, applications_folder, status};
+    let root = std::env::temp_dir().join(format!("entwine-ops-menu-{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(applications_folder());
+    let mut state = library(&[("Tool", &["1.0", "2.0"]), ("Old", &["1.0"])]);
+    state.defaults.library_location = root.join("library");
+    for app in &mut state.apps {
+        app.kind = crate::state::AppType::Program;
+        for v in &app.versions {
+            let core = root.join("library").join(&app.name).join("versions").join(&v.version_name).join("core");
+            std::fs::create_dir_all(&core).unwrap();
+            std::fs::write(core.join(&v.file_name), "#!/bin/sh\n").unwrap();
+        }
+    }
+    let entwines = applications_folder().join("entwine-Tool.desktop");
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_default();
+
+    // Off (as for apps added before): nothing.
+    assert!(!crate::desktop_entry::sync(&state).changed);
+    assert_eq!(status(&state, state.app("Tool").unwrap()), Status::None);
+
+    // On: Entwine's entry runs the active version.
+    let done = set(&mut state, Some("Tool"), Setting::DesktopEntry(true)).unwrap();
+    assert!(done.problems.is_empty(), "{:?}", done.problems);
+    assert!(read(&entwines).contains("/Tool/versions/2.0/core/Tool-2.0.AppImage"), "{}", read(&entwines));
+    assert!(read(&entwines).contains("X-Entwine-App=Tool"));
+    pin(&mut state, "Tool", Some("1.0")).unwrap();
+    assert!(read(&entwines).contains("/versions/1.0/core/"), "pinned: it follows");
+    set(&mut state, Some("Tool"), Setting::Terminal(true)).unwrap();
+    assert!(read(&entwines).contains("Terminal=true") && read(&entwines).contains("Press Enter to close"));
+    set(&mut state, Some("Tool"), Setting::Keywords(crate::state::parse_keywords("build, make;make  compile"))).unwrap();
+    assert!(read(&entwines).contains("\nKeywords=build;make;compile;\n"), "{}", read(&entwines));
+
+    // Renamed: the entry goes with it (its name, and where it runs from).
+    rename_app(&mut state, "Tool", "Kit").unwrap();
+    let renamed = applications_folder().join("entwine-Kit.desktop");
+    assert!(!entwines.exists() && read(&renamed).contains("/library/Kit/versions/1.0/"), "{}", read(&renamed));
+    assert!(read(&renamed).contains("\nKeywords=build;make;compile;Tool;\n"), "still found by its old name");
+
+    // The app makes its own entry: Entwine's goes, and the app's is kept
+    // pointing at the active version, marked as changed.
+    let theirs = applications_folder().join("kit.desktop");
+    let old_file = root.join("library/Kit/versions/2.0/core/Tool-2.0.AppImage");
+    std::fs::write(&theirs, format!("[Desktop Entry]\nType=Application\nName=Kit\nExec=\"{}\" %F\n", old_file.display())).unwrap();
+    assert!(crate::desktop_entry::sync(&state).changed);
+    assert!(!renamed.exists(), "never two entries");
+    assert!(read(&theirs).contains("/Kit/versions/1.0/core/Tool-1.0.AppImage\" %F"), "{}", read(&theirs));
+    assert!(read(&theirs).contains(&format!("X-Entwine-Changed-Exec=\"{}\" %F", old_file.display())));
+    assert!(matches!(status(&state, state.app("Kit").unwrap()), Status::Apps { changed: true, .. }));
+
+    // Turned off: an entry the app made stays.
+    set(&mut state, Some("Kit"), Setting::DesktopEntry(false)).unwrap();
+    assert!(theirs.exists());
+
+    // Someone else's entries are never touched.
+    let other = applications_folder().join("other.desktop");
+    std::fs::write(&other, "[Desktop Entry]\nType=Application\nName=Other\nExec=/opt/other\n").unwrap();
+    set(&mut state, Some("Old"), Setting::DesktopEntry(true)).unwrap();
+    assert_eq!(read(&other), "[Desktop Entry]\nType=Application\nName=Other\nExec=/opt/other\n");
+    assert!(applications_folder().join("entwine-Old.desktop").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(applications_folder()).unwrap();
+}

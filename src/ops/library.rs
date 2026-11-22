@@ -6,11 +6,12 @@ use super::*;
 /// Remove an app from the library, and move its folder (all its versions,
 /// and its data) to the Trash.
 pub fn remove_app(state: &mut State, name: &str) -> Result<Done, String> {
-    if state.app(name).is_none() {
-        return Err(not_in_library(name));
-    }
+    let app = state.app(name).ok_or_else(|| not_in_library(name))?;
+    // Its own desktop entries that Entwine changed go too (Entwine's go once it's saved).
+    let problems = crate::desktop_entry::removing(state, app);
     let folder = state.remove_app(name).ok_or("Its folder name isn't safe to remove")?;
     let mut done = Done::new(format!("Removed “{name}”"));
+    done.problems = problems;
     done.trash(&folder);
     Ok(done.saved(state))
 }
@@ -50,11 +51,16 @@ pub fn rename_app(state: &mut State, name: &str, new_name: &str) -> Result<(Stri
     if state.app(name).is_none() {
         return Err(not_in_library(name));
     }
+    let from = state.app_folder(name);
     let new = state.rename_app(name, new_name)?;
     if new == name {
         return Ok((new, Done::new(format!("“{name}” already has that name"))));
     }
-    let done = Done::new(format!("Renamed “{name}” to “{new}”"));
+    let mut done = Done::new(format!("Renamed “{name}” to “{new}”"));
+    // Its own desktop entries go on starting it, from its folder's new name.
+    if let (Some(from), Some(to)) = (from, state.app_folder(&new)) {
+        done.problems = crate::desktop_entry::moved(&from, &to);
+    }
     Ok((new, done.saved(state)))
 }
 
@@ -141,6 +147,7 @@ pub fn rescan(state: &mut State, installing: bool) -> Scanned {
     let report = scan::reconcile(state, &disk);
     for (old, new) in &report.renamed {
         scanned.notes.push(format!("“{old}” was renamed to “{new}” in the library folder; the library follows it"));
+        scanned.notes.extend(crate::desktop_entry::moved(&root.join(old), &root.join(new)));
     }
     if !report.renamed.is_empty()
         && let Some(problem) = state.save_problem()
@@ -152,6 +159,8 @@ pub fn rescan(state: &mut State, installing: bool) -> Scanned {
     scanned.missing = report.missing;
     scanned.missing.retain(|(app, _)| !elsewhere.iter().any(|(name, location, _)| name == app && !location.is_dir()));
     scanned.unknown = report.unknown;
+    // And the desktop entries with the library.
+    scanned.notes.extend(crate::desktop_entry::sync(state).problems);
     scanned
 }
 

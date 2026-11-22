@@ -88,6 +88,15 @@ pub(super) fn show(state: &State, name: Option<&str>) -> String {
         format!("source:           {}", app.source_url.as_deref().unwrap_or("none")),
         format!("pattern:          {}", app.asset_pattern.as_deref().unwrap_or("none")),
         format!("homepage:         {}", app.homepage_url.as_deref().unwrap_or("none")),
+        format!("desktop-entry:    {}", match crate::desktop_entry::status(state, app) {
+            crate::desktop_entry::Status::Apps { file, changed: false } => format!("its own entry ({file})"),
+            crate::desktop_entry::Status::Apps { file, changed: true } => format!("its own entry ({file}), with paths kept right by Entwine"),
+            crate::desktop_entry::Status::Entwines(file) => format!("yes ({file})"),
+            crate::desktop_entry::Status::None if app.desktop_entry => "yes (not made yet)".into(),
+            crate::desktop_entry::Status::None => "no".into(),
+        }),
+        format!("terminal:         {}", if app.open_in_terminal { "yes" } else { "no" }),
+        format!("keywords:         {}", if app.keywords.is_empty() { "none".into() } else { app.keywords.join(", ") }),
     ]);
     if let Some(app_id) = &app.app_id {
         lines.push(format!("App ID:           {app_id}"));

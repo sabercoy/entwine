@@ -185,6 +185,7 @@ pub(super) async fn scheduled_update(store: &ops::Store, out: &Out) -> glib::Exi
             Err(why) => out.err(&why),
         }
     }
+    let _ = crate::desktop_entry::sync(&store.state.borrow());
     let mut names = Vec::new();
     {
         let state = store.state.borrow();

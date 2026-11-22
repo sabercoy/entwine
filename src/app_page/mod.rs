@@ -278,8 +278,11 @@ fn icon_editor(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn Fn()>) -> gt
     let editor = IconEditor::new(&icon, files::find_icon(&app_folder).is_some());
     // An icon from the app's `iconUrl` is no longer fetched again from
     // there, once the user has chosen another or gone back to its own.
+    // (And its desktop entry shows the new icon.)
     let forget_url = glib::clone!(#[strong] ctx, #[to_owned(rename_to = name)] app.name, move || {
-        if let Some(problem) = ops::forget_icon_url(&mut ctx.store.state.borrow_mut(), &name) {
+        let mut state = ctx.store.state.borrow_mut();
+        let problems = ops::forget_icon_url(&mut state, &name).into_iter().chain(crate::desktop_entry::sync(&state).problems);
+        for problem in problems {
             ctx.toast(&problem);
         }
     });
@@ -443,7 +446,66 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
     ));
     group.add(&launch_options);
     group.set_description(Some(widgets::RUN_IN_AND_LAUNCH_OPTIONS));
+    for row in app_menu_rows(ctx, app, toolbar) {
+        group.add(&row);
+    }
     group
+}
+
+/// "Show in app launcher" (see `desktop_entry`), and for one that's on, "Open in a
+/// terminal". An app with an entry of its own has that, and the switch
+/// says so, with no way to change it from here (it's not Entwine's).
+fn app_menu_rows(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> Vec<adw::PreferencesRow> {
+    use crate::desktop_entry::Status;
+    let status = crate::desktop_entry::status(&ctx.store.state.borrow(), app);
+    let theirs = matches!(status, Status::Apps { .. });
+    let show = adw::SwitchRow::builder()
+        .title("Show in app launcher")
+        .subtitle(match &status {
+            Status::Apps { file, .. } => format!("It made its own desktop entry file ({file}), so Entwine doesn't create one"),
+            Status::Entwines(file) => format!("Entwine created its desktop entry file: {file}"),
+            Status::None => "Creates a desktop entry file in ~/.local/share/applications".into(),
+        })
+        .active(app.desktop_entry || theirs)
+        .sensitive(!theirs)
+        .build();
+    let terminal = adw::SwitchRow::builder()
+        .title("Open in a terminal")
+        .subtitle("Its desktop entry file runs it in a terminal, kept open once it ends: for a program without a window")
+        .active(app.open_in_terminal)
+        .visible(app.desktop_entry && !theirs)
+        .build();
+    let set = |setting: fn(bool) -> ops::Setting| {
+        glib::clone!(#[strong] ctx, #[to_owned(rename_to = name)] app.name, #[weak] toolbar, move |row: &adw::SwitchRow| {
+            let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), setting(row.is_active()));
+            ctx.report(result);
+            // To show what the entry is now.
+            rebuild_later(&ctx, &name, &toolbar);
+        })
+    };
+    show.connect_active_notify(set(ops::Setting::DesktopEntry));
+    terminal.connect_active_notify(set(ops::Setting::Terminal));
+
+    // Saved with the ✓ button (or Enter), like the name.
+    let keywords = adw::EntryRow::builder()
+        .title("Search keywords, separated by commas, semicolons or spaces")
+        .text(app.keywords.join(", "))
+        .show_apply_button(true)
+        .visible(app.desktop_entry || theirs)
+        .sensitive(!theirs)
+        .tooltip_text(match theirs {
+            true => "It made its own desktop entry file, which Entwine leaves as it is",
+            false => "Words it's found by in the app launcher, besides its name",
+        })
+        .build();
+    keywords.connect_apply(glib::clone!(#[strong] ctx, #[to_owned(rename_to = name)] app.name, #[weak] toolbar, move |row| {
+        let words = crate::state::parse_keywords(&row.text());
+        let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), ops::Setting::Keywords(words));
+        ctx.report(result);
+        // Shown as they were saved (one of each, separated by commas).
+        rebuild_later(&ctx, &name, &toolbar);
+    }));
+    vec![show.upcast(), terminal.upcast(), keywords.upcast()]
 }
 
 /// Where the app's folder is: in the library folder, or a folder of its
@@ -590,10 +652,19 @@ fn remove_group(ctx: &Ctx, name: &str) -> adw::PreferencesGroup {
 }
 
 fn confirm_remove(ctx: &Ctx, name: &str) {
-    let dialog = adw::AlertDialog::new(
-        Some(&format!("Remove “{name}”?")),
-        Some("All of its versions, and its data folder, will be moved to the Trash."),
-    );
+    use crate::desktop_entry::Status;
+    let mut body = "All of its versions, and its data folder, will be moved to the Trash.".to_string();
+    let state = ctx.store.state.borrow();
+    match state.app(name).map(|app| crate::desktop_entry::status(&state, app)) {
+        Some(Status::Apps { file, changed: true }) => body += &format!(" So will its desktop entry file, {file}."),
+        Some(Status::Apps { file, changed: false }) => {
+            body += &format!(" Its desktop entry file, {file}, stays: it made it itself, so Entwine leaves it to you.")
+        }
+        Some(Status::Entwines(_)) => body += " Its desktop entry file will be removed.",
+        _ => {}
+    }
+    drop(state);
+    let dialog = adw::AlertDialog::new(Some(&format!("Remove “{name}”?")), Some(&body));
     dialog.add_responses(&[("cancel", "_Cancel"), ("remove", "_Remove")]);
     dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
     dialog.set_default_response(Some("cancel"));

@@ -323,6 +323,7 @@ fn restore_icons(ctx: &Ctx) {
                 ctx.toast(result.as_ref().unwrap_or_else(|why| why));
             }
             if results.iter().any(Result::is_ok) {
+                let _ = crate::desktop_entry::sync(&ctx.store.state.borrow());
                 ctx.library.refresh(&ctx);
                 crate::app_page::refresh_open(&ctx, None);
             }

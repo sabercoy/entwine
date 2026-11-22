@@ -192,6 +192,9 @@ async fn move_one(
         if let Some(problem) = state.save_problem() {
             done.problems.push(problem);
         }
+        // Its desktop entries go on starting it, from where it is now.
+        done.problems.extend(crate::desktop_entry::moved(&from, &to.join(name)));
+        done.problems.extend(crate::desktop_entry::sync(&state).problems);
     };
     // Nothing on disk (its files were deleted by hand, say): just where to look.
     if !from.exists() {

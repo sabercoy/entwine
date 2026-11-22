@@ -155,6 +155,8 @@ pub struct Details {
     pub run_in: Option<RunIn>,
     /// Its launch options (see `launch`); `None` like `overrides`.
     pub launch_options: Option<String>,
+    /// Search keywords, for a new app (see `App::keywords`).
+    pub keywords: Vec<String>,
 }
 
 impl Details {
@@ -177,8 +179,28 @@ impl Details {
             overrides: None,
             run_in: None,
             launch_options: None,
+            keywords: Vec::new(),
         }
     }
+}
+
+/// Search keywords as typed: words separated by commas, semicolons or
+/// spaces, without repeats.
+pub fn parse_keywords(text: &str) -> Vec<String> {
+    merge_keywords([text.split([',', ';']).flat_map(str::split_whitespace).map(String::from).collect()])
+}
+
+/// Lists of search keywords as one, in order, without repeats (whatever
+/// their case) or empty ones.
+pub fn merge_keywords(lists: impl IntoIterator<Item = Vec<String>>) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::new();
+    for word in lists.into_iter().flatten() {
+        let word = word.trim().to_string();
+        if !word.is_empty() && !merged.iter().any(|seen| seen.to_lowercase() == word.to_lowercase()) {
+            merged.push(word);
+        }
+    }
+    merged
 }
 
 /// Check a name typed for an app's or a version's folder. Returns it
@@ -592,6 +614,8 @@ impl State {
         }
         if let Some(app) = self.app_mut(old) {
             app.name = new.clone();
+            // Still found in the app launcher by the name it had.
+            app.keywords = merge_keywords([app.keywords.clone(), vec![old.to_string()]]);
         }
         Ok(new)
     }
@@ -730,6 +754,9 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         overrides: details.overrides.clone().unwrap_or_default(),
         last_checked: None,
         retry_update: false,
+        desktop_entry: kind == AppType::AppImage,
+        keywords: details.keywords.clone(),
+        open_in_terminal: false,
         run_in: details.run_in.unwrap_or_default(),
         launch_options: details.launch_options.clone().unwrap_or_default(),
     })
