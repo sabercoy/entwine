@@ -201,8 +201,8 @@ An app's options (entwine set APP SETTING VALUE):
   homepage         a link (none for none)
   desktop-entry    yes or no: whether Entwine makes it a desktop entry file, for
                    the desktop's app launcher (one it made itself is left to it)
-  terminal         yes or no: whether its desktop entry opens a terminal to run
-                   it in
+  terminal         yes or no: whether it's run in a terminal, kept open once it
+                   ends (by entwine launch, Launch, and its desktop entry)
   keywords         words it's found by in the app launcher, besides its name,
                    separated by commas, semicolons or spaces, e.g.
                    \"photo, editor\" (none for none)";

@@ -398,7 +398,7 @@ pub struct App {
     /// the app launcher (see `desktop_entry`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<String>,
-    /// Its desktop entry opens a terminal to run it in (for a program with no
+    /// It's run in a terminal, by Launch and by its desktop entry (for a program with no
     /// window of its own), kept open once it ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub open_in_terminal: bool,

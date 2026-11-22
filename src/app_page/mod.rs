@@ -452,8 +452,8 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
     group
 }
 
-/// "Show in app launcher" (see `desktop_entry`), and for one that's on, "Open in a
-/// terminal". An app with an entry of its own has that, and the switch
+/// "Show in app launcher" (see `desktop_entry`), "Open in a terminal", and
+/// its search keywords (for an app that's shown). An app with an entry of its own has that, and the switch
 /// says so, with no way to change it from here (it's not Entwine's).
 fn app_menu_rows(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> Vec<adw::PreferencesRow> {
     use crate::desktop_entry::Status;
@@ -471,9 +471,8 @@ fn app_menu_rows(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> Vec<adw::P
         .build();
     let terminal = adw::SwitchRow::builder()
         .title("Open in a terminal")
-        .subtitle("Its desktop entry file runs it in a terminal, kept open once it ends: for a program without a window")
+        .subtitle("Launch, and its desktop entry, run it in a terminal kept open once it ends: for a program without a window")
         .active(app.open_in_terminal)
-        .visible(app.desktop_entry && !theirs)
         .build();
     let set = |setting: fn(bool) -> ops::Setting| {
         glib::clone!(#[strong] ctx, #[to_owned(rename_to = name)] app.name, #[weak] toolbar, move |row: &adw::SwitchRow| {

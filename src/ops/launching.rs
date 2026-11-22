@@ -27,12 +27,25 @@ pub fn launch_command(state: &State, app: &crate::state::App, args: &[String]) -
 /// error, or crashes, straight away (an AppImage that needs FUSE, or a
 /// mistake in its launch options, say): if Entwine is still running then.
 pub fn launch(store: &Store, name: &str, args: &[String], quit_early: impl Fn(String) + 'static) -> Result<Done, String> {
-    let (command, folder) = {
+    let (command, folder, terminal) = {
         let state = store.state.borrow();
-        launch_command(&state, state.app(name).ok_or_else(|| not_in_library(name))?, args)?
+        let app = state.app(name).ok_or_else(|| not_in_library(name))?;
+        let (command, folder) = launch_command(&state, app, args)?;
+        // (`launch_command` has checked these are there.)
+        let terminal = match app.open_in_terminal {
+            true => Some(crate::desktop_entry::in_terminal(app, &state.version_file(name, app.active().ok_or("It has no versions")?).ok_or("Its folder name isn't safe to use")?, args, &folder)?),
+            false => None,
+        };
+        (command, folder, terminal)
     };
     // The data folder is only made when it's first needed.
     std::fs::create_dir_all(&folder).map_err(|e| format!("Couldn't make {}: {e}", folder.display()))?;
+    // In a terminal of its own, as its desktop entry starts it. (Not
+    // followed once it's started: that's the terminal's.)
+    if let Some(terminal) = terminal {
+        terminal.launch(&[], gio::AppLaunchContext::NONE).map_err(|e| format!("Couldn't launch “{name}” in a terminal: {}", e.message()))?;
+        return Ok(Done::new(format!("Launching “{name}” in a terminal…")));
+    }
     let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::NONE);
     launcher.set_cwd(&folder);
     let command: Vec<&std::ffi::OsStr> = command.iter().map(|arg| arg.as_os_str()).collect();

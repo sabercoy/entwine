@@ -21,7 +21,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gtk::glib;
+use gtk::{gdk_pixbuf, glib};
 
 use crate::files;
 use crate::launch::PLACEHOLDER;
@@ -338,7 +338,7 @@ fn build(state: &State, app: &App) -> Result<Option<String>, String> {
     file.set_string(GROUP, "Type", "Application");
     file.set_string(GROUP, "Name", &app.name);
     file.set_string(GROUP, "Exec", &exec(app, &program, &[], field.as_deref()));
-    let icon = files::find_icon(&app_folder).or_else(|| files::find_version_icon(&version_folder));
+    let icon = files::find_icon(&app_folder).or_else(|| files::find_version_icon(&version_folder)).map(|icon| launcher_icon(&app_folder, icon));
     file.set_string(GROUP, "Icon", &icon.map_or_else(|| kind_icon(app).to_string(), |path| path.display().to_string()));
     file.set_boolean(GROUP, "Terminal", app.open_in_terminal);
     let run_in = match app.run_in {
@@ -383,6 +383,37 @@ fn build(state: &State, app: &App) -> Result<Option<String>, String> {
     Ok(Some(file.to_data().to_string()))
 }
 
+/// The icon for an app's desktop entry: `icon` itself if it's square.
+/// Launchers squeeze an icon into a square, so for one that isn't (a wide
+/// logo, say) it's a square copy, with it centered in transparent space,
+/// kept in the app's `assets` folder as `launcher-icon.png`. `icon` itself
+/// if that can't be made.
+fn launcher_icon(app_folder: &Path, icon: PathBuf) -> PathBuf {
+    let square = app_folder.join(ASSETS).join("launcher-icon.png");
+    let Some((_, width, height)) = gdk_pixbuf::Pixbuf::file_info(&icon) else { return icon };
+    if width == height || width <= 0 || height <= 0 {
+        let _ = std::fs::remove_file(&square);
+        return icon;
+    }
+    let size = crate::state::ICON_PIXELS as i32;
+    let made = (|| -> Option<Vec<u8>> {
+        let image = gdk_pixbuf::Pixbuf::from_file_at_scale(&icon, size, size, true).ok()?;
+        let canvas = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, size, size)?;
+        canvas.fill(0);
+        let (w, h) = (image.width().min(size), image.height().min(size));
+        image.copy_area(0, 0, w, h, &canvas, (size - w) / 2, (size - h) / 2);
+        canvas.save_to_bufferv("png", &[]).ok()
+    })();
+    let Some(bytes) = made else { return icon };
+    // Rewritten only when it's changed: it's made again at every sync.
+    if std::fs::read(&square).ok().as_deref() != Some(bytes.as_slice())
+        && std::fs::create_dir_all(app_folder.join(ASSETS)).and_then(|()| std::fs::write(&square, &bytes)).is_err()
+    {
+        return icon;
+    }
+    square
+}
+
 /// The theme's icon for an app's kind, for an app with no icon of its own.
 fn kind_icon(app: &App) -> &'static str {
     match app.kind {
@@ -403,6 +434,20 @@ fn packaged(version_folder: &Path, program: &Path) -> Option<String> {
         let _ = std::fs::write(&kept, &text);
     }
     Some(text)
+}
+
+/// How the desktop would start an app whose desktop entry runs it in a
+/// terminal (see `App::open_in_terminal`), with `args` after its program:
+/// for Entwine's own Launch, so it opens in a terminal the same way, the
+/// one the desktop picks. `folder`: where it runs (see `RunIn`).
+pub fn in_terminal(app: &App, program: &Path, args: &[String], folder: &Path) -> Result<gio_unix::DesktopAppInfo, String> {
+    let file = glib::KeyFile::new();
+    file.set_string(GROUP, "Type", "Application");
+    file.set_string(GROUP, "Name", &app.name);
+    file.set_string(GROUP, "Exec", &exec(app, program, args, None));
+    file.set_boolean(GROUP, "Terminal", true);
+    file.set_string(GROUP, "Path", &folder.display().to_string());
+    gio_unix::DesktopAppInfo::from_keyfile(&file).ok_or_else(|| format!("Couldn't start “{}” in a terminal", app.name))
 }
 
 /// `%f`, `%F`, `%u` or `%U`: where a launcher puts the files or links an
@@ -629,6 +674,30 @@ Exec=/home/sam/Entwine/PhotoCraft/versions/0.24.0/core/photocraft.AppImage --new
 
         // Paths elsewhere are never touched.
         assert_eq!(edit_exec_paths("[Desktop Entry]\nExec=/opt/other/app\n", folder, |_| Some("/x".into())), None);
+    }
+
+    #[test]
+    fn launchers_get_a_square_icon() {
+        let folder = std::env::temp_dir().join(format!("entwine-launcher-icon-{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+        // The icon is a version's: the app's own `assets` folder isn't there yet.
+        std::fs::create_dir_all(folder.join("versions/1.0").join(ASSETS)).unwrap();
+        let wide = folder.join("versions/1.0").join(ASSETS).join("icon.svg");
+        std::fs::write(&wide, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 752 200"><rect width="752" height="200" fill="red"/></svg>"#).unwrap();
+        let square = launcher_icon(&folder, wide.clone());
+        assert_eq!(square, folder.join(ASSETS).join("launcher-icon.png"));
+        let size = crate::state::ICON_PIXELS as i32;
+        let image = gdk_pixbuf::Pixbuf::from_file(&square).unwrap();
+        assert_eq!((image.width(), image.height()), (size, size));
+        // Centered: clear above and below, the logo across the middle.
+        let pixel = |x: i32, y: i32| image.read_pixel_bytes()[(y * image.rowstride() + x * 4) as usize..][..4].to_vec();
+        assert_eq!(pixel(size / 2, 2)[3], 0, "transparent above");
+        assert_eq!(pixel(size / 2, size / 2), [255, 0, 0, 255]);
+
+        // A square one is used as it is (and the copy goes).
+        std::fs::write(&wide, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#).unwrap();
+        assert_eq!(launcher_icon(&folder, wide.clone()), wide);
+        assert!(!square.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
