@@ -9,15 +9,15 @@ use crate::update_log::{self, Origin};
 /// in, which a file it names is in (this process may be elsewhere).
 pub(super) async fn carry_out(store: &ops::Store, command: Command, out: &Out, cwd: Option<PathBuf>) -> glib::ExitCode {
     match command {
-        Command::Add { path, to, name, version, program, places, source, pattern, move_, copy } => {
-            let path = cwd.map_or_else(|| path.clone(), |cwd| cwd.join(&path));
+        Command::Add { paths, to, name, version, program, source, pattern, move_, copy } => {
+            let paths: Vec<PathBuf> = paths.into_iter().map(|path| cwd.as_ref().map_or_else(|| path.clone(), |cwd| cwd.join(&path))).collect();
             let action = match (move_, copy) {
                 (true, _) => Some(AddAction::Move),
                 (_, true) => Some(AddAction::Copy),
                 _ => None,
             };
-            let choices = ops::AddChoices { program, name, version, source_url: source, asset_pattern: pattern, places, action, ..Default::default() };
-            out.done(add(store, &path, to, choices, out).await)
+            let choices = ops::AddChoices { program, name, version, source_url: source, asset_pattern: pattern, action, ..Default::default() };
+            out.done(add(store, &paths, to, choices, out).await)
         }
         Command::Check { apps } => check(store, &apps, out).await,
         Command::Move { app, folder, library, anyway } => {
@@ -42,11 +42,11 @@ pub(super) async fn carry_out(store: &ops::Store, command: Command, out: &Out, c
     }
 }
 
-pub(super) async fn add(store: &ops::Store, path: &std::path::Path, to: Option<String>, mut choices: ops::AddChoices, out: &Out) -> Result<ops::Done, String> {
+pub(super) async fn add(store: &ops::Store, paths: &[PathBuf], to: Option<String>, mut choices: ops::AddChoices, out: &Out) -> Result<ops::Done, String> {
     if let Some(app) = to {
         choices.target = Target::VersionOf(find_app(&store.state.borrow(), &app)?);
     }
-    let ops::AddPlan { addition, info, plan, items, action } = ops::plan_add(&store.state.borrow(), path, choices)?;
+    let ops::AddPlan { addition, info, plan, items, action } = ops::plan_add(&store.state.borrow(), paths, choices)?;
     let ops::Installed { outcome, done, .. } = ops::install(store, &info, plan, &items, action, out.progress(String::new())).await?;
     if action == AddAction::Move {
         addition.tidy_up();

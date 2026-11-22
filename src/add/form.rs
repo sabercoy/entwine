@@ -14,7 +14,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use super::addition::{Addition, Place};
+use super::addition::Addition;
 use crate::files::Item;
 use crate::inspect::{Inspection, Kind};
 use crate::releases::github_repo;
@@ -42,6 +42,9 @@ struct Job {
     location: RefCell<Option<OwnLocation>>,
     /// The recipe it was downloaded for (see `recipe`).
     recipe: Option<Rc<Recipe>>,
+    /// The name and version suggested for the program chosen: they follow
+    /// another program chosen, unless they've been changed.
+    suggested: RefCell<(String, String)>,
 }
 
 /// A folder chosen to keep a new app in, and whether programs can run from
@@ -84,7 +87,7 @@ pub struct Chosen {
 #[derive(Clone, glib::Downgrade)]
 pub struct Form {
     dialog: adw::Dialog,
-    /// Which of a folder's programs it is (hidden if there's only one).
+    /// Which of the programs it is (hidden if there's only one).
     program: adw::ComboRow,
     name: adw::EntryRow,
     version: adw::EntryRow,
@@ -106,8 +109,9 @@ pub struct Form {
     /// The number for a Custom version limit.
     keep: adw::SpinRow,
     action: adw::ComboRow,
-    /// A row for each of the addition's extras, in order, choosing its `Place`.
-    extras: gtk::ListBox,
+    /// A row for each of the addition's entries, in order: what goes into
+    /// the version with the program.
+    files: gtk::ListBox,
     /// What adding will do, or why it can't.
     outcome: gtk::Label,
     add: adw::PreferencesRow,
@@ -131,7 +135,14 @@ pub fn show(
     if let Some(recipe) = &recipe {
         recipe.apply(&mut details);
     }
-    let job = Rc::new(Job { addition: addition.clone(), info: RefCell::new(info.clone()), target, location: RefCell::new(None), recipe });
+    let job = Rc::new(Job {
+        addition: addition.clone(),
+        info: RefCell::new(info.clone()),
+        target,
+        location: RefCell::new(None),
+        recipe,
+        suggested: RefCell::new((details.name.clone(), details.version.clone())),
+    });
     let own = details.overrides.clone().unwrap_or_default();
     let entry = |title: &str, text: Option<&str>| {
         adw::EntryRow::builder().title(title).text(text.unwrap_or_default()).build()
@@ -198,7 +209,7 @@ pub fn show(
             ACTIONS.iter().position(|a| *a == state.add_action).unwrap_or(0),
             |_| true,
         ),
-        extras: gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build(),
+        files: gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build(),
         outcome: gtk::Label::builder().wrap(true).xalign(0.0).margin_start(12).margin_end(12).build(),
         add: widgets::button_row("Add to Library", None),
     };
@@ -230,7 +241,7 @@ pub fn show(
             format!("Programs and scripts don't carry details about themselves, so these are guessed from {guessed_from}.")
         })
         .build();
-    // Only a folder with more than one program has a choice.
+    // Only with more than one program is there a choice.
     form.program.set_visible(addition.programs.len() > 1);
     app.add(&form.program);
     // A new version goes into its app, whatever its name.
@@ -248,7 +259,7 @@ pub fn show(
     app.add(&form.keywords);
     page.add(&app);
 
-    page.add(&extras_group(&form, &addition));
+    page.add(&files_group(&form, &addition));
 
     let updates = adw::PreferencesGroup::builder()
         .title("Updates")
@@ -293,12 +304,6 @@ pub fn show(
     toolbar.set_content(Some(&page));
     form.dialog.set_child(Some(&toolbar));
 
-    // A new app with its files coming along into its data folder will look
-    // for them in the folder it's started in.
-    if job.target == Target::NewApp && form.places().contains(&Place::Data) {
-        form.run_in_data();
-    }
-
     // Re-plan on every change.
     let refresh = || glib::clone!(#[weak] form, #[strong] ctx, #[strong] job, move || form.refresh(&ctx, &job));
     for row in form.entries() {
@@ -313,18 +318,6 @@ pub fn show(
     }
     let changed = refresh();
     form.keep.connect_value_notify(move |_| changed());
-    for row in form.extra_rows() {
-        let refresh = refresh();
-        row.connect_selected_notify(glib::clone!(
-            #[weak] form,
-            move |row| {
-                if Place::ALL.get(row.selected() as usize) == Some(&Place::Data) {
-                    form.run_in_data();
-                }
-                refresh();
-            }
-        ));
-    }
     form.choose_location.connect_clicked(glib::clone!(
         #[weak] form,
         #[strong] ctx,
@@ -367,6 +360,14 @@ pub fn show(
             let Some(program) = job.addition.programs.get(row.selected() as usize) else { return };
             match job.addition.program(program) {
                 Ok(info) => {
+                    let details = ctx.store.state.borrow().details(&info, &job.target);
+                    let (name, version) = job.suggested.replace((details.name.clone(), details.version.clone()));
+                    if form.name.text() == name {
+                        form.name.set_text(&details.name);
+                    }
+                    if form.version.text() == version {
+                        form.version.set_text(&details.version);
+                    }
                     job.info.replace(Rc::new(info));
                 }
                 Err(e) => ctx.toast(&format!("Couldn't read {program}: {e}")),
@@ -384,7 +385,7 @@ pub fn show(
         #[strong] added,
         move || {
             let (Some(plan), _, true) = form.evaluate(&ctx, &job) else { return };
-            let items = job.addition.items(&job.program(), &form.places(), &plan.core_folder(), &plan.data_folder());
+            let items = job.addition.items(&plan.core_folder());
             added.set(true);
             let icon = chosen_icon.borrow().clone();
             let icon_url = job.recipe.as_ref().and_then(|recipe| recipe.icon_url.clone()).filter(|_| recipe_icon.get());
@@ -403,29 +404,26 @@ pub fn show(
     form.name.grab_focus();
 }
 
-/// "Next to It" (for a file) or "In the Folder": a row for each extra,
-/// choosing whether it stays, comes with the version, or goes into the
-/// app's data folder. Hidden if there's nothing.
-fn extras_group(form: &Form, addition: &Addition) -> adw::PreferencesGroup {
-    let shared = "“This version” is for files it comes with: each version has its own. “App data” is for files it \
-                  makes or keeps: shared by every version, and kept through updates.";
-    let (title, description) = if addition.folder {
-        ("In the Folder", format!("What's in {} along with the program. {shared}", addition.name()))
+/// "In the Folder" (for a folder) or "Files": everything going into the
+/// version, the program among it. Hidden if the program is all there is.
+fn files_group(form: &Form, addition: &Addition) -> adw::PreferencesGroup {
+    let (title, mut description) = if addition.folder {
+        ("In the Folder", format!("Everything in {} goes into the version, as it is: each version has its own.", addition.name()))
     } else {
-        let folder = addition.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        ("Next to It", format!("Other things in {folder}. Bring along anything that belongs with it. {shared}"))
+        ("Files", "The program, and everything added with it, go into the version together: each version has its own.".to_string())
     };
-    let group = adw::PreferencesGroup::builder().title(title).description(description).build();
-    for extra in &addition.extras {
-        let labels = Place::ALL.map(Place::label);
-        let selected = Place::ALL.iter().position(|p| *p == extra.suggested).unwrap_or(0);
-        let row = combo_row(&extra.name, &labels, selected, |_| true);
-        row.set_use_markup(false); // names may contain "&" or "<"
-        row.set_subtitle(if extra.folder { "Folder" } else { "File" });
-        form.extras.append(&row);
+    if addition.appimages > 1 {
+        description += " Several of them are AppImages, each usually an app of its own: to add them as separate apps, \
+                         add them one at a time.";
     }
-    group.add(&form.extras);
-    group.set_visible(!addition.extras.is_empty());
+    let group = adw::PreferencesGroup::builder().title(title).description(description).build();
+    for entry in &addition.entries {
+        let row = adw::ActionRow::builder().title(&entry.name).use_markup(false).build(); // names may contain "&" or "<"
+        row.add_prefix(&gtk::Image::from_icon_name(if entry.folder { "folder-symbolic" } else { "text-x-generic-symbolic" }));
+        form.files.append(&row);
+    }
+    group.add(&form.files);
+    group.set_visible(addition.entries.len() > 1);
     group
 }
 
@@ -434,21 +432,8 @@ impl Form {
         [&self.name, &self.version, &self.app_id, &self.homepage, &self.keywords, &self.source, &self.pattern, &self.launch]
     }
 
-    fn extra_rows(&self) -> Vec<adw::ComboRow> {
-        (0..).map_while(|i| self.extras.row_at_index(i)).filter_map(|row| row.downcast::<adw::ComboRow>().ok()).collect()
-    }
-
-    /// The place chosen for each extra, in order.
-    fn places(&self) -> Vec<Place> {
-        self.extra_rows().iter().map(|row| Place::ALL.get(row.selected() as usize).copied().unwrap_or(Place::Leave)).collect()
-    }
-
-    /// Run it in its data folder, if it's set to the home folder (the
-    /// default): where files brought along into the data folder will be.
-    fn run_in_data(&self) {
-        if RunIn::ALL.get(self.run_in.selected() as usize) == Some(&RunIn::Home) {
-            self.run_in.set_selected(RunIn::ALL.iter().position(|r| *r == RunIn::Data).unwrap_or(0) as u32);
-        }
+    fn file_rows(&self) -> Vec<adw::ActionRow> {
+        (0..).map_while(|i| self.files.row_at_index(i)).filter_map(|row| row.downcast::<adw::ActionRow>().ok()).collect()
     }
 
     /// The details as typed, or what's wrong with them. Marks the fields
@@ -508,8 +493,7 @@ impl Form {
         let Some(plan) = state.plan_with(&info, &details, &job.target) else {
             return (None, "It isn't a program".into(), false);
         };
-        let places = job.addition.places(&job.program(), &self.places());
-        let (mut text, ok) = describe(&plan, self.add_action(), &places);
+        let (mut text, ok) = describe(&plan, self.add_action(), job.addition.entries.len());
         if !ok {
             return (Some(plan), text, false);
         }
@@ -533,18 +517,6 @@ impl Form {
                 .app(name)
                 .and_then(|app| state.limit_problem(app, own_limit.unwrap_or(state.defaults.version_limit)))
         {
-            return (Some(plan), problem, false);
-        }
-        // Nothing already in the app's data folder is ever replaced.
-        let clashes = job.addition.clashes(&job.program(), &self.places(), &plan.data_folder());
-        if !clashes.is_empty() {
-            let names = clashes.iter().map(|name| format!("“{name}”")).collect::<Vec<_>>().join(", ");
-            let problem = format!(
-                "The app's data folder already has {names}. Leave {} where {} is, or move what's in the data folder \
-                 out of the way first.",
-                if clashes.len() == 1 { "it" } else { "them" },
-                if clashes.len() == 1 { "it" } else { "each" },
-            );
             return (Some(plan), problem, false);
         }
         (Some(plan), text, true)
@@ -581,16 +553,12 @@ impl Form {
         } else {
             "Follows the app's other versions; change it on its page in the Library"
         });
-        // What holds the program goes with the version: no choice there.
+        // Which of them is the program, as it's chosen.
         let program = job.program();
-        for (row, extra) in self.extra_rows().iter().zip(&job.addition.extras) {
-            let holds = job.addition.holds(extra, &program);
-            row.set_sensitive(!holds);
-            if holds {
-                row.set_selected(Place::ALL.iter().position(|p| *p == Place::Version).unwrap_or(0) as u32);
-            }
-            row.set_subtitle(match (holds, extra.folder) {
-                (true, _) => "Has the program in it, so it comes with the version",
+        for (row, entry) in self.file_rows().iter().zip(&job.addition.entries) {
+            row.set_subtitle(match (job.addition.holds(entry, &program), entry.folder) {
+                (true, false) => "The program",
+                (true, true) => "Folder, with the program in it",
                 (false, true) => "Folder",
                 (false, false) => "File",
             });
@@ -771,9 +739,9 @@ fn optional(row: &adw::EntryRow) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// What adding a planned file (and its extras, going to `places`) will do,
-/// and whether it can be added at all.
-fn describe(plan: &Plan, action: AddAction, places: &[Place]) -> (String, bool) {
+/// What adding a planned program (with `files` things in all going into
+/// its version) will do, and whether it can be added at all.
+fn describe(plan: &Plan, action: AddAction, files: usize) -> (String, bool) {
     let name = &plan.entry.name;
     let version = &plan.version().version_name;
     let verb = match action {
@@ -781,14 +749,8 @@ fn describe(plan: &Plan, action: AddAction, places: &[Place]) -> (String, bool) 
         AddAction::Move => "moved",
     };
     let folder = home_relative(&plan.core_folder());
-    let count = |place| places.iter().filter(|p| **p == place).count();
-    let (to_version, to_data) = (count(Place::Version), count(Place::Data));
-    let what = if to_version > 0 || plan.version().file_name.contains('/') { "Its files" } else { "Its file" };
-    let mut destination = format!("{what} will be {verb} to {folder}.");
-    if to_data > 0 {
-        let things = if to_data == 1 { "1 thing" } else { &format!("{to_data} things") };
-        destination += &format!(" {things} will go into the app's data folder.");
-    }
+    let what = if files > 1 || plan.version().file_name.contains('/') { "Its files" } else { "Its file" };
+    let destination = format!("{what} will be {verb} to {folder}.");
     match &plan.outcome {
         Outcome::NewApp => (format!("Adds “{name}” {version} to the library as a new app. {destination}"), true),
         Outcome::Active => (

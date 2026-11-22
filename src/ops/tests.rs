@@ -115,22 +115,25 @@ fn script_and_library(name: &str) -> (PathBuf, PathBuf, State) {
 #[test]
 fn planning_an_addition() {
     let (root, script, mut state) = script_and_library("plan");
-    let plan = plan_add(&state, &script, AddChoices::default()).unwrap();
+    let storage = root.join("download/storage");
+    let plan = plan_add(&state, std::slice::from_ref(&script), AddChoices::default()).unwrap();
     assert_eq!(plan.plan.outcome, Outcome::NewApp);
-    assert_eq!(plan.items.len(), 1, "what's beside a file stays there unless asked");
+    assert_eq!(plan.items.len(), 1, "only what's given");
 
-    let choices = || AddChoices { name: Some("Tool".into()), places: vec![("storage".into(), Place::Data)], ..Default::default() };
-    let plan = plan_add(&state, &script, choices()).unwrap();
+    // What's given with it goes beside it, in the version.
+    let both = [script.clone(), storage.clone()];
+    let choices = || AddChoices { name: Some("Tool".into()), ..Default::default() };
+    let plan = plan_add(&state, &both, choices()).unwrap();
     assert_eq!(plan.plan.entry.name, "Tool");
-    assert_eq!(plan.items.len(), 2);
-    assert_eq!(plan.plan.entry.run_in, RunIn::Data, "runs where its data is");
+    let to: Vec<PathBuf> = plan.items.iter().map(|item| item.to.clone()).collect();
+    assert_eq!(to, [plan.plan.core_folder().join("tool.sh"), plan.plan.core_folder().join("storage")]);
 
-    let wrong = AddChoices { places: vec![("nope".into(), Place::Data)], ..Default::default() };
-    assert!(plan_add(&state, &script, wrong).err().unwrap().contains("there's: storage"));
-    assert!(plan_add(&state, &root.join("download/storage"), AddChoices::default()).err().unwrap().contains("no program"));
+    let wrong = AddChoices { program: Some("nope".into()), ..Default::default() };
+    assert!(plan_add(&state, &both, wrong).err().unwrap().contains("there's: tool.sh"));
+    assert!(plan_add(&state, std::slice::from_ref(&storage), AddChoices::default()).err().unwrap().contains("no program"));
 
     state.apps.push(sample("Tool", &["1.0"]));
-    assert!(plan_add(&state, &script, choices()).err().unwrap().contains("already in the library"));
+    assert!(plan_add(&state, &both, choices()).err().unwrap().contains("already in the library"));
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -138,13 +141,9 @@ fn planning_an_addition() {
 fn installing_an_addition() {
     let (root, script, state) = script_and_library("install");
     let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
-    let choices = AddChoices {
-        version: Some("1.0".into()),
-        places: vec![("storage".into(), Place::Data)],
-        action: Some(AddAction::Move),
-        ..Default::default()
-    };
-    let AddPlan { addition, info, plan, items, action } = plan_add(&store.state.borrow(), &script, choices).unwrap();
+    let choices = AddChoices { version: Some("1.0".into()), action: Some(AddAction::Move), ..Default::default() };
+    let paths = [script.clone(), root.join("download/storage")];
+    let AddPlan { addition, info, plan, items, action } = plan_add(&store.state.borrow(), &paths, choices).unwrap();
     let installing = install(&store, &info, plan, &items, action, |_| {});
     let Installed { outcome, done, .. } = glib::MainContext::new().block_on(installing).unwrap();
     addition.tidy_up();
@@ -154,8 +153,9 @@ fn installing_an_addition() {
 
     let app = root.join("library/tool");
     assert!(app.join("versions/1.0/core/tool.sh").is_file());
-    assert!(app.join("data/storage").is_dir());
+    assert!(app.join("versions/1.0/core/storage").is_dir());
     assert!(!script.exists(), "moved");
+    assert!(root.join("download").is_dir(), "only what was given");
     let state = store.state.borrow();
     assert_eq!(state.app("tool").unwrap().active().unwrap().version_name, "1.0");
     drop(state);
@@ -198,7 +198,7 @@ fn launching_needs_a_version_that_is_there() {
 fn moving_an_app_and_the_library() {
     let (root, script, state) = script_and_library("move");
     let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
-    let plan = plan_add(&store.state.borrow(), &script, AddChoices { version: Some("1.0".into()), ..Default::default() }).unwrap();
+    let plan = plan_add(&store.state.borrow(), std::slice::from_ref(&script), AddChoices { version: Some("1.0".into()), ..Default::default() }).unwrap();
     let context = glib::MainContext::new();
     context.block_on(install(&store, &plan.info, plan.plan, &plan.items, plan.action, |_| {})).unwrap();
 
@@ -270,7 +270,7 @@ fn updates_are_logged_and_a_failed_one_is_tried_again() {
     }
 
     let choices = AddChoices { version: Some("1.0".into()), ..Default::default() };
-    let AddPlan { info, plan, items, action, .. } = plan_add(&store.state.borrow(), &script, choices).unwrap();
+    let AddPlan { info, plan, items, action, .. } = plan_add(&store.state.borrow(), std::slice::from_ref(&script), choices).unwrap();
     wait(install(&store, &info, plan, &items, action, |_| {})).map(|_| ()).unwrap();
     {
         let mut state = store.state.borrow_mut();

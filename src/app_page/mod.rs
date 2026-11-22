@@ -95,9 +95,7 @@ fn take_versions(
                     reload();
                 }
             ));
-            for file in files {
-                recent::add_file(&ctx, &file, Target::VersionOf(name()), Some(on_done.clone()));
-            }
+            recent::add_files(&ctx, &files, Target::VersionOf(name()), Some(on_done));
         }
     ));
 

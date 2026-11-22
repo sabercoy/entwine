@@ -1,196 +1,176 @@
-//! What's being added to the library: a program file, or a folder with a
-//! program in it, and the files around it that can come along.
+//! What's being added to the library: what was dropped (or chosen, or
+//! named on the command line), all of it one app's version. One of the
+//! files is the program; everything else goes beside it in the version's
+//! `core` folder, so each version has its own.
 //!
-//! Programs often keep other files beside them. Some come with the program
-//! (a `lib` folder, its resources): those belong to a version, and each
-//! version has its own. Others the program makes as it runs (Qdrant's
-//! `storage` database): those belong to the app, in its `data` folder,
-//! shared by every version and kept through updates. Which is which can't
-//! be told from the outside, so the Add to Library form asks, starting
-//! from the suggestions made here.
+//! A single folder is the exception: what's in it is the version, laid out
+//! as it is, with the program somewhere inside.
 
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use gtk::glib;
-
 use crate::files::Item;
 use crate::inspect::{self, Inspection, Kind};
 
-/// Where something next to (or in) what's being added goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Place {
-    /// It stays where it is.
-    Leave,
-    /// Into the version's `core` folder: it comes with this version.
-    Version,
-    /// Into the app's data folder: the app makes or keeps it.
-    Data,
-}
-
-impl Place {
-    pub const ALL: [Place; 3] = [Place::Leave, Place::Version, Place::Data];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Place::Leave => "Leave it",
-            Place::Version => "This version",
-            Place::Data => "App data",
-        }
-    }
-}
-
-/// Something next to a program file, or in a folder being added.
+/// Something going into the version: a dropped file or folder, or (for a
+/// single dropped folder) something in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Extra {
+pub struct Entry {
+    /// Its name in the version's `core` folder.
     pub name: String,
+    pub from: PathBuf,
     pub folder: bool,
-    /// Where it goes unless the user chooses otherwise.
-    pub suggested: Place,
 }
 
 #[derive(Debug)]
 pub struct Addition {
-    /// The file or folder dropped or chosen.
-    pub path: PathBuf,
+    /// What was dropped or chosen, in that order.
+    pub paths: Vec<PathBuf>,
+    /// A single folder was dropped: what's in it is the version.
     pub folder: bool,
-    /// For a folder, the programs in it, as paths within it, likeliest
-    /// first; for a file, just its own name.
+    /// The programs, as paths within the version's `core` folder,
+    /// likeliest first.
     pub programs: Vec<String>,
-    /// What else can come along: what's in the folder, or next to the file.
-    pub extras: Vec<Extra>,
+    /// Everything that goes into the version, the program (or what holds
+    /// it) included.
+    pub entries: Vec<Entry>,
+    /// How many of the dropped files are AppImages: each usually an app of
+    /// its own, so several are likely a mistake.
+    pub appimages: usize,
 }
 
-/// Names of things a program usually makes or keeps as it runs, suggested
-/// for the app's data folder.
-const DATA_NAMES: &[&str] = &[
-    "cache", "conf", "config", "data", "database", "db", "log", "logs", "profile", "profiles", "save", "saves",
-    "settings", "snapshots", "storage", "userdata", "user_data",
-];
-
-/// Folders whose other files are no business of a program in them: the
-/// home folder, Downloads and the like hold all sorts.
-fn shared_folders() -> Vec<PathBuf> {
-    let mut folders = vec![glib::home_dir(), PathBuf::from("/"), glib::tmp_dir()];
-    let special = [
-        glib::UserDirectory::Desktop,
-        glib::UserDirectory::Documents,
-        glib::UserDirectory::Downloads,
-        glib::UserDirectory::Music,
-        glib::UserDirectory::Pictures,
-        glib::UserDirectory::PublicShare,
-        glib::UserDirectory::Templates,
-        glib::UserDirectory::Videos,
-    ];
-    folders.extend(special.into_iter().filter_map(glib::user_special_dir));
-    folders
-}
-
-/// Past this many things beside a file, its folder is taken to hold all
-/// sorts, not one program's files.
-const MAX_NEIGHBOURS: usize = 50;
 /// How deep, and through how much, to look for programs in a folder.
 const MAX_DEPTH: usize = 4;
 const MAX_LOOKED_AT: usize = 5000;
 
 impl Addition {
-    /// Look at a dropped file or folder. `Ok(None)`: there's no program in it.
-    pub fn new(path: &Path) -> io::Result<Option<Addition>> {
-        let folder = fs::metadata(path)?.is_dir();
-        let addition = if folder {
-            let programs = find_programs(path)?;
+    /// Look at what was dropped. `Err` says why it can't be added: there's
+    /// no program in it, two things have the same name, or it can't be read.
+    pub fn new(paths: &[PathBuf]) -> Result<Addition, String> {
+        let can_t_read = |path: &Path, e: io::Error| format!("Couldn't read {}: {e}", path.display());
+        if let [folder] = paths
+            && fs::metadata(folder).map_err(|e| can_t_read(folder, e))?.is_dir()
+        {
+            let programs = find_programs(folder).map_err(|e| can_t_read(folder, e))?;
             if programs.is_empty() {
-                return Ok(None);
+                return Err(format!("There's no program in {}", name_of(folder)));
             }
-            Addition { path: path.to_path_buf(), folder, programs, extras: folder_extras(path)? }
-        } else {
-            if !inspect::kind_of(path)?.is_program() {
-                return Ok(None);
+            let entries = folder_entries(folder).map_err(|e| can_t_read(folder, e))?;
+            return Ok(Addition { paths: paths.to_vec(), folder: true, programs, entries, appimages: 0 });
+        }
+
+        let several = paths.len() > 1;
+        let mut entries: Vec<Entry> = Vec::new();
+        // Dropped files that are programs: AppImages first, then those that
+        // are already executable, otherwise in the order they were dropped.
+        let mut files: Vec<(bool, bool, String)> = Vec::new();
+        let mut in_folders = Vec::new();
+        let mut appimages = 0;
+        for path in paths {
+            let name = name_of(path);
+            if name.is_empty() {
+                return Err(format!("{} can't be added", path.display()));
             }
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            Addition { path: path.to_path_buf(), folder, programs: vec![name], extras: neighbours(path)? }
-        };
-        Ok(Some(addition))
+            if entries.iter().any(|entry| entry.name == name) {
+                return Err(format!("Two of them are named “{name}”, and only one can go beside the program"));
+            }
+            let meta = fs::metadata(path).map_err(|e| can_t_read(path, e))?;
+            if meta.is_dir() {
+                let programs = find_programs(path).map_err(|e| can_t_read(path, e))?;
+                in_folders.extend(programs.into_iter().map(|program| format!("{name}/{program}")));
+            } else {
+                let kind = inspect::kind_of(path).map_err(|e| can_t_read(path, e))?;
+                let appimage = matches!(kind, Kind::AppImage | Kind::AppImageLegacy);
+                appimages += usize::from(appimage);
+                // Libraries look like programs, but never are one: unless
+                // it's all there is (dropped on its own, it's the user's call).
+                if kind.is_program() && !(several && is_library(&name)) {
+                    files.push((appimage, meta.permissions().mode() & 0o111 != 0, name.clone()));
+                }
+            }
+            entries.push(Entry { name, from: path.clone(), folder: meta.is_dir() });
+        }
+        // (Stable: the same rank keeps the order dropped.)
+        files.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let programs: Vec<String> = files.into_iter().map(|(.., name)| name).chain(in_folders).collect();
+        if programs.is_empty() {
+            return Err(match &entries[..] {
+                [] => "Nothing to add".to_string(),
+                [only] => format!("{} isn't a program", only.name),
+                _ => "None of them is a program, or has one in it".to_string(),
+            });
+        }
+        Ok(Addition { paths: paths.to_vec(), folder: false, programs, entries, appimages })
     }
 
-    /// The dropped file or folder's own name.
+    /// What was dropped, by its name: "tool.sh", or "tool.sh and 2 more".
     pub fn name(&self) -> String {
-        self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        let first = self.paths.first().map(|path| name_of(path)).unwrap_or_default();
+        match self.paths.len() {
+            0 | 1 => first,
+            n => format!("{first} and {} more", n - 1),
+        }
+    }
+
+    /// Where it was dropped from: "~/Downloads/tool.sh", with "and 2 more".
+    pub fn source(&self) -> String {
+        let first = self.paths.first().map(|path| path.display().to_string()).unwrap_or_default();
+        match self.paths.len() {
+            0 | 1 => first,
+            n => format!("{first} and {} more", n - 1),
+        }
     }
 
     /// Inspect one of `programs`. Its `file_name` is its path within the
-    /// version folder; in a folder, its name and version are guessed from
+    /// version folder. In a folder, its name and version are guessed from
     /// the folder's name.
     pub fn program(&self, program: &str) -> io::Result<Inspection> {
-        if !self.folder {
-            return inspect::inspect(&self.path);
+        if self.folder {
+            let folder = &self.paths[0];
+            let mut info = inspect::inspect_as(&folder.join(program), Some(&name_of(folder)))?;
+            info.file_name = program.to_string();
+            return Ok(info);
         }
-        let mut info = inspect::inspect_as(&self.path.join(program), Some(&self.name()))?;
-        info.file_name = program.to_string();
-        Ok(info)
-    }
-
-    /// Whether `extra` has `program` in it, so must go with the version.
-    pub fn holds(&self, extra: &Extra, program: &str) -> bool {
-        self.folder && program.split('/').next() == Some(extra.name.as_str())
-    }
-
-    /// Where each extra goes, given the places chosen for them (in the
-    /// order of `extras`); the one holding the program always goes with it.
-    pub fn places(&self, program: &str, chosen: &[Place]) -> Vec<Place> {
-        self.extras
-            .iter()
-            .zip(chosen)
-            .map(|(extra, place)| if self.holds(extra, program) { Place::Version } else { *place })
-            .collect()
-    }
-
-    /// What to copy or move where, to add `program` and the extras to the
-    /// version's `core` folder and the app's data folder.
-    pub fn items(&self, program: &str, chosen: &[Place], core_folder: &Path, data_folder: &Path) -> Vec<Item> {
-        let source = self.source_folder();
-        let mut items = Vec::new();
-        if !self.folder {
-            items.push(Item { from: self.path.clone(), to: core_folder.join(program) });
+        let (top, within) = program.split_once('/').map_or((program, None), |(top, within)| (top, Some(within)));
+        let entry = self.entries.iter().find(|entry| entry.name == top);
+        let entry = entry.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("there's no “{program}”")))?;
+        match within {
+            None => inspect::inspect(&entry.from),
+            Some(within) => {
+                let mut info = inspect::inspect_as(&entry.from.join(within), Some(top))?;
+                info.file_name = program.to_string();
+                Ok(info)
+            }
         }
-        for (extra, place) in self.extras.iter().zip(self.places(program, chosen)) {
-            let to = match place {
-                Place::Leave => continue,
-                Place::Version => core_folder.join(&extra.name),
-                Place::Data => data_folder.join(&extra.name),
-            };
-            items.push(Item { from: source.join(&extra.name), to });
-        }
-        items
     }
 
-    /// The extras that would land on something already in the data folder.
-    pub fn clashes(&self, program: &str, chosen: &[Place], data_folder: &Path) -> Vec<String> {
-        self.extras
-            .iter()
-            .zip(self.places(program, chosen))
-            .filter(|(extra, place)| *place == Place::Data && data_folder.join(&extra.name).symlink_metadata().is_ok())
-            .map(|(extra, _)| extra.name.clone())
-            .collect()
+    /// Whether `entry` is `program`, or has it in it.
+    pub fn holds(&self, entry: &Entry, program: &str) -> bool {
+        program == entry.name || program.strip_prefix(&entry.name).is_some_and(|rest| rest.starts_with('/'))
     }
 
-    /// After moving: the dropped folder, if everything in it went.
+    /// What to copy or move where: everything into the version's `core`
+    /// folder.
+    pub fn items(&self, core_folder: &Path) -> Vec<Item> {
+        self.entries.iter().map(|entry| Item { from: entry.from.clone(), to: core_folder.join(&entry.name) }).collect()
+    }
+
+    /// After moving: the dropped folder, now that everything in it went.
     pub fn tidy_up(&self) {
         if self.folder {
-            let _ = fs::remove_dir(&self.path);
+            let _ = fs::remove_dir(&self.paths[0]);
         }
     }
+}
 
-    /// The folder the extras are in.
-    fn source_folder(&self) -> PathBuf {
-        if self.folder {
-            self.path.clone()
-        } else {
-            self.path.parent().map(Path::to_path_buf).unwrap_or_default()
-        }
-    }
+fn name_of(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn is_library(name: &str) -> bool {
+    name.ends_with(".so") || name.contains(".so.")
 }
 
 /// The programs in a folder, as paths within it, likeliest first:
@@ -222,10 +202,9 @@ fn find_programs(folder: &Path) -> io::Result<Vec<String>> {
             }
             let full = entry.path();
             let executable = entry.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
-            let library = name.ends_with(".so") || name.contains(".so.");
             let appimage = match inspect::kind_of(&full) {
                 Ok(Kind::AppImage | Kind::AppImageLegacy) => true,
-                Ok(Kind::Elf | Kind::Script) if executable && !library => false,
+                Ok(Kind::Elf | Kind::Script) if executable && !is_library(&name) => false,
                 _ => continue,
             };
             let named_like = folder_name.contains(&name.to_lowercase()) || name.to_lowercase().contains(&folder_name);
@@ -236,39 +215,14 @@ fn find_programs(folder: &Path) -> io::Result<Vec<String>> {
     Ok(found.into_iter().map(|(.., path)| path).collect())
 }
 
-/// What's in a folder being added. Each is suggested to go with the
-/// version, except what the program likely made (see `DATA_NAMES`, and
-/// hidden files, which are mostly settings or state).
-fn folder_extras(folder: &Path) -> io::Result<Vec<Extra>> {
-    let mut extras: Vec<Extra> = fs::read_dir(folder)?
+/// What's in a dropped folder, by name.
+fn folder_entries(folder: &Path) -> io::Result<Vec<Entry>> {
+    let mut entries: Vec<Entry> = fs::read_dir(folder)?
         .filter_map(|e| e.ok())
-        .map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let data = name.starts_with('.') || DATA_NAMES.contains(&name.to_lowercase().as_str());
-            Extra { folder: entry.path().is_dir(), suggested: if data { Place::Data } else { Place::Version }, name }
-        })
+        .map(|entry| Entry { name: entry.file_name().to_string_lossy().into_owned(), folder: entry.path().is_dir(), from: entry.path() })
         .collect();
-    extras.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(extras)
-}
-
-/// What's next to a program file, all left where they are unless chosen.
-/// None for a file in a folder that holds all sorts (see `shared_folders`).
-fn neighbours(file: &Path) -> io::Result<Vec<Extra>> {
-    let Some(parent) = file.parent() else { return Ok(Vec::new()) };
-    if shared_folders().iter().any(|shared| shared == parent) {
-        return Ok(Vec::new());
-    }
-    let mut extras: Vec<Extra> = fs::read_dir(parent)?
-        .filter_map(|e| e.ok())
-        .filter(|entry| entry.path() != file)
-        .map(|entry| Extra { name: entry.file_name().to_string_lossy().into_owned(), folder: entry.path().is_dir(), suggested: Place::Leave })
-        .collect();
-    if extras.len() > MAX_NEIGHBOURS {
-        return Ok(Vec::new());
-    }
-    extras.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(extras)
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -285,64 +239,83 @@ mod tests {
     const ELF: &[u8] = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0";
     const APPIMAGE: &[u8] = b"\x7fELF\x02\x01\x01\0AI\x02\0\0\0\0\0";
 
+    fn to(items: &[Item]) -> Vec<&Path> {
+        items.iter().map(|item| item.to.as_path()).collect()
+    }
+
     #[test]
-    fn a_folder_with_a_program_and_its_data() {
+    fn a_folder_is_the_version() {
         let root = std::env::temp_dir().join(format!("entwine-adding-{}", std::process::id()));
         let tool = root.join("tool-2.1.0");
         write(&tool, "bin/tool", ELF, 0o755);
         write(&tool, "bin/helper.sh", b"#!/bin/sh\n", 0o755);
         write(&tool, "lib/libtool.so.1", ELF, 0o755);
         write(&tool, "README", b"hi", 0o644);
-        write(&tool, "storage/db", b"", 0o644);
-        write(&tool, ".initialized", b"", 0o644);
 
-        let addition = Addition::new(&tool).unwrap().unwrap();
+        let addition = Addition::new(std::slice::from_ref(&tool)).unwrap();
+        assert!(addition.folder);
         assert_eq!(addition.programs, ["bin/tool", "bin/helper.sh"], "named like the folder first; libraries aren't programs");
-        let suggested: Vec<(&str, Place)> = addition.extras.iter().map(|e| (e.name.as_str(), e.suggested)).collect();
-        assert_eq!(
-            suggested,
-            [(".initialized", Place::Data), ("README", Place::Version), ("bin", Place::Version), ("lib", Place::Version), ("storage", Place::Data)]
-        );
+        assert_eq!(addition.name(), "tool-2.1.0");
 
         let info = addition.program("bin/tool").unwrap();
         assert_eq!(info.file_name, "bin/tool");
         assert_eq!(info.meta.version.as_deref(), Some("2.1.0"), "guessed from the folder's name");
+        assert!(addition.holds(&addition.entries[1], "bin/tool"));
+        assert!(!addition.holds(&addition.entries[1], "binary"));
 
-        // `bin` goes with the version, whatever's chosen for it.
-        let chosen = [Place::Data, Place::Leave, Place::Leave, Place::Version, Place::Data];
-        let items = addition.items("bin/tool", &chosen, Path::new("/v"), Path::new("/d"));
-        let to: Vec<&Path> = items.iter().map(|i| i.to.as_path()).collect();
-        assert_eq!(to, [Path::new("/d/.initialized"), Path::new("/v/bin"), Path::new("/v/lib"), Path::new("/d/storage")]);
+        // Everything in it, laid out as it is.
+        let items = addition.items(Path::new("/v"));
+        assert_eq!(to(&items), [Path::new("/v/README"), Path::new("/v/bin"), Path::new("/v/lib")]);
         assert_eq!(items[1].from, tool.join("bin"));
 
+        write(&root, "nothing/notes.txt", b"hi", 0o755);
+        assert!(Addition::new(&[root.join("nothing")]).unwrap_err().contains("no program in nothing"));
         fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
-    fn a_file_and_whats_next_to_it() {
-        let root = std::env::temp_dir().join(format!("entwine-adding-file-{}", std::process::id()));
-        write(&root, "Qdrant/qdrant-x86_64.AppImage", APPIMAGE, 0o644);
-        write(&root, "Qdrant/storage/raft_state.json", b"{}", 0o644);
-        write(&root, "Qdrant/.qdrant-initialized", b"", 0o644);
+    fn whats_dropped_together_is_one_app() {
+        let root = std::env::temp_dir().join(format!("entwine-adding-files-{}", std::process::id()));
+        write(&root, "tool.sh", b"#!/bin/sh\n", 0o644);
+        write(&root, "libtool.so", ELF, 0o755);
+        write(&root, "assets/helper", ELF, 0o755);
+        write(&root, "assets/font.ttf", b"", 0o644);
+        write(&root, "README", b"hi", 0o644);
+        let dropped = ["tool.sh", "libtool.so", "assets", "README"].map(|name| root.join(name));
 
-        let addition = Addition::new(&root.join("Qdrant/qdrant-x86_64.AppImage")).unwrap().unwrap();
-        assert_eq!(addition.programs, ["qdrant-x86_64.AppImage"]);
-        let names: Vec<&str> = addition.extras.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, [".qdrant-initialized", "storage"]);
-        assert!(addition.extras.iter().all(|e| e.suggested == Place::Leave), "nothing comes along unless chosen");
+        let addition = Addition::new(&dropped).unwrap();
+        assert!(!addition.folder);
+        assert_eq!(addition.programs, ["tool.sh", "assets/helper"], "dropped files first; libraries aren't programs");
+        assert_eq!(addition.name(), "tool.sh and 3 more");
+        assert_eq!(addition.program("tool.sh").unwrap().file_name, "tool.sh");
+        let helper = addition.program("assets/helper").unwrap();
+        assert_eq!((helper.file_name.as_str(), helper.kind), ("assets/helper", Kind::Elf));
 
-        let chosen = [Place::Data, Place::Data];
-        let items = addition.items("qdrant-x86_64.AppImage", &chosen, Path::new("/v"), Path::new("/d"));
-        let to: Vec<&Path> = items.iter().map(|i| i.to.as_path()).collect();
-        assert_eq!(to, [Path::new("/v/qdrant-x86_64.AppImage"), Path::new("/d/.qdrant-initialized"), Path::new("/d/storage")]);
+        // All of it beside the program, whichever that is.
+        let items = addition.items(Path::new("/v"));
+        assert_eq!(to(&items), [Path::new("/v/tool.sh"), Path::new("/v/libtool.so"), Path::new("/v/assets"), Path::new("/v/README")]);
+        assert_eq!(items[2].from, root.join("assets"));
 
-        // Something already in the data folder isn't replaced.
-        fs::create_dir_all(root.join("data/storage")).unwrap();
-        assert_eq!(addition.clashes("qdrant-x86_64.AppImage", &chosen, &root.join("data")), ["storage"]);
+        // Only a library, on its own: it's the user's call.
+        assert_eq!(Addition::new(&[root.join("libtool.so")]).unwrap().programs, ["libtool.so"]);
+        assert!(Addition::new(&[root.join("README")]).unwrap_err().contains("README isn't a program"));
+        assert!(Addition::new(&[root.join("README"), root.join("libtool.so")]).unwrap_err().contains("None of them"));
 
-        // Not a program at all.
-        assert!(Addition::new(&root.join("Qdrant/storage/raft_state.json")).unwrap().is_none());
-        assert!(Addition::new(&root.join("Qdrant/storage")).unwrap().is_none());
+        // Two with the same name can't both go beside it.
+        write(&root, "other/README", b"", 0o644);
+        assert!(Addition::new(&[root.join("tool.sh"), root.join("README"), root.join("other/README")]).unwrap_err().contains("named “README”"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn appimages_come_first_and_are_counted() {
+        let root = std::env::temp_dir().join(format!("entwine-adding-appimages-{}", std::process::id()));
+        write(&root, "run.sh", b"#!/bin/sh\n", 0o755);
+        write(&root, "A.AppImage", APPIMAGE, 0o644);
+        write(&root, "B.AppImage", APPIMAGE, 0o644);
+        let addition = Addition::new(&["run.sh", "A.AppImage", "B.AppImage"].map(|name| root.join(name))).unwrap();
+        assert_eq!(addition.programs, ["A.AppImage", "B.AppImage", "run.sh"]);
+        assert_eq!(addition.appimages, 2);
         fs::remove_dir_all(&root).unwrap();
     }
 }

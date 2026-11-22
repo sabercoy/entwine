@@ -8,14 +8,13 @@ use super::*;
 #[derive(Debug, Default)]
 pub struct AddChoices {
     pub target: Target,
-    /// For a folder with several programs: which one is the app's.
+    /// With several programs: which one is the app's, as a path within the
+    /// version's folder.
     pub program: Option<String>,
     pub name: Option<String>,
     pub version: Option<String>,
     pub source_url: Option<String>,
     pub asset_pattern: Option<String>,
-    /// Where things beside the program (or in its folder) go, by name.
-    pub places: Vec<(String, Place)>,
     pub action: Option<AddAction>,
 }
 
@@ -28,26 +27,21 @@ pub struct AddPlan {
     pub action: AddAction,
 }
 
-/// Work out adding a file or folder to the library, as the Add to Library
-/// form does with what it suggests, and `choices` in place of what's typed
-/// into it. Nothing changes yet: `Err` says why it can't be added.
-pub fn plan_add(state: &State, path: &Path, choices: AddChoices) -> Result<AddPlan, String> {
-    let shown = path.display();
-    let addition = match Addition::new(path) {
-        Ok(Some(addition)) => addition,
-        Ok(None) if path.is_dir() => return Err(format!("There's no program in {shown}")),
-        Ok(None) => return Err(format!("{shown} isn't a program")),
-        Err(e) => return Err(format!("Couldn't read {shown}: {e}")),
-    };
+/// Work out adding files (or a folder) to the library, as one app's
+/// version, as the Add to Library form does with what it suggests, and
+/// `choices` in place of what's typed into it. Nothing changes yet: `Err`
+/// says why it can't be added.
+pub fn plan_add(state: &State, paths: &[PathBuf], choices: AddChoices) -> Result<AddPlan, String> {
+    let addition = Addition::new(paths)?;
     let program = match choices.program {
         Some(program) if addition.programs.contains(&program) => program,
         Some(program) => {
             let programs = addition.programs.join(", ");
-            return Err(format!("{shown} has no program “{program}”; it has: {programs}"));
+            return Err(format!("There's no program “{program}” in what's given; there's: {programs}"));
         }
         None => addition.programs[0].clone(),
     };
-    let info = addition.program(&program).map_err(|e| format!("Couldn't read {shown}: {e}"))?;
+    let info = addition.program(&program).map_err(|e| format!("Couldn't read {program}: {e}"))?;
 
     let mut details = state.details(&info, &choices.target);
     if let Some(name) = choices.name {
@@ -64,34 +58,11 @@ pub fn plan_add(state: &State, path: &Path, choices: AddChoices) -> Result<AddPl
         details.asset_pattern = choices.asset_pattern;
     }
 
-    let mut places: Vec<Place> = addition.extras.iter().map(|extra| extra.suggested).collect();
-    for (name, place) in choices.places {
-        let i = addition.extras.iter().position(|extra| extra.name == name).ok_or_else(|| match addition.extras.len() {
-            0 => format!("Nothing else comes with {shown}, so there's no “{name}”"),
-            _ => format!(
-                "There's no “{name}” with {shown}; there's: {}",
-                addition.extras.iter().map(|extra| extra.name.as_str()).collect::<Vec<_>>().join(", ")
-            ),
-        })?;
-        places[i] = place;
-    }
-    let places = addition.places(&program, &places);
-    // A new app with files coming along into its data folder will look
-    // for them in the folder it's started in.
-    if choices.target == Target::NewApp && places.contains(&Place::Data) && details.run_in.is_none_or(|r| r == RunIn::Home) {
-        details.run_in = Some(RunIn::Data);
-    }
-
-    let plan = state.plan_with(&info, &details, &choices.target).ok_or_else(|| format!("{shown} isn't a program"))?;
+    let plan = state.plan_with(&info, &details, &choices.target).ok_or_else(|| format!("{program} isn't a program"))?;
     if let Some(why) = refused(&plan.outcome, &plan.entry.name, &plan.version().version_name, Some(Via::CommandLine)) {
         return Err(why);
     }
-    let clashes = addition.clashes(&program, &places, &plan.data_folder());
-    if !clashes.is_empty() {
-        let names = clashes.iter().map(|name| format!("“{name}”")).collect::<Vec<_>>().join(", ");
-        return Err(format!("The app's data folder already has {names}: leave it where it is, or move what's in the data folder out of the way first"));
-    }
-    let items = addition.items(&program, &places, &plan.core_folder(), &plan.data_folder());
+    let items = addition.items(&plan.core_folder());
     let action = choices.action.unwrap_or(state.add_action);
     Ok(AddPlan { addition, info, plan, items, action })
 }

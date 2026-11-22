@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -62,13 +62,13 @@ impl Drop for Downloading {
 /// says how it went.
 pub type OnDone = Rc<dyn Fn(Option<&Outcome>, &str)>;
 
-/// A dropped program, with its row in Recent.
+/// A dropped program (and what came with it), with its row in Recent.
 #[derive(Clone)]
 struct Dropped {
     row: StatusRow,
     // `Rc`: these are shared by the form, the install and the row's "Add…" button.
     addition: Rc<Addition>,
-    /// Its likeliest program (the form can choose another, for a folder).
+    /// Its likeliest program (the form can choose another).
     info: Rc<Inspection>,
     /// A new app, or a new version of the app whose page it was dropped on.
     target: Target,
@@ -78,54 +78,69 @@ struct Dropped {
     recipe: Option<Rc<Recipe>>,
 }
 
-/// Inspect a dropped file and show a row for it in Recent. If it's a
-/// program, it waits its turn for the Add to Library form; if it's a
-/// recipe, its app is downloaded first (see `add_recipe`). `target` is
-/// where it was dropped; see [`Target`].
-pub fn add_file(ctx: &Ctx, file: &gio::File, target: Target, on_done: Option<OnDone>) {
+/// Add what was dropped (or chosen, or pasted) together, with a row for it
+/// in Recent: one app's files, which wait their turn for the Add to Library
+/// form (see `queue`). Unless every one is a recipe: then each is an app of
+/// its own, downloaded first (see `add_recipe`). `target` is where they
+/// were dropped; see [`Target`].
+pub fn add_files(ctx: &Ctx, files: &[gio::File], target: Target, on_done: Option<OnDone>) {
     let list = &ctx.recent;
     // Local files have a path; things dragged from elsewhere (e.g. a browser) may only have a URI.
-    let Some(path) = file.path() else {
-        list.prepend(&simple_row(&file.uri(), "Not a local file", "dialog-question-symbolic"));
+    let paths: Option<Vec<PathBuf>> = files.iter().map(|file| file.path()).collect();
+    let Some(paths) = paths else {
+        let uri = files.iter().find(|file| file.path().is_none()).map(|file| file.uri().to_string()).unwrap_or_default();
+        list.prepend(&simple_row(&uri, "Not added: not a local file", "dialog-question-symbolic"));
         ctx.toast("Only files on this computer can be added");
         return;
     };
-    if let Some(recipe) = Recipe::read_file(&path) {
+    if paths.is_empty() {
+        return;
+    }
+    let recipes: Vec<_> = paths.iter().map(|path| Recipe::read_file(path)).collect();
+    if !recipes.iter().all(Option::is_some) {
+        // Recipes among other files are just files, like the rest.
+        return queue(ctx, paths, target, on_done, None);
+    }
+    for (path, recipe) in paths.iter().zip(recipes.into_iter().flatten()) {
         let shown = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let problem = match (recipe, &target) {
-            (Ok(recipe), Target::NewApp) => return add_recipe(ctx, recipe),
+            (Ok(recipe), Target::NewApp) => {
+                add_recipe(ctx, recipe);
+                continue;
+            }
             (Ok(_), Target::VersionOf(_)) => "Recipes add new apps: drop it on the Library page instead".to_string(),
             (Err(problem), _) => problem,
         };
         list.prepend(&simple_row(&shown, &format!("Not added: {problem}"), "text-x-generic"));
         ctx.toast(&format!("{shown} wasn't added: {problem}"));
-        return;
     }
-    queue(ctx, &path, target, on_done, None);
 }
 
-/// Inspect a program (a file or folder) and queue it for its Add to
+/// Inspect one app's files (or folder) and queue them for the Add to
 /// Library form, with a row in Recent.
-fn queue(ctx: &Ctx, path: &Path, target: Target, on_done: Option<OnDone>, recipe: Option<Rc<Recipe>>) {
+fn queue(ctx: &Ctx, paths: Vec<PathBuf>, target: Target, on_done: Option<OnDone>, recipe: Option<Rc<Recipe>>) {
     let list = &ctx.recent;
-    let shown = path.display().to_string();
-    let can_t_read = |e: std::io::Error| {
-        list.prepend(&simple_row(&shown, &format!("Can't read: {e}"), "dialog-error-symbolic"));
-        ctx.toast(&format!("Couldn't read {shown}: {e}"));
-    };
-    let addition = match Addition::new(path) {
-        Ok(Some(addition)) => addition,
-        Ok(None) => {
-            let (what, icon) = if path.is_dir() { ("No program in this folder", "folder") } else { ("Not a program", "text-x-generic") };
-            list.prepend(&simple_row(&shown, &format!("Not added to library: {}", what.to_lowercase()), icon));
-            ctx.toast(&format!("{what}, so {} wasn't added", path.file_name().unwrap_or_default().to_string_lossy()));
+    let addition = match Addition::new(&paths) {
+        Ok(addition) => addition,
+        Err(problem) => {
+            let shown = match &paths[..] {
+                [one] => one.display().to_string(),
+                [first, ..] => format!("{} and {} more", first.display(), paths.len() - 1),
+                [] => String::new(),
+            };
+            let icon = if matches!(&paths[..], [one] if one.is_dir()) { "folder" } else { "text-x-generic" };
+            list.prepend(&simple_row(&shown, &format!("Not added: {problem}"), icon));
+            ctx.toast(&format!("Not added: {problem}"));
             return;
         }
-        Err(e) => return can_t_read(e),
     };
     let mut info = match addition.program(&addition.programs[0]) {
         Ok(info) => info,
-        Err(e) => return can_t_read(e),
+        Err(e) => {
+            list.prepend(&simple_row(&addition.source(), &format!("Can't read: {e}"), "dialog-error-symbolic"));
+            ctx.toast(&format!("Couldn't read {}: {e}", addition.programs[0]));
+            return;
+        }
     };
     // Downloaded for a recipe: named as it says, versioned like its release.
     if let Some(recipe) = &recipe {
@@ -197,7 +212,7 @@ pub fn add_recipe(ctx: &Ctx, mut recipe: Recipe) {
             // From here it's like any dropped file, with a row of its own.
             ctx.recent.remove(&row);
             recipe.release = Some(releases::Release { sha256: Some(sha256), ..release });
-            queue(&ctx, &path, Target::NewApp, None, Some(Rc::new(recipe)));
+            queue(&ctx, vec![path], Target::NewApp, None, Some(Rc::new(recipe)));
         }
     ));
 }
@@ -564,7 +579,7 @@ impl StatusRow {
         if let Some(url) = meta.source_url.as_ref().or(meta.homepage_url.as_ref()) {
             lines.push(url.clone());
         }
-        lines.push(addition.path.display().to_string());
+        lines.push(addition.source());
 
         let image = file_icon(info, 32);
         let title = meta.name.clone().unwrap_or_else(|| addition.name());

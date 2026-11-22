@@ -12,7 +12,7 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
-use crate::add::addition::{Addition, Place};
+use crate::add::addition::Addition;
 use crate::files::Item;
 use crate::inspect::Inspection;
 use crate::releases::{self, Found, Release};

@@ -21,7 +21,6 @@ use adw::prelude::*;
 use clap::{Parser, Subcommand};
 use gtk::{gio, glib};
 
-use crate::add::addition::Place;
 use crate::releases::{self, Found};
 use crate::state::{CORE, AddAction, LibraryLayout, Outcome, RunIn, State, Target, AutoUpdate, VersionLimit};
 use crate::scan::Unknown;
@@ -65,27 +64,27 @@ enum Command {
     Pin { app: String, version: String },
     /// Unpin an app, so its newest version runs
     Unpin { app: String },
-    /// Add a program (a file, or a folder with one in it) to the library,
+    /// Add a program to the library, as a new app or a new version of one:
+    /// one or more files (one of them the program, the rest going beside
+    /// it in the version's folder), or a folder with the program in it,
     /// with what the Add to Library form would suggest, unless told otherwise
     Add {
-        path: PathBuf,
+        /// The program and the files that go with it, or a folder
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
         /// Add it as a new version of this app (otherwise, as a new app)
         #[arg(long, value_name = "APP")]
         to: Option<String>,
-        /// The app's name (otherwise, from the file or folder)
+        /// The app's name (otherwise, from the program's file, or the folder)
         #[arg(long, conflicts_with = "to")]
         name: Option<String>,
-        /// The version's name (otherwise, from the file or folder)
+        /// The version's name (otherwise, from the program's file, or the folder)
         #[arg(long)]
         version: Option<String>,
-        /// For a folder with several programs: the app's, as a path within the folder
+        /// With several programs: the app's, as a path within the version's
+        /// folder (e.g. bin/app)
         #[arg(long)]
         program: Option<String>,
-        /// Where something beside the program (or in its folder) goes:
-        /// "version" (it comes with this version), "data" (the app's data
-        /// folder: the app makes or keeps it), or "leave". Can be repeated
-        #[arg(long = "place", value_name = "NAME=WHERE", value_parser = parse_place)]
-        places: Vec<(String, Place)>,
         /// Its GitHub repository, for updates
         #[arg(long)]
         source: Option<String>,
@@ -481,18 +480,6 @@ fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setti
         "keywords" => Setting::Keywords(none_or().map(|words| crate::state::parse_keywords(&words)).unwrap_or_default()),
         _ => return Err(format!("There's no setting “{setting}” (see entwine set --help)")),
     })
-}
-
-/// For `--place NAME=WHERE`.
-fn parse_place(arg: &str) -> Result<(String, Place), String> {
-    let (name, place) = arg.rsplit_once('=').ok_or("Give it as NAME=WHERE, e.g. storage=data")?;
-    let place = match place {
-        "version" => Place::Version,
-        "data" => Place::Data,
-        "leave" => Place::Leave,
-        _ => return Err(format!("“{place}” isn't a place: it's version, data or leave")),
-    };
-    Ok((name.to_string(), place))
 }
 
 /// Carry out a command that changes the library. `renamed` hears of an

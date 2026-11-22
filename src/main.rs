@@ -446,7 +446,8 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     }));
     app.add_action(&rescan);
 
-    // Files added on the main view (the Library, or Recent) are new apps.
+    // Files added on the main view (the Library, or Recent) are a new app,
+    // or (all recipes) a new app each.
     // They're shown on the Recent tab, where their progress appears.
     let add_apps = Rc::new(glib::clone!(
         #[strong] ctx,
@@ -454,9 +455,7 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
         #[strong] update_recent,
         move |files: Vec<gio::File>| {
             views.set_visible_child_name("recent");
-            for file in files {
-                add::recent::add_file(&ctx, &file, Target::NewApp, None);
-            }
+            add::recent::add_files(&ctx, &files, Target::NewApp, None);
             update_recent();
         }
     ));
