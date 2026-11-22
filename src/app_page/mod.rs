@@ -418,6 +418,7 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
             true
         }
     ));
+    run_in.set_subtitle(widgets::RUN_IN);
     group.add(&run_in);
 
     // Like the name: saved with the ✓ button (or Enter), once it's right.

@@ -341,9 +341,12 @@ pub fn mark(row: &adw::EntryRow, ok: bool) {
     }
 }
 
-/// What "Run in" and "Launch options" mean, under the group they're in
-/// (the add form's Options, and an app's General).
-pub const RUN_IN_AND_LAUNCH_OPTIONS: &str = "“Run in” is the folder it's started in: where it finds, and makes, files it's \
-     given without a full path. “Launch options” are added after the program, or, with %command% where the program \
+/// What "Run in" is, under its row (the add form's, and an app's page's).
+pub const RUN_IN: &str = "The folder it's started in";
+
+/// More on "Run in", and what "Launch options" mean, under the group
+/// they're in (the add form's Options, and an app's General).
+pub const RUN_IN_AND_LAUNCH_OPTIONS: &str = "An app finds, and makes, files it's given without a full path in the folder \
+     it's run in. “Launch options” are added after the program, or, with %command% where the program \
      goes, are the whole command, as in Steam (MANGOHUD=1 %command% --fullscreen).";
 

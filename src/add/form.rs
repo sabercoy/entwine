@@ -45,9 +45,6 @@ struct Job {
     /// The name and version suggested for the program chosen: they follow
     /// another program chosen, unless they've been changed.
     suggested: RefCell<(String, String)>,
-    /// Run in starts as the version's folder because other files come with
-    /// the program (see `Addition::brings_files`): the form says why.
-    run_in_suggested: bool,
 }
 
 /// A folder chosen to keep a new app in, and whether programs can run from
@@ -150,7 +147,6 @@ pub fn show(
         location: RefCell::new(None),
         recipe,
         suggested: RefCell::new((details.name.clone(), details.version.clone())),
-        run_in_suggested,
     });
     let own = details.overrides.clone().unwrap_or_default();
     let entry = |title: &str, text: Option<&str>| {
@@ -195,12 +191,11 @@ pub fn show(
             .subtitle("Allow its file to run as a program")
             .active(details.executable)
             .build(),
-        run_in: combo_row(
-            "Run in",
-            &RunIn::ALL.map(RunIn::label),
-            RunIn::ALL.iter().position(|r| *r == run_in).unwrap_or(0),
-            |_| true,
-        ),
+        run_in: {
+            let row = combo_row("Run in", &RunIn::ALL.map(RunIn::label), RunIn::ALL.iter().position(|r| *r == run_in).unwrap_or(0), |_| true);
+            row.set_subtitle(widgets::RUN_IN);
+            row
+        },
         launch: entry("Launch options", details.launch_options.as_deref()),
         location: adw::ActionRow::builder().title("Location").use_markup(false).build(),
         choose_location: gtk::Button::builder().label("Change…").valign(gtk::Align::Center).build(),
@@ -268,7 +263,7 @@ pub fn show(
     app.add(&form.keywords);
     page.add(&app);
 
-    page.add(&files_group(&form, &addition));
+    page.add(&files_group(&form, &addition, run_in_suggested));
 
     let updates = adw::PreferencesGroup::builder()
         .title("Updates")
@@ -415,12 +410,17 @@ pub fn show(
 
 /// "In the Folder" (for a folder) or "Files": everything going into the
 /// version, the program among it. Hidden if the program is all there is.
-fn files_group(form: &Form, addition: &Addition) -> adw::PreferencesGroup {
+/// `run_in_suggested`: Run in starts as the version's folder because other
+/// files come with the program (see `Addition::brings_files`), so it says why.
+fn files_group(form: &Form, addition: &Addition, run_in_suggested: bool) -> adw::PreferencesGroup {
     let (title, mut description) = if addition.folder {
         ("In the Folder", format!("Everything in {} goes into the version, as it is: each version has its own.", addition.name()))
     } else {
         ("Files", "The program, and everything added with it, go into the version together: each version has its own.".to_string())
     };
+    if run_in_suggested {
+        description += " Run in is set to Version's folder, below, as it may look for them in the folder it's started in.";
+    }
     if addition.appimages > 1 {
         description += " Several of them are AppImages, each usually an app of its own: to add them as separate apps, \
                          add them one at a time.";
@@ -572,12 +572,6 @@ impl Form {
                 (false, false) => "File",
             });
         }
-        let version_folder = RunIn::ALL.get(self.run_in.selected() as usize) == Some(&RunIn::Version);
-        self.run_in.set_subtitle(if job.run_in_suggested && version_folder {
-            "It may look for the files added with it where it starts. If it saves files there, choose Data folder."
-        } else {
-            ""
-        });
         self.outcome.set_label(&text);
         if ok {
             self.outcome.remove_css_class("error");
