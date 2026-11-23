@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -20,7 +20,7 @@ use crate::inspect::Inspection;
 use crate::recipe::Recipe;
 use crate::state::{AddAction, Outcome, Plan, Target};
 use crate::widgets::file_icon;
-use crate::{Ctx, files, ops, releases};
+use crate::{Ctx, files, ops};
 
 /// Dropped programs waiting for their Add to Library form (or for the
 /// error saying why they can't be added). These are shown one at a time,
@@ -144,8 +144,7 @@ fn queue(ctx: &Ctx, paths: Vec<PathBuf>, target: Target, on_done: Option<OnDone>
     };
     // Downloaded for a recipe: named as it says, versioned like its release.
     if let Some(recipe) = &recipe {
-        info.meta.name = recipe.name.clone().or(info.meta.name.take());
-        info.meta.version = recipe.release.as_ref().map(|release| release.version.clone()).or(info.meta.version.take());
+        recipe.apply_to_file(&mut info);
     }
 
     let row = StatusRow::new(&info, &addition);
@@ -165,9 +164,7 @@ pub fn add_recipe(ctx: &Ctx, mut recipe: Recipe) {
         row.set_subtitle(&format!("{}\n{status}", recipe.source_url));
     });
     // Already in the library (from the same repository): nothing to download.
-    let existing = ctx.store.state.borrow().apps.iter().find(|app| {
-        app.source_url.as_deref().and_then(crate::releases::github_repo).as_deref() == Some(recipe.source_url.as_str())
-    }).map(|app| app.name.clone());
+    let existing = ops::added_from(&ctx.store.state.borrow(), &recipe);
     if let Some(existing) = existing {
         let problem = format!("It's already in the library, as {existing}");
         status(&format!("Not added: {problem}"));
@@ -180,52 +177,20 @@ pub fn add_recipe(ctx: &Ctx, mut recipe: Recipe) {
             // Its form is to come: until it's queued (or this fails), so
             // the Library waits for it (see `show_in_library`).
             let _downloading = Downloading::start(&ctx.waiting);
-            let source = releases::Source::of_repo(&recipe.source_url, recipe.asset_pattern.clone());
-            let release = match releases::latest(&source).await {
-                Ok(release) => release,
+            // (Its icon is shown in the form, or why it couldn't be fetched.)
+            let path = match ops::fetch_recipe(&mut recipe, &status).await {
+                Ok(path) => path,
                 Err(problem) => {
                     status(&format!("Not added: {problem}"));
                     ctx.toast(&format!("Couldn't add {}: {problem}", recipe.title()));
                     return;
                 }
             };
-            status(&format!("Downloading {}…", release.file_name));
-            let progress = |fraction: f64| status(&format!("Downloading {}… {:.0}%", release.file_name, fraction * 100.0));
-            let downloaded = match releases::download(&release, progress).await {
-                Ok(path) => checked(&path, &release).await.map(|sha256| (path, sha256)),
-                Err(problem) => Err(problem),
-            };
-            let (path, sha256) = match downloaded {
-                Ok(downloaded) => downloaded,
-                Err(problem) => {
-                    status(&format!("Not added: {problem}"));
-                    ctx.toast(&format!("Couldn't download {}: {problem}", recipe.title()));
-                    return;
-                }
-            };
-            // Its icon, if it says where it is: shown in the form (and why
-            // not, if it can't be fetched).
-            if let Some(url) = recipe.icon_url.clone() {
-                status("Fetching its icon…");
-                recipe.icon = Some(crate::icon_url::fetch(&url).await);
-            }
             // From here it's like any dropped file, with a row of its own.
             ctx.recent.remove(&row);
-            recipe.release = Some(releases::Release { sha256: Some(sha256), ..release });
             queue(&ctx, vec![path], Target::NewApp, None, Some(Rc::new(recipe)));
         }
     ));
-}
-
-/// The SHA-256 of a downloaded release file, checked against GitHub's (as
-/// for updates). A damaged download is deleted.
-async fn checked(path: &Path, release: &releases::Release) -> Result<String, String> {
-    let sha256 = files::sha256(path).await.map_err(|e| format!("Couldn't read the download: {e}"))?;
-    if release.sha256.as_ref().is_some_and(|expected| *expected != sha256) {
-        let _ = std::fs::remove_file(path);
-        return Err("The download was damaged (it doesn't match GitHub's checksum); try again".into());
-    }
-    Ok(sha256)
 }
 
 /// "Add from Recipe…": paste a recipe (already there, if the clipboard
@@ -427,11 +392,8 @@ fn show_next(ctx: &Ctx) {
                         let form::Chosen { mut plan, info, action, icon, icon_url, items } = chosen;
                         // Remembered, so the icon can be fetched again if it's lost.
                         plan.entry.icon_url = icon_url;
-                        // Downloaded for a recipe: so update checks know this
-                        // file without reading it again (as for updates).
-                        if let Some(release) = recipe.as_ref().and_then(|recipe| recipe.release.as_ref()) {
-                            plan.entry.versions[0].sha256 = release.sha256.clone();
-                            plan.entry.versions[0].asset_id = Some(release.asset_id);
+                        if let Some(recipe) = &recipe {
+                            recipe.stamp(&mut plan);
                         }
                         let name = plan.entry.name.clone();
                         let last = RefCell::new(String::new());

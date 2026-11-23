@@ -16,6 +16,14 @@ pub struct AddChoices {
     pub source_url: Option<String>,
     pub asset_pattern: Option<String>,
     pub action: Option<AddAction>,
+    /// A folder of its own for a new app, instead of the library folder
+    /// (see `Overrides::library_location`).
+    pub folder: Option<PathBuf>,
+    /// Add it to `folder` even if programs can't run from there.
+    pub anyway: bool,
+    /// The recipe it was downloaded for (see `fetch_recipe`): its details
+    /// come before what's suggested, and `choices` before them.
+    pub recipe: Option<Rc<crate::recipe::Recipe>>,
 }
 
 /// Adding a file or folder, worked out (see [`plan_add`]), for `install`.
@@ -41,11 +49,17 @@ pub fn plan_add(state: &State, paths: &[PathBuf], choices: AddChoices) -> Result
         }
         None => addition.programs[0].clone(),
     };
-    let info = addition.program(&program).map_err(|e| format!("Couldn't read {program}: {e}"))?;
+    let mut info = addition.program(&program).map_err(|e| format!("Couldn't read {program}: {e}"))?;
+    if let Some(recipe) = &choices.recipe {
+        recipe.apply_to_file(&mut info);
+    }
 
     let mut details = state.details(&info, &choices.target);
     if choices.target == Target::NewApp && addition.brings_files() {
         details.run_in = Some(RunIn::Version);
+    }
+    if let Some(recipe) = &choices.recipe {
+        recipe.apply(&mut details);
     }
     if let Some(name) = choices.name {
         details.name = state::check_folder_name(&name).map_err(|e| format!("Name: {e}"))?;
@@ -60,10 +74,40 @@ pub fn plan_add(state: &State, paths: &[PathBuf], choices: AddChoices) -> Result
     if choices.asset_pattern.is_some() {
         details.asset_pattern = choices.asset_pattern;
     }
+    // The library folder given as its own is just the library folder.
+    let own_folder = choices.folder.filter(|folder| *folder != state.defaults.library_location);
+    if let Some(folder) = &own_folder {
+        if choices.target != Target::NewApp {
+            return Err("A new version goes where its app is: only a new app can be given a folder".into());
+        }
+        details.overrides.get_or_insert_default().library_location = Some(folder.clone());
+    }
 
-    let plan = state.plan_with(&info, &details, &choices.target).ok_or_else(|| format!("{program} isn't a program"))?;
+    let mut plan = state.plan_with(&info, &details, &choices.target).ok_or_else(|| format!("{program} isn't a program"))?;
     if let Some(why) = refused(&plan.outcome, &plan.entry.name, &plan.version().version_name, Some(Via::CommandLine)) {
         return Err(why);
+    }
+    if let Some(folder) = &own_folder {
+        let shown = home_relative(folder);
+        if !folder.is_dir() {
+            return Err(state::unavailable(folder));
+        }
+        match files::can_run_programs(folder) {
+            Err(e) => return Err(format!("Nothing can be saved in {shown}: {e}")),
+            Ok(false) if !choices.anyway => {
+                return Err(format!(
+                    "Programs can't run from {shown} (its drive doesn't allow it), so it wouldn't launch. To add it there all the same, add --anyway."
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    if let Some(recipe) = &choices.recipe {
+        recipe.stamp(&mut plan);
+        // Remembered, so the icon can be fetched again if it's lost.
+        if matches!(recipe.icon, Some(Ok(_))) {
+            plan.entry.icon_url = recipe.icon_url.clone();
+        }
     }
     let items = addition.items(&plan.core_folder());
     let action = choices.action.unwrap_or(state.add_action);

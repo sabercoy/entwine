@@ -159,6 +159,22 @@ impl Recipe {
         self.name.clone().unwrap_or_else(|| self.source_url.trim_start_matches("https://github.com/").to_string())
     }
 
+    /// The file downloaded for it, as the recipe says: named as it says,
+    /// and versioned like its release.
+    pub fn apply_to_file(&self, info: &mut crate::inspect::Inspection) {
+        info.meta.name = self.name.clone().or(info.meta.name.take());
+        info.meta.version = self.release.as_ref().map(|release| release.version.clone()).or(info.meta.version.take());
+    }
+
+    /// What adding the file downloaded for it remembers of its release: so
+    /// update checks know the file without reading it again (as for updates).
+    pub fn stamp(&self, plan: &mut crate::state::Plan) {
+        if let Some(release) = &self.release {
+            plan.entry.versions[0].sha256 = release.sha256.clone();
+            plan.entry.versions[0].asset_id = Some(release.asset_id);
+        }
+    }
+
     /// Fill the Add to Library form's details in from the recipe: it knows
     /// the app better than its file does.
     pub fn apply(&self, details: &mut Details) {

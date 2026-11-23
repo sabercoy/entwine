@@ -3,21 +3,40 @@
 //! scheduled update the timer runs.
 
 use super::*;
+use crate::files;
+use crate::recipe::Recipe;
 use crate::update_log::{self, Origin};
 
 /// Carry out a command that takes a while. `cwd`: the folder it was typed
 /// in, which a file it names is in (this process may be elsewhere).
 pub(super) async fn carry_out(store: &ops::Store, command: Command, out: &Out, cwd: Option<PathBuf>) -> glib::ExitCode {
     match command {
-        Command::Add { paths, to, name, version, program, source, pattern, move_, copy } => {
+        Command::Add { paths, to, folder, anyway, name, version, program, source, pattern, move_, copy } => {
             let paths: Vec<PathBuf> = paths.into_iter().map(|path| cwd.as_ref().map_or_else(|| path.clone(), |cwd| cwd.join(&path))).collect();
+            let folder = folder.map(|folder| absolute(cwd, folder));
             let action = match (move_, copy) {
                 (true, _) => Some(AddAction::Move),
                 (_, true) => Some(AddAction::Copy),
                 _ => None,
             };
-            let choices = ops::AddChoices { program, name, version, source_url: source, asset_pattern: pattern, action, ..Default::default() };
-            out.done(add(store, &paths, to, choices, out).await)
+            let choices = ops::AddChoices { program, name, version, source_url: source, asset_pattern: pattern, action, folder, anyway, ..Default::default() };
+            // Recipes, and only recipes: their apps (see `add_recipe`).
+            // A recipe among other files is just a file, as in the window.
+            let recipes: Vec<_> = paths.iter().map(|path| Recipe::read_file(path)).collect();
+            if !recipes.iter().all(Option::is_some) {
+                return out.done(add(store, &paths, to, choices, out).await);
+            }
+            let result = match recipes.into_iter().flatten().collect::<Vec<_>>() {
+                _ if paths.len() > 1 => Err("Add recipes one at a time".to_string()),
+                _ if to.is_some() => Err("A recipe adds a new app: leave out --to".to_string()),
+                _ if choices.source_url.is_some() => Err("A recipe says where its app is released: leave out --source".to_string()),
+                _ if choices.action.is_some() => Err("What's downloaded for a recipe is always moved into the library: leave out --move and --copy".to_string()),
+                mut one => match one.remove(0) {
+                    Ok(recipe) => add_recipe(store, recipe, choices, out).await,
+                    Err(problem) => Err(format!("The recipe {} can't be used: {}", paths[0].display(), lowercase_first(&problem))),
+                },
+            };
+            out.done(result)
         }
         Command::Check { apps } => check(store, &apps, out).await,
         Command::Move { app, folder, library, anyway } => {
@@ -55,6 +74,54 @@ pub(super) async fn add(store: &ops::Store, paths: &[PathBuf], to: Option<String
         Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. } | Outcome::AlreadyKnown => Ok(done),
         _ => Err(done.message),
     }
+}
+
+/// Add a recipe's app: download its latest release (and its icon), then
+/// add it as a new app with the recipe's details, `choices` coming first.
+/// What it sets that changes how the app runs is said, as the form shows it.
+pub(super) async fn add_recipe(store: &ops::Store, mut recipe: Recipe, mut choices: ops::AddChoices, out: &Out) -> Result<ops::Done, String> {
+    if let Some(existing) = ops::added_from(&store.state.borrow(), &recipe) {
+        return Err(format!("{} wasn't added: it's already in the library, as “{existing}”", recipe.title()));
+    }
+    // A pattern given picks the release's file, too.
+    if let Some(pattern) = &choices.asset_pattern {
+        recipe.asset_pattern = Some(pattern.clone());
+    }
+    let path = ops::fetch_recipe(&mut recipe, out.progress(String::new())).await.map_err(|why| format!("Couldn't add {}: {why}", recipe.title()))?;
+    if let Some(Err(why)) = &recipe.icon {
+        out.err(&format!("Its icon couldn't be fetched, so it has its file's own: {why}"));
+    }
+    let review = recipe.to_review();
+    let icon = recipe.icon.clone().and_then(Result::ok);
+    choices.recipe = Some(std::rc::Rc::new(recipe));
+    choices.action = Some(AddAction::Move);
+    let planned = ops::plan_add(&store.state.borrow(), std::slice::from_ref(&path), choices);
+    let ops::AddPlan { info, plan, items, action, .. } = match planned {
+        Ok(planned) => planned,
+        Err(why) => {
+            // Nothing will use what was downloaded.
+            let _ = std::fs::remove_file(&path);
+            return Err(why);
+        }
+    };
+    let name = plan.entry.name.clone();
+    let ops::Installed { outcome, mut done, .. } = ops::install(store, &info, plan, &items, action, out.progress(String::new())).await?;
+    if outcome != Outcome::NewApp {
+        return Err(done.message);
+    }
+    if let Some(icon) = icon {
+        let folder = store.state.borrow().app_folder(&name);
+        if let Some(Err(e)) = folder.map(|folder| files::save_icon(&folder, &icon)) {
+            done.problems.push(format!("Couldn't save its icon: {e}"));
+        }
+        // Its desktop entry shows it too.
+        done.problems.extend(crate::desktop_entry::sync(&store.state.borrow()).problems);
+    }
+    if !review.is_empty() {
+        let review: Vec<String> = review.iter().map(|(setting, value)| format!("{setting}: {value}")).collect();
+        done.message += &format!("\nFrom the recipe: {}", review.join(" · "));
+    }
+    Ok(done)
 }
 
 /// The apps to check for updates: those named, or every one that can be.

@@ -67,14 +67,24 @@ enum Command {
     /// Add a program to the library, as a new app or a new version of one:
     /// one or more files (one of them the program, the rest going beside
     /// it in the version's folder), or a folder with the program in it,
-    /// with what the Add to Library form would suggest, unless told otherwise
+    /// with what the Add to Library form would suggest, unless told
+    /// otherwise. Or a recipe, on its own: its app's latest release is
+    /// downloaded and added as a new app, with the recipe's details (one
+    /// recipe at a time)
     Add {
-        /// The program and the files that go with it, or a folder
+        /// The program and the files that go with it, a folder, or a recipe
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<PathBuf>,
         /// Add it as a new version of this app (otherwise, as a new app)
         #[arg(long, value_name = "APP")]
         to: Option<String>,
+        /// Keep the new app in this folder (another drive, say), instead of
+        /// the library folder
+        #[arg(long, value_name = "FOLDER", conflicts_with = "to")]
+        folder: Option<PathBuf>,
+        /// Add it to --folder even if programs can't run from there
+        #[arg(long, requires = "folder")]
+        anyway: bool,
         /// The app's name (otherwise, from the program's file, or the folder)
         #[arg(long, conflicts_with = "to")]
         name: Option<String>,
@@ -103,7 +113,13 @@ enum Command {
     /// release, without installing it
     Check { apps: Vec<String> },
     /// Show the library's settings, or an app's details and options
-    Show { app: Option<String> },
+    Show {
+        app: Option<String>,
+        /// Print the app's recipe instead, to share: anyone can add the app
+        /// from it (as Export Recipe… saves it)
+        #[arg(long, requires = "app")]
+        recipe: bool,
+    },
     /// Change one of the library's settings, or one of an app's options
     #[command(after_help = SETTINGS_HELP)]
     Set {
@@ -336,9 +352,17 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
             }
             Ok(None)
         }
-        Command::Show { app } => {
+        Command::Show { app, recipe } => {
             let state = store.state.borrow();
             match app.map(|app| find_app(&state, &app)).transpose() {
+                Ok(Some(name)) if recipe => match state.app(&name).and_then(crate::recipe::Recipe::of) {
+                    // Just the recipe, so it can be saved as it's printed.
+                    Some(recipe) => {
+                        out.0.print_literal(&recipe.to_json());
+                        Ok(None)
+                    }
+                    None => Err(format!("“{name}” has no recipe: it isn't released on GitHub, so there'd be nothing to download")),
+                },
                 Ok(app) => {
                     out.out(&show(&state, app.as_deref()));
                     Ok(None)

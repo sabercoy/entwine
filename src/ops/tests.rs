@@ -141,6 +141,58 @@ fn planning_an_addition() {
 }
 
 #[test]
+fn planning_an_addition_from_a_recipe() {
+    let (root, script, state) = script_and_library("recipe");
+    let mut recipe = crate::recipe::Recipe::parse(
+        r#"{ "name": "Tool Kit", "sourceUrl": "https://github.com/someone/tool", "runIn": "data",
+             "launchOptions": "--fast", "iconUrl": "https://example.com/icon.png" }"#,
+    )
+    .unwrap();
+    recipe.release = Some(Release {
+        version: "2.1".into(),
+        published: String::new(),
+        page: None,
+        file_name: "tool.sh".into(),
+        url: String::new(),
+        size: 0,
+        asset_id: 7,
+        sha256: Some("abc".into()),
+    });
+    let recipe = Rc::new(recipe);
+    let choices = || AddChoices { recipe: Some(recipe.clone()), ..Default::default() };
+    let plan = plan_add(&state, std::slice::from_ref(&script), choices()).unwrap().plan;
+    assert_eq!(plan.entry.name, "Tool Kit");
+    assert_eq!(plan.version().version_name, "2.1", "versioned like its release");
+    assert_eq!((plan.entry.run_in, plan.entry.launch_options.as_str()), (RunIn::Data, "--fast"));
+    assert_eq!(plan.entry.source_url.as_deref(), Some("https://github.com/someone/tool"));
+    assert_eq!((plan.version().sha256.as_deref(), plan.version().asset_id), (Some("abc"), Some(7)), "known to update checks");
+    assert_eq!(plan.entry.icon_url, None, "only an icon that was fetched is remembered");
+
+    let fetched = Rc::new(crate::recipe::Recipe { icon: Some(Ok(vec![1])), ..(*recipe).clone() });
+    let chosen = AddChoices { name: Some("Mine".into()), version: Some("2.1-beta".into()), recipe: Some(fetched), ..Default::default() };
+    let plan = plan_add(&state, std::slice::from_ref(&script), chosen).unwrap().plan;
+    assert_eq!((plan.entry.name.as_str(), plan.version().version_name.as_str()), ("Mine", "2.1-beta"), "what's chosen comes first");
+    assert_eq!(plan.entry.icon_url.as_deref(), Some("https://example.com/icon.png"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_new_app_can_have_a_folder_of_its_own() {
+    let (root, script, state) = script_and_library("own-folder");
+    let own = root.join("drive");
+    let choices = |folder: &Path| AddChoices { folder: Some(folder.to_path_buf()), ..Default::default() };
+    let plan = |folder: &Path| plan_add(&state, std::slice::from_ref(&script), choices(folder));
+    assert!(plan(&own).err().unwrap().contains("isn't there"));
+    std::fs::create_dir_all(&own).unwrap();
+    let planned = plan(&own).unwrap().plan;
+    assert!(planned.core_folder().starts_with(&own), "{}", planned.core_folder().display());
+    assert_eq!(planned.entry.overrides.library_location.as_deref(), Some(own.as_path()));
+    let planned = plan(&state.defaults.library_location).unwrap().plan;
+    assert_eq!(planned.entry.overrides.library_location, None, "the library folder is just the library folder");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn installing_an_addition() {
     let (root, script, state) = script_and_library("install");
     let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
