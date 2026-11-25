@@ -105,8 +105,30 @@ pub struct Inspection {
     pub size: u64,
     /// For scripts: the program named on the `#!` line, e.g. `bash`.
     pub interpreter: Option<String>,
+    /// For programs: whether it uses a library for windows or graphics
+    /// (see `WINDOWED`), so it likely has a window.
+    pub windowed: bool,
     pub meta: Metadata,
 }
+
+/// Libraries only a program with a window uses (the start of their file
+/// names): toolkits, and what they draw with.
+const WINDOWED: [&str; 14] = [
+    "libgtk-",
+    "libgdk-",
+    "libQt5Gui",
+    "libQt6Gui",
+    "libSDL2",
+    "libSDL3",
+    "libSDL-1.2",
+    "libX11",
+    "libxcb.",
+    "libwayland-client",
+    "libGL.",
+    "libEGL",
+    "libvulkan",
+    "libglfw",
+];
 
 pub fn inspect(path: &Path) -> io::Result<Inspection> {
     inspect_as(path, None)
@@ -152,8 +174,26 @@ pub fn inspect_as(path: &Path, folder: Option<&str>) -> io::Result<Inspection> {
         kind,
         size: stat.len(),
         interpreter: if kind == Kind::Script { interpreter(&header) } else { None },
+        windowed: kind == Kind::Elf && uses_window(path),
         meta,
     })
+}
+
+/// Whether a program uses one of the `WINDOWED` libraries: named among
+/// the libraries it loads (in its `.dynstr` section, with the names of
+/// what it uses from them). Reads only that part of the file.
+fn uses_window(path: &Path) -> bool {
+    use object::{Object, ObjectSection};
+    let Ok(file) = File::open(path) else { return false };
+    let cache = object::read::ReadCache::new(&file);
+    let Ok(elf) = object::File::parse(&cache) else { return false };
+    let Some(data) = elf.section_by_name(".dynstr").and_then(|section| section.data().ok()) else { return false };
+    data.split(|&b| b == 0).any(is_windowed_library)
+}
+
+/// Whether `name` is a `WINDOWED` library's file name (`libSDL2-2.0.so.0`).
+fn is_windowed_library(name: &[u8]) -> bool {
+    WINDOWED.iter().any(|library| name.starts_with(library.as_bytes())) && name.windows(3).any(|w| w == b".so")
 }
 
 fn read_header(path: &Path) -> io::Result<Vec<u8>> {
@@ -225,6 +265,18 @@ pub fn fill(slot: &mut Option<String>, value: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_with_a_window_are_told_apart() {
+        for name in ["libSDL2-2.0.so.0", "libgtk-3.so.0", "libQt6Gui.so.6", "libX11.so.6", "libvulkan.so.1", "libGL.so.1"] {
+            assert!(is_windowed_library(name.as_bytes()), "{name}");
+        }
+        for name in ["libQt6Core.so.6", "libglib-2.0.so.0", "libGLU", "libssl.so.3", "SDL_CreateWindow", "libX11"] {
+            assert!(!is_windowed_library(name.as_bytes()), "{name}");
+        }
+        assert!(!uses_window(Path::new("/usr/bin/ls")), "a command-line tool");
+        assert!(!uses_window(Path::new("/nonexistent")));
+    }
 
     #[test]
     fn file_name_guesses() {

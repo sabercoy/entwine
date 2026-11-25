@@ -759,7 +759,9 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         overrides: details.overrides.clone().unwrap_or_default(),
         last_checked: None,
         retry_update: false,
-        desktop_entry: kind == AppType::AppImage,
+        // (Programs without a window, a server say, would be in the app
+        // launcher for nothing: see `Inspection::windowed`.)
+        desktop_entry: kind == AppType::AppImage || info.windowed,
         keywords: details.keywords.clone(),
         open_in_terminal: false,
         run_in: details.run_in.unwrap_or_default(),

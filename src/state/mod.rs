@@ -390,8 +390,9 @@ pub struct App {
     pub last_checked: Option<String>,
     /// Whether Entwine makes it a desktop entry, so it's in the desktop's
     /// app launcher (see `desktop_entry`):
-    /// on for AppImages added, off for programs and scripts, and for apps
-    /// added before Entwine did this.
+    /// on for AppImages added, and programs that have a window (see
+    /// `Inspection::windowed`); off for other programs and scripts, and for
+    /// apps added before Entwine did this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub desktop_entry: bool,
     /// Words its desktop entry is found by, besides its name, when searching

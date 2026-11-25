@@ -12,6 +12,7 @@ fn appimage(version: &str) -> Inspection {
         kind: Kind::AppImage,
         size: 1000,
         interpreter: None,
+        windowed: false,
         meta: Metadata {
             name: Some("PhotoCraft".into()),
             app_id: Some("ai.storyteller.photocraft".into()),
@@ -529,6 +530,7 @@ fn script(file_name: &str, size: u64) -> Inspection {
         kind: Kind::Script,
         size,
         interpreter: Some("bash".into()),
+        windowed: false,
         meta: Metadata { name: Some("backup".into()), version: Some("1.0".into()), ..Default::default() },
     }
 }
