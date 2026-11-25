@@ -238,8 +238,13 @@ fn matches(pattern: &str, name: &str) -> bool {
     ok[n.len()]
 }
 
-/// The folder downloads go in, until they're moved into the library.
-fn downloads() -> PathBuf {
+/// The folder downloads go in, until they're moved into the library (and
+/// archives are unpacked in: see `ops::addition_for`).
+pub fn downloads() -> PathBuf {
+    // (Never the real one in tests, as for `state::file_path`.)
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("entwine-test-downloads-{}", std::process::id()));
+    }
     glib::user_cache_dir().join(crate::APP_NAME).join("downloads")
 }
 

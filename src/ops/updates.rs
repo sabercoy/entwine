@@ -189,7 +189,47 @@ async fn install_download(store: &Store, name: &str, release: &Release, path: &P
     if release.sha256.as_ref().is_some_and(|expected| *expected != sha256) {
         return Err(Failure { stage: Stage::Checksum, why: "The download was damaged (it doesn't match GitHub's checksum); try again".into() });
     }
-    let mut info = inspect::inspect(path).map_err(|e| failed(format!("Couldn't read the download: {e}")))?;
+    // An archive: unpacked, its files added like a folder's.
+    let addition = match crate::archive::format_of(path) {
+        Some(_) => Some(addition_for(&[path.to_path_buf()], status).await.map_err(&failed)?),
+        None => None,
+    };
+    let result = install_inspected(store, name, release, path, addition.as_ref(), sha256, replaced, status).await;
+    // (The archive itself is the download, which is deleted.)
+    if let Some(addition) = &addition {
+        addition.discard();
+    }
+    result
+}
+
+/// `install_download`, once the download is checked (`sha256`), and
+/// unpacked if it's an archive (`addition`).
+#[allow(clippy::too_many_arguments)]
+async fn install_inspected(
+    store: &Store,
+    name: &str,
+    release: &Release,
+    path: &Path,
+    addition: Option<&Addition>,
+    sha256: String,
+    replaced: Option<String>,
+    status: &impl Fn(&str),
+) -> Result<Updated, Failure> {
+    let failed = Failure::at(Stage::Install);
+    let inspected = match addition {
+        // The same program as the version that runs, or the only one.
+        Some(addition) => {
+            let running = store.state.borrow().app(name).and_then(|app| app.active().map(|version| version.file_name.clone()));
+            let program = match running {
+                Some(program) if addition.programs.contains(&program) => program,
+                _ if addition.programs.len() == 1 => addition.programs[0].clone(),
+                _ => return Err(failed(format!("It has several programs, and none is where it was before: {}", addition.programs.join(", ")))),
+            };
+            addition.program(&program)
+        }
+        None => inspect::inspect(path),
+    };
+    let mut info = inspected.map_err(|e| failed(format!("Couldn't read the download: {e}")))?;
     // Named after the release's tag (not whatever the file says), like
     // every version that came from a release.
     let version = {
@@ -197,7 +237,7 @@ async fn install_download(store: &Store, name: &str, release: &Release, path: &P
         releases::version_name(release, state.app(name).ok_or_else(|| failed("It's no longer in the library".into()))?)
     };
     info.meta.version = Some(version.clone());
-    let mut plan = store.state.borrow().plan_update(&info, name).ok_or_else(|| failed("The downloaded file isn't a program".into()))?;
+    let mut plan = store.state.borrow().plan_update(&info, name, Some(sha256.clone())).ok_or_else(|| failed("The downloaded file isn't a program".into()))?;
     // So later checks know this file without reading it again.
     plan.entry.versions[0].sha256 = Some(sha256);
     plan.entry.versions[0].asset_id = Some(release.asset_id);
@@ -217,7 +257,10 @@ async fn install_download(store: &Store, name: &str, release: &Release, path: &P
         }
         Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. } => {}
     }
-    let items = [Item { from: info.path.clone(), to: plan.destination.clone() }];
+    let items = match addition {
+        Some(addition) => addition.items(&plan.core_folder()),
+        None => vec![Item { from: info.path.clone(), to: plan.destination.clone() }],
+    };
     let Installed { outcome, done, trashed } = install(store, &info, plan, &items, AddAction::Move, status).await.map_err(&failed)?;
     match outcome {
         Outcome::Active | Outcome::NotActive { .. } => Ok(Updated { version, outcome, done, replaced, trashed }),

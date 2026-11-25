@@ -65,14 +65,26 @@ pub(super) async fn add(store: &ops::Store, paths: &[PathBuf], to: Option<String
     if let Some(app) = to {
         choices.target = Target::VersionOf(find_app(&store.state.borrow(), &app)?);
     }
-    let ops::AddPlan { addition, info, plan, items, action } = ops::plan_add(&store.state.borrow(), paths, choices)?;
-    let ops::Installed { outcome, done, .. } = ops::install(store, &info, plan, &items, action, out.progress(String::new())).await?;
-    if action == AddAction::Move {
-        addition.tidy_up();
-    }
-    match outcome {
-        Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. } | Outcome::AlreadyKnown => Ok(done),
-        _ => Err(done.message),
+    let addition = ops::addition_for(paths, out.progress(String::new())).await?;
+    let ops::AddPlan { addition, info, plan, items, action } = ops::plan_addition(&store.state.borrow(), addition, choices)?;
+    let installed = ops::install(store, &info, plan, &items, addition.moves_files(action), out.progress(String::new())).await;
+    match installed {
+        Ok(ops::Installed { outcome: Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. }, done, .. }) => {
+            addition.tidy_up(action);
+            Ok(done)
+        }
+        Ok(ops::Installed { outcome: Outcome::AlreadyKnown, done, .. }) => {
+            addition.discard();
+            Ok(done)
+        }
+        Ok(ops::Installed { done, .. }) => {
+            addition.discard();
+            Err(done.message)
+        }
+        Err(why) => {
+            addition.discard();
+            Err(why)
+        }
     }
 }
 
@@ -95,8 +107,11 @@ pub(super) async fn add_recipe(store: &ops::Store, mut recipe: Recipe, mut choic
     let icon = recipe.icon.clone().and_then(Result::ok);
     choices.recipe = Some(std::rc::Rc::new(recipe));
     choices.action = Some(AddAction::Move);
-    let planned = ops::plan_add(&store.state.borrow(), std::slice::from_ref(&path), choices);
-    let ops::AddPlan { info, plan, items, action, .. } = match planned {
+    let planned = match ops::addition_for(std::slice::from_ref(&path), out.progress(String::new())).await {
+        Ok(addition) => ops::plan_addition(&store.state.borrow(), addition, choices),
+        Err(why) => Err(why),
+    };
+    let ops::AddPlan { addition, info, plan, items, action } = match planned {
         Ok(planned) => planned,
         Err(why) => {
             // Nothing will use what was downloaded.
@@ -105,10 +120,21 @@ pub(super) async fn add_recipe(store: &ops::Store, mut recipe: Recipe, mut choic
         }
     };
     let name = plan.entry.name.clone();
-    let ops::Installed { outcome, mut done, .. } = ops::install(store, &info, plan, &items, action, out.progress(String::new())).await?;
-    if outcome != Outcome::NewApp {
-        return Err(done.message);
-    }
+    let installed = ops::install(store, &info, plan, &items, addition.moves_files(action), out.progress(String::new())).await;
+    let mut done = match installed {
+        Ok(ops::Installed { outcome: Outcome::NewApp, done, .. }) => {
+            addition.tidy_up(action);
+            done
+        }
+        Ok(ops::Installed { done, .. }) => {
+            addition.discard();
+            return Err(done.message);
+        }
+        Err(why) => {
+            addition.discard();
+            return Err(why);
+        }
+    };
     if let Some(icon) = icon {
         let folder = store.state.borrow().app_folder(&name);
         if let Some(Err(e)) = folder.map(|folder| files::save_icon(&folder, &icon)) {

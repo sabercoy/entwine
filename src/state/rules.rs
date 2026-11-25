@@ -157,6 +157,9 @@ pub struct Details {
     pub launch_options: Option<String>,
     /// Search keywords, for a new app (see `App::keywords`).
     pub keywords: Vec<String>,
+    /// The SHA-256 of what it came as, if it's known: then a version with
+    /// a different one is never taken for it (see `has_version`).
+    pub sha256: Option<String>,
 }
 
 impl Details {
@@ -180,6 +183,7 @@ impl Details {
             run_in: None,
             launch_options: None,
             keywords: Vec::new(),
+            sha256: None,
         }
     }
 }
@@ -227,9 +231,10 @@ pub struct Committed {
 impl State {
     /// The plan for a downloaded update of the app named `name`.
     /// Returns `None` for files that aren't apps (folders, archives, ...).
-    pub fn plan_update(&self, info: &Inspection, name: &str) -> Option<Plan> {
+    pub fn plan_update(&self, info: &Inspection, name: &str, sha256: Option<String>) -> Option<Plan> {
         let target = Target::VersionOf(name.to_string());
         let mut details = self.details(info, &target);
+        details.sha256 = sha256;
         // An update leaves the app's settings as they are.
         details.overrides = None;
         details.run_in = None;
@@ -743,7 +748,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
             file_name: info.file_name.clone(),
             size: info.size,
             added: timestamp_now(),
-            sha256: None,
+            sha256: details.sha256.clone(),
             asset_id: None,
             missing: false,
         }],
@@ -786,8 +791,11 @@ fn now(pattern: &str) -> String {
 /// adding it again restores it.)
 fn has_version(app: &App, version: &Version) -> bool {
     app.versions.iter().any(|v| {
+        // (Known to be different files: an app from an archive keeps its
+        // program's name, and maybe its size, when just its other files change.)
+        let different = matches!((&v.sha256, &version.sha256), (Some(a), Some(b)) if a != b);
         !v.missing
-            && (v.version_name == version.version_name || (v.file_name == version.file_name && v.size == version.size))
+            && (v.version_name == version.version_name || (v.file_name == version.file_name && v.size == version.size && !different))
     })
 }
 

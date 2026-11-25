@@ -209,7 +209,11 @@ pub fn show(
         keep,
         action: combo_row(
             "When added",
-            &["Copy it into the library", "Move it into the library"],
+            // (Its files are always moved from where it was unpacked.)
+            &match addition.archive {
+                Some(_) => ["Keep the archive", "Delete the archive"],
+                None => ["Copy it into the library", "Move it into the library"],
+            },
             ACTIONS.iter().position(|a| *a == state.add_action).unwrap_or(0),
             |_| true,
         ),
@@ -234,7 +238,11 @@ pub fn show(
     }
 
     let is_appimage = matches!(info.kind, Kind::AppImage | Kind::AppImageLegacy);
-    let guessed_from = if addition.folder { "the folder's name" } else { "the file name" };
+    let guessed_from = match (&addition.archive, addition.folder) {
+        (Some(_), _) => "the archive's name",
+        (None, true) => "the folder's name",
+        (None, false) => "the file name",
+    };
     let app = adw::PreferencesGroup::builder()
         .title("App")
         .description(if job.recipe.is_some() {
@@ -414,7 +422,8 @@ pub fn show(
 /// files come with the program (see `Addition::brings_files`), so it says why.
 fn files_group(form: &Form, addition: &Addition, run_in_suggested: bool) -> adw::PreferencesGroup {
     let (title, mut description) = if addition.folder {
-        ("In the Folder", format!("Everything in {} goes into the version, as it is: each version has its own.", addition.name()))
+        let title = if addition.archive.is_some() { "In the Archive" } else { "In the Folder" };
+        (title, format!("Everything in {} goes into the version, as it is: each version has its own.", addition.name()))
     } else {
         ("Files", "The program, and everything added with it, go into the version together: each version has its own.".to_string())
     };
@@ -474,6 +483,8 @@ impl Form {
             run_in: RunIn::ALL.get(self.run_in.selected() as usize).copied(),
             launch_options: launch_check.map(|()| Some(launch_options))?,
             keywords: crate::state::parse_keywords(&self.keywords.text()),
+            // Set by `evaluate`, from the job.
+            sha256: None,
         })
     }
 
@@ -493,6 +504,7 @@ impl Form {
             Ok(details) => details,
             Err(problem) => return (None, problem, false),
         };
+        details.sha256 = job.addition.archive.as_ref().map(|archive| archive.sha256.clone());
         let own = job.location.borrow();
         if let (Some(own), Some(overrides)) = (own.as_ref(), details.overrides.as_mut()) {
             overrides.library_location = Some(own.path.clone());
@@ -502,7 +514,7 @@ impl Form {
         let Some(plan) = state.plan_with(&info, &details, &job.target) else {
             return (None, "It isn't a program".into(), false);
         };
-        let (mut text, ok) = describe(&plan, self.add_action(), job.addition.entries.len());
+        let (mut text, ok) = describe(&plan, self.add_action(), &job.addition);
         if !ok {
             return (Some(plan), text, false);
         }
@@ -590,7 +602,9 @@ fn hero(ctx: &Ctx, job: &Job, chosen: &Rc<RefCell<Option<Vec<u8>>>>, recipe_icon
     if let Some(interpreter) = &info.interpreter {
         facts += &format!(" ({interpreter})");
     }
-    facts = if job.addition.folder {
+    facts = if job.addition.archive.is_some() {
+        format!("Archive · {facts}")
+    } else if job.addition.folder {
         format!("Folder · {facts}")
     } else {
         format!("{facts} · {}", glib::format_size(info.size))
@@ -748,16 +762,18 @@ fn optional(row: &adw::EntryRow) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// What adding a planned program (with `files` things in all going into
-/// its version) will do, and whether it can be added at all.
-fn describe(plan: &Plan, action: AddAction, files: usize) -> (String, bool) {
+/// What adding a planned program (with everything else in `addition`
+/// going into its version) will do, and whether it can be added at all.
+fn describe(plan: &Plan, action: AddAction, addition: &Addition) -> (String, bool) {
     let name = &plan.entry.name;
     let version = &plan.version().version_name;
-    let verb = match action {
-        AddAction::Copy => "copied",
-        AddAction::Move => "moved",
+    let verb = match (&addition.archive, action) {
+        (Some(_), _) => "unpacked",
+        (None, AddAction::Copy) => "copied",
+        (None, AddAction::Move) => "moved",
     };
     let folder = home_relative(&plan.core_folder());
+    let files = addition.entries.len();
     let what = if files > 1 || plan.version().file_name.contains('/') { "Its files" } else { "Its file" };
     let destination = format!("{what} will be {verb} to {folder}.");
     match &plan.outcome {

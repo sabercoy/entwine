@@ -35,12 +35,55 @@ pub struct AddPlan {
     pub action: AddAction,
 }
 
-/// Work out adding files (or a folder) to the library, as one app's
-/// version, as the Add to Library form does with what it suggests, and
-/// `choices` in place of what's typed into it. Nothing changes yet: `Err`
-/// says why it can't be added.
+/// What's given to add, ready to be planned (see `plan_addition`): an
+/// archive given on its own is unpacked first, into the downloads folder
+/// (cleared when Entwine starts), and added like a folder. `status` hears
+/// that it's being unpacked.
+pub async fn addition_for(paths: &[PathBuf], status: impl Fn(&str)) -> Result<Addition, String> {
+    let archive = match paths {
+        [one] if crate::archive::format_of(one).is_some() => one.clone(),
+        _ => return Addition::new(paths),
+    };
+    let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    status(&format!("Unpacking {name}…"));
+    let sha256 = files::sha256(&archive).await.map_err(|e| format!("Couldn't read {name}: {e}"))?;
+    static UNPACKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = UNPACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch = releases::downloads().join(format!("unpacked-{}-{n}", std::process::id()));
+    // Named like the archive: its name and version are guessed from that.
+    let folder = scratch.join(crate::archive::stem(&name));
+    let (from, into) = (archive.clone(), folder.clone());
+    let unpacked = gio::spawn_blocking(move || crate::archive::unpack(&from, &into)).await;
+    if let Err(why) = unpacked.unwrap_or_else(|_| Err(format!("Couldn't unpack {name}"))) {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(why);
+    }
+    Addition::unpacked(&folder, crate::add::addition::Unpacked { path: archive, sha256, scratch })
+}
+
+/// `plan_addition`, for files (or a folder) that aren't an archive.
+#[cfg(test)]
 pub fn plan_add(state: &State, paths: &[PathBuf], choices: AddChoices) -> Result<AddPlan, String> {
-    let addition = Addition::new(paths)?;
+    plan_addition(state, Addition::new(paths)?, choices)
+}
+
+/// Work out adding files (or a folder, or an unpacked archive) to the
+/// library, as one app's version, as the Add to Library form does with
+/// what it suggests, and `choices` in place of what's typed into it.
+/// Nothing changes yet: `Err` says why it can't be added (and what an
+/// archive was unpacked into is deleted).
+pub fn plan_addition(state: &State, addition: Addition, choices: AddChoices) -> Result<AddPlan, String> {
+    let planned = plan_with_choices(state, &addition, choices);
+    match planned {
+        Ok((info, plan, items, action)) => Ok(AddPlan { addition, info, plan, items, action }),
+        Err(why) => {
+            addition.discard();
+            Err(why)
+        }
+    }
+}
+
+fn plan_with_choices(state: &State, addition: &Addition, choices: AddChoices) -> Result<(Inspection, Plan, Vec<Item>, AddAction), String> {
     let program = match choices.program {
         Some(program) if addition.programs.contains(&program) => program,
         Some(program) => {
@@ -74,6 +117,7 @@ pub fn plan_add(state: &State, paths: &[PathBuf], choices: AddChoices) -> Result
     if choices.asset_pattern.is_some() {
         details.asset_pattern = choices.asset_pattern;
     }
+    details.sha256 = addition.archive.as_ref().map(|archive| archive.sha256.clone());
     // The library folder given as its own is just the library folder.
     let own_folder = choices.folder.filter(|folder| *folder != state.defaults.library_location);
     if let Some(folder) = &own_folder {
@@ -102,6 +146,7 @@ pub fn plan_add(state: &State, paths: &[PathBuf], choices: AddChoices) -> Result
             Ok(_) => {}
         }
     }
+    addition.stamp(&mut plan);
     if let Some(recipe) = &choices.recipe {
         recipe.stamp(&mut plan);
         // Remembered, so the icon can be fetched again if it's lost.
@@ -111,7 +156,7 @@ pub fn plan_add(state: &State, paths: &[PathBuf], choices: AddChoices) -> Result
     }
     let items = addition.items(&plan.core_folder());
     let action = choices.action.unwrap_or(state.add_action);
-    Ok(AddPlan { addition, info, plan, items, action })
+    Ok((info, plan, items, action))
 }
 
 /// Where a refusal's advice is for: what to do differently depends on

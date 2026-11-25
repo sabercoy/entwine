@@ -668,7 +668,7 @@ fn form_starts_with_an_existing_apps_settings_and_updates_keep_them() {
     assert_eq!(details.launch_options.as_deref(), Some("%command% -f"));
 
     // An update (which plans without the form) leaves them as they are.
-    let plan = state.plan_update(&appimage("2.0"), "PhotoCraft").unwrap();
+    let plan = state.plan_update(&appimage("2.0"), "PhotoCraft", None).unwrap();
     state.commit_plan(plan);
     assert_eq!(state.app("PhotoCraft").unwrap().overrides, own);
     assert_eq!(state.app("PhotoCraft").unwrap().launch_options, "%command% -f");

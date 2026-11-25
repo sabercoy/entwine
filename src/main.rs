@@ -4,6 +4,7 @@
 mod add;
 mod app_page;
 mod appimage;
+mod archive;
 mod cli;
 mod desktop_entry;
 mod files;

@@ -116,19 +116,43 @@ pub fn add_files(ctx: &Ctx, files: &[gio::File], target: Target, on_done: Option
     }
 }
 
-/// Inspect one app's files (or folder) and queue them for the Add to
-/// Library form, with a row in Recent.
+/// Inspect one app's files (or folder, or archive: unpacked first) and
+/// queue them for the Add to Library form, with a row in Recent.
 fn queue(ctx: &Ctx, paths: Vec<PathBuf>, target: Target, on_done: Option<OnDone>, recipe: Option<Rc<Recipe>>) {
+    if let [archive] = &paths[..]
+        && crate::archive::format_of(archive).is_some()
+    {
+        let row = simple_row(&archive.display().to_string(), "Unpacking…", "package-x-generic-symbolic");
+        ctx.recent.prepend(&row);
+        glib::spawn_future_local(glib::clone!(
+            #[strong] ctx,
+            async move {
+                // Its form is to come: until then the Library waits for it
+                // (see `show_in_library`).
+                let _unpacking = Downloading::start(&ctx.waiting);
+                let status = |status: &str| row.set_subtitle(&format!("{}\n{status}", paths[0].display()));
+                let addition = ops::addition_for(&paths, status).await;
+                ctx.recent.remove(&row);
+                queue_addition(&ctx, &paths, addition, target, on_done, recipe);
+            }
+        ));
+        return;
+    }
+    queue_addition(ctx, &paths, Addition::new(&paths), target, on_done, recipe);
+}
+
+/// `queue`, once what's given has been looked at (`addition`).
+fn queue_addition(ctx: &Ctx, paths: &[PathBuf], addition: Result<Addition, String>, target: Target, on_done: Option<OnDone>, recipe: Option<Rc<Recipe>>) {
     let list = &ctx.recent;
-    let addition = match Addition::new(&paths) {
+    let addition = match addition {
         Ok(addition) => addition,
         Err(problem) => {
-            let shown = match &paths[..] {
+            let shown = match paths {
                 [one] => one.display().to_string(),
                 [first, ..] => format!("{} and {} more", first.display(), paths.len() - 1),
                 [] => String::new(),
             };
-            let icon = if matches!(&paths[..], [one] if one.is_dir()) { "folder" } else { "text-x-generic" };
+            let icon = if matches!(paths, [one] if one.is_dir()) { "folder" } else { "text-x-generic" };
             list.prepend(&simple_row(&shown, &format!("Not added: {problem}"), icon));
             ctx.toast(&format!("Not added: {problem}"));
             return;
@@ -137,6 +161,7 @@ fn queue(ctx: &Ctx, paths: Vec<PathBuf>, target: Target, on_done: Option<OnDone>
     let mut info = match addition.program(&addition.programs[0]) {
         Ok(info) => info,
         Err(e) => {
+            addition.discard();
             list.prepend(&simple_row(&addition.source(), &format!("Can't read: {e}"), "dialog-error-symbolic"));
             ctx.toast(&format!("Couldn't read {}: {e}", addition.programs[0]));
             return;
@@ -392,6 +417,7 @@ fn show_next(ctx: &Ctx) {
                         let form::Chosen { mut plan, info, action, icon, icon_url, items } = chosen;
                         // Remembered, so the icon can be fetched again if it's lost.
                         plan.entry.icon_url = icon_url;
+                        addition.stamp(&mut plan);
                         if let Some(recipe) = &recipe {
                             recipe.stamp(&mut plan);
                         }
@@ -401,9 +427,10 @@ fn show_next(ctx: &Ctx) {
                             row.set_status(status);
                             last.replace(status.to_string());
                         };
-                        let outcome = install(&ctx, &info, plan, &items, action, status).await;
-                        if outcome.is_some() && action == AddAction::Move {
-                            addition.tidy_up();
+                        let outcome = install(&ctx, &info, plan, &items, addition.moves_files(action), status).await;
+                        match outcome {
+                            Some(Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. }) => addition.tidy_up(action),
+                            _ => addition.discard(),
                         }
                         if let Some(Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. }) = outcome
                             && let Some(icon) = icon

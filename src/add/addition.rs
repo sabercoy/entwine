@@ -4,7 +4,8 @@
 //! `core` folder, so each version has its own.
 //!
 //! A single folder is the exception: what's in it is the version, laid out
-//! as it is, with the program somewhere inside.
+//! as it is, with the program somewhere inside. So is an archive on its
+//! own, once it's unpacked into a folder (see `ops::addition_for`).
 
 use std::fs;
 use std::io;
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::files::Item;
 use crate::inspect::{self, Inspection, Kind};
+use crate::state::AddAction;
 
 /// Something going into the version: a dropped file or folder, or (for a
 /// single dropped folder) something in it.
@@ -39,6 +41,21 @@ pub struct Addition {
     /// How many of the dropped files are AppImages: each usually an app of
     /// its own, so several are likely a mistake.
     pub appimages: usize,
+    /// The archive it was unpacked from: then `paths` is the folder it was
+    /// unpacked into, which only Entwine uses.
+    pub archive: Option<Unpacked>,
+}
+
+/// An archive, unpacked (see `Addition::archive`).
+#[derive(Debug, Clone)]
+pub struct Unpacked {
+    /// The archive itself.
+    pub path: PathBuf,
+    /// Its SHA-256, so a release's file is known as the version it became.
+    pub sha256: String,
+    /// The folder to delete once it's added (or isn't): the folder it was
+    /// unpacked into, or what that's in.
+    pub scratch: PathBuf,
 }
 
 /// How deep, and through how much, to look for programs in a folder.
@@ -58,7 +75,7 @@ impl Addition {
                 return Err(format!("There's no program in {}", name_of(folder)));
             }
             let entries = folder_entries(folder).map_err(|e| can_t_read(folder, e))?;
-            return Ok(Addition { paths: paths.to_vec(), folder: true, programs, entries, appimages: 0 });
+            return Ok(Addition { paths: paths.to_vec(), folder: true, programs, entries, appimages: 0, archive: None });
         }
 
         let several = paths.len() > 1;
@@ -102,11 +119,30 @@ impl Addition {
                 _ => "None of them is a program, or has one in it".to_string(),
             });
         }
-        Ok(Addition { paths: paths.to_vec(), folder: false, programs, entries, appimages })
+        Ok(Addition { paths: paths.to_vec(), folder: false, programs, entries, appimages, archive: None })
+    }
+
+    /// What's in an archive, unpacked into `folder` (named like the archive,
+    /// for the name and version it suggests): as a folder dropped on its own.
+    pub fn unpacked(folder: &Path, archive: Unpacked) -> Result<Addition, String> {
+        match Addition::new(&[folder.to_path_buf()]) {
+            Ok(addition) => Ok(Addition { archive: Some(archive), ..addition }),
+            Err(problem) => {
+                let _ = fs::remove_dir_all(&archive.scratch);
+                // (Said of the archive, not the folder it was unpacked into.)
+                Err(match problem.starts_with("There's no program") {
+                    true => format!("There's no program in {}", name_of(&archive.path)),
+                    false => problem,
+                })
+            }
+        }
     }
 
     /// What was dropped, by its name: "tool.sh", or "tool.sh and 2 more".
     pub fn name(&self) -> String {
+        if let Some(archive) = &self.archive {
+            return name_of(&archive.path);
+        }
         let first = self.paths.first().map(|path| name_of(path)).unwrap_or_default();
         match self.paths.len() {
             0 | 1 => first,
@@ -116,6 +152,9 @@ impl Addition {
 
     /// Where it was dropped from: "~/Downloads/tool.sh", with "and 2 more".
     pub fn source(&self) -> String {
+        if let Some(archive) = &self.archive {
+            return archive.path.display().to_string();
+        }
         let first = self.paths.first().map(|path| path.display().to_string()).unwrap_or_default();
         match self.paths.len() {
             0 | 1 => first,
@@ -125,12 +164,20 @@ impl Addition {
 
     /// Inspect one of `programs`. Its `file_name` is its path within the
     /// version folder. In a folder, its name and version are guessed from
-    /// the folder's name.
+    /// the folder's name. From an archive, the release file pattern is
+    /// suggested from its name: the version in it a `*`.
     pub fn program(&self, program: &str) -> io::Result<Inspection> {
         if self.folder {
             let folder = &self.paths[0];
             let mut info = inspect::inspect_as(&folder.join(program), Some(&name_of(folder)))?;
             info.file_name = program.to_string();
+            if let Some(archive) = &self.archive
+                && info.meta.asset_pattern.is_none()
+            {
+                let name = name_of(&archive.path);
+                info.meta.asset_pattern =
+                    info.meta.version.as_deref().filter(|version| !version.is_empty() && name.contains(version)).map(|version| name.replacen(version, "*", 1));
+            }
             return Ok(info);
         }
         let (top, within) = program.split_once('/').map_or((program, None), |(top, within)| (top, Some(within)));
@@ -151,11 +198,30 @@ impl Addition {
         program == entry.name || program.strip_prefix(&entry.name).is_some_and(|rest| rest.starts_with('/'))
     }
 
-    /// Whether other files come with the program (a folder, or several
-    /// files). It may look for them in the folder it's started in, so a new
-    /// app is suggested to run in its version's folder.
+    /// Whether other files come with the program (several things, or a
+    /// folder with the program in it). It may look for them in the folder
+    /// it's started in, so a new app is suggested to run in its version's
+    /// folder.
     pub fn brings_files(&self) -> bool {
-        self.folder || self.entries.len() > 1
+        self.entries.len() > 1 || self.entries.iter().any(|entry| entry.folder)
+    }
+
+    /// What adding it remembers of the archive it came from: so update
+    /// checks know a release's file (the archive) as this version.
+    pub fn stamp(&self, plan: &mut crate::state::Plan) {
+        if let Some(archive) = &self.archive {
+            plan.entry.versions[0].sha256 = Some(archive.sha256.clone());
+        }
+    }
+
+    /// How its files go into the library: moved from where an archive was
+    /// unpacked (`chosen` is then what's done with the archive: see
+    /// `tidy_up`), else as `chosen`.
+    pub fn moves_files(&self, chosen: AddAction) -> AddAction {
+        match self.archive {
+            Some(_) => AddAction::Move,
+            None => chosen,
+        }
     }
 
     /// What to copy or move where: everything into the version's `core`
@@ -164,10 +230,29 @@ impl Addition {
         self.entries.iter().map(|entry| Item { from: entry.from.clone(), to: core_folder.join(&entry.name) }).collect()
     }
 
-    /// After moving: the dropped folder, now that everything in it went.
-    pub fn tidy_up(&self) {
-        if self.folder {
-            let _ = fs::remove_dir(&self.paths[0]);
+    /// Once it's added, as `chosen`: the archive moved in (deleted, now
+    /// that it's unpacked) or copied (kept), and what it was unpacked into
+    /// deleted. A dropped folder moved in: the folder, now that everything
+    /// in it went.
+    pub fn tidy_up(&self, chosen: AddAction) {
+        match &self.archive {
+            Some(archive) => {
+                self.discard();
+                if chosen == AddAction::Move {
+                    let _ = fs::remove_file(&archive.path);
+                }
+            }
+            None if self.folder && chosen == AddAction::Move => {
+                let _ = fs::remove_dir(&self.paths[0]);
+            }
+            None => {}
+        }
+    }
+
+    /// When it isn't added: what an archive was unpacked into, deleted.
+    pub fn discard(&self) {
+        if let Some(archive) = &self.archive {
+            let _ = fs::remove_dir_all(&archive.scratch);
         }
     }
 }

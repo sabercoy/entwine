@@ -201,7 +201,7 @@ fn installing_an_addition() {
     let AddPlan { addition, info, plan, items, action } = plan_add(&store.state.borrow(), &paths, choices).unwrap();
     let installing = install(&store, &info, plan, &items, action, |_| {});
     let Installed { outcome, done, .. } = glib::MainContext::new().block_on(installing).unwrap();
-    addition.tidy_up();
+    addition.tidy_up(action);
     assert_eq!(outcome, Outcome::NewApp, "{}", done.message);
     assert!(done.problems.is_empty(), "{:?}", done.problems);
     assert_eq!(store.installing.get(), 0);
@@ -312,6 +312,66 @@ fn a_refusal_says_what_to_do_where_it_was_tried() {
     assert!(command_line.contains("--to \"Foo\""), "{command_line}");
     assert_eq!(refused(&belongs, "Bar", "2.0", None).unwrap(), "“Foo” is already in the library, and this is a version of it");
     assert_eq!(refused(&Outcome::Active, "Foo", "2.0", Some(Via::Window)), None, "not refused");
+}
+
+/// A `.tar.gz` of `files` (name, content) in a folder named `top`: those
+/// starting `#!` runnable.
+fn tar_gz(path: &Path, top: &str, files: &[(&str, &str)]) {
+    let gz = flate2::write::GzEncoder::new(std::fs::File::create(path).unwrap(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    for (name, content) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(if content.starts_with("#!") { 0o755 } else { 0o644 });
+        header.set_size(content.len() as u64);
+        tar.append_data(&mut header, format!("{top}/{name}"), content.as_bytes()).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap();
+}
+
+#[test]
+fn adding_and_updating_from_archives() {
+    let (root, _, state) = script_and_library("archive");
+    let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
+    fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+        glib::MainContext::new().block_on(future)
+    }
+    let archive = root.join("download/Tool-1.0-linux.tar.gz");
+    tar_gz(&archive, "Tool-1.0", &[("tool", "#!/bin/sh\necho one\n"), ("assets/data", "one")]);
+    let addition = wait(addition_for(std::slice::from_ref(&archive), |_| {})).unwrap();
+    let choices = AddChoices { action: Some(AddAction::Copy), ..Default::default() };
+    let AddPlan { addition, info, plan, items, action } = plan_addition(&store.state.borrow(), addition, choices).unwrap();
+    assert_eq!((plan.entry.name.as_str(), plan.version().version_name.as_str()), ("Tool", "1.0"), "named like the archive");
+    assert_eq!(plan.version().file_name, "tool");
+    assert_eq!(plan.entry.asset_pattern.as_deref(), Some("Tool-*-linux.tar.gz"), "its releases' files are named like it");
+    assert_eq!(plan.entry.run_in, RunIn::Version, "it came with files");
+    assert!(plan.version().sha256.is_some(), "the archive's, so its release is known");
+    let installed = wait(install(&store, &info, plan, &items, addition.moves_files(action), |_| {})).unwrap();
+    assert_eq!(installed.outcome, Outcome::NewApp, "{}", installed.done.message);
+    addition.tidy_up(action);
+    let core = |version: &str| store.state.borrow().core_folder("Tool", version).unwrap();
+    assert_eq!(std::fs::read_to_string(core("1.0").join("assets/data")).unwrap(), "one");
+    assert!(archive.is_file(), "kept, as it was copied");
+    assert!(!addition.paths[0].exists(), "what it was unpacked into is gone");
+
+    // Its next release, an archive too: the same program, and its files.
+    store.state.borrow_mut().app_mut("Tool").unwrap().source_url = Some("https://github.com/owner/tool".into());
+    let next = root.join("Tool-2.0-linux.tar.gz");
+    tar_gz(&next, "Tool-2.0", &[("tool", "#!/bin/sh\necho two\n"), ("assets/data", "two")]);
+    let release = Release {
+        version: "2.0".into(),
+        published: String::new(),
+        page: None,
+        file_name: "Tool-2.0-linux.tar.gz".into(),
+        url: String::new(),
+        size: 0,
+        asset_id: 8,
+        sha256: None,
+    };
+    let updated = wait(install_file(&store, "Tool", &release, crate::update_log::Origin::CommandLine, &next)).unwrap();
+    assert_eq!(updated.outcome, Outcome::Active, "{}", updated.done.message);
+    assert_eq!(std::fs::read_to_string(core("2.0").join("assets/data")).unwrap(), "two");
+    assert!(core("2.0").join("tool").is_file());
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
