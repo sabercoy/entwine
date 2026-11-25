@@ -160,6 +160,9 @@ pub struct Details {
     /// The SHA-256 of what it came as, if it's known: then a version with
     /// a different one is never taken for it (see `has_version`).
     pub sha256: Option<String>,
+    /// Whether a new app is in the app launcher (see `App::desktop_entry`);
+    /// `None`: as suits what it is.
+    pub desktop_entry: Option<bool>,
 }
 
 impl Details {
@@ -184,6 +187,7 @@ impl Details {
             launch_options: None,
             keywords: Vec::new(),
             sha256: None,
+            desktop_entry: None,
         }
     }
 }
@@ -761,7 +765,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         retry_update: false,
         // (Programs without a window, a server say, would be in the app
         // launcher for nothing: see `Inspection::windowed`.)
-        desktop_entry: kind == AppType::AppImage || info.windowed,
+        desktop_entry: details.desktop_entry.unwrap_or(kind == AppType::AppImage || info.windowed),
         keywords: details.keywords.clone(),
         open_in_terminal: false,
         run_in: details.run_in.unwrap_or_default(),

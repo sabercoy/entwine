@@ -13,7 +13,8 @@
 //!   "iconUrl": "https://photocraft.example/icon.svg",
 //!   "keywords": ["photo", "image", "editor"],
 //!   "runIn": "home",
-//!   "launchOptions": "--no-telemetry"
+//!   "launchOptions": "--no-telemetry",
+//!   "desktopEntry": true
 //! }
 //! ```
 //!
@@ -66,6 +67,12 @@ pub struct Recipe {
     pub run_in: Option<RunIn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_options: Option<String>,
+    /// Whether it's in the app launcher (see `App::desktop_entry`). Without
+    /// it, as for any app added: for one that has a window, if that can be
+    /// told (a program that only loads its window's libraries once it's
+    /// running can't be).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_entry: Option<bool>,
     /// The release downloaded for it (not part of a recipe), with the
     /// SHA-256 of what was downloaded.
     #[serde(skip)]
@@ -144,6 +151,10 @@ impl Recipe {
             keywords: app.keywords.clone(),
             run_in: Some(app.run_in),
             launch_options: Some(app.launch_options.clone()).filter(|options| !options.is_empty()),
+            // Only for one that may not be told to have a window: an
+            // AppImage starts with it on anyway. (And not off: an app added
+            // before Entwine made desktop entries has it off.)
+            desktop_entry: (app.desktop_entry && app.kind != crate::state::AppType::AppImage).then_some(true),
             release: None,
             icon: None,
         })
@@ -193,6 +204,9 @@ impl Recipe {
         }
         if self.launch_options.is_some() {
             details.launch_options = self.launch_options.clone();
+        }
+        if self.desktop_entry.is_some() {
+            details.desktop_entry = self.desktop_entry;
         }
     }
 
@@ -272,6 +286,17 @@ mod tests {
         assert!(json.contains(r#""schemaVersion": 1"#));
         assert!(!json.contains("/mnt/mine") && !json.contains("versionLimit") && !json.contains("release\""));
         assert_eq!(Recipe::parse(&json).unwrap(), recipe, "and reads back the same");
+
+        assert_eq!(recipe.desktop_entry, None, "an AppImage's starts on anyway");
+
+        // A program that's in the app launcher: it says so, as one may not
+        // be told to have a window.
+        let program: App = serde_json::from_value(serde_json::json!({
+            "name": "Krokiet", "type": "program", "sourceUrl": "https://github.com/qarmin/czkawka", "desktopEntry": true,
+            "versions": [{ "versionName": "1.0", "fileName": "linux_krokiet_x86_64", "size": 1, "added": "" }]
+        }))
+        .unwrap();
+        assert_eq!(Recipe::of(&program).unwrap().desktop_entry, Some(true));
 
         // Nothing to download from: no recipe.
         let local: App = serde_json::from_value(serde_json::json!({ "name": "Tool", "type": "program" })).unwrap();

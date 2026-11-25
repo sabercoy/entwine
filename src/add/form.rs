@@ -485,6 +485,7 @@ impl Form {
             keywords: crate::state::parse_keywords(&self.keywords.text()),
             // Set by `evaluate`, from the job.
             sha256: None,
+            desktop_entry: None,
         })
     }
 
@@ -505,6 +506,8 @@ impl Form {
             Err(problem) => return (None, problem, false),
         };
         details.sha256 = job.addition.archive.as_ref().map(|archive| archive.sha256.clone());
+        // (Not in the form: the recipe's, if it says.)
+        details.desktop_entry = job.recipe.as_ref().and_then(|recipe| recipe.desktop_entry);
         let own = job.location.borrow();
         if let (Some(own), Some(overrides)) = (own.as_ref(), details.overrides.as_mut()) {
             overrides.library_location = Some(own.path.clone());

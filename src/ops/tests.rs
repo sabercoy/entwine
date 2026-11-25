@@ -145,7 +145,7 @@ fn planning_an_addition_from_a_recipe() {
     let (root, script, state) = script_and_library("recipe");
     let mut recipe = crate::recipe::Recipe::parse(
         r#"{ "name": "Tool Kit", "sourceUrl": "https://github.com/someone/tool", "runIn": "data",
-             "launchOptions": "--fast", "iconUrl": "https://example.com/icon.png" }"#,
+             "launchOptions": "--fast", "iconUrl": "https://example.com/icon.png", "desktopEntry": true }"#,
     )
     .unwrap();
     recipe.release = Some(Release {
@@ -167,6 +167,7 @@ fn planning_an_addition_from_a_recipe() {
     assert_eq!(plan.entry.source_url.as_deref(), Some("https://github.com/someone/tool"));
     assert_eq!((plan.version().sha256.as_deref(), plan.version().asset_id), (Some("abc"), Some(7)), "known to update checks");
     assert_eq!(plan.entry.icon_url, None, "only an icon that was fetched is remembered");
+    assert!(plan.entry.desktop_entry, "as the recipe says, though a script starts without one");
 
     let fetched = Rc::new(crate::recipe::Recipe { icon: Some(Ok(vec![1])), ..(*recipe).clone() });
     let chosen = AddChoices { name: Some("Mine".into()), version: Some("2.1-beta".into()), recipe: Some(fetched), ..Default::default() };
