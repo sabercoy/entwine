@@ -58,7 +58,7 @@ pub async fn addition_for(paths: &[PathBuf], status: impl Fn(&str)) -> Result<Ad
         let _ = std::fs::remove_dir_all(&scratch);
         return Err(why);
     }
-    Addition::unpacked(&folder, crate::add::addition::Unpacked { path: archive, sha256, scratch })
+    Addition::unpacked(&folder, crate::addition::Unpacked { path: archive, sha256, scratch })
 }
 
 /// `plan_addition`, for files (or a folder) that aren't an archive.

@@ -2,6 +2,7 @@
 //! programs and scripts, added by dropping them onto its window.
 
 mod add;
+mod addition;
 mod app_page;
 mod appimage;
 mod archive;

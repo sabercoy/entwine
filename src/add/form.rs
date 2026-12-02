@@ -14,7 +14,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use super::addition::Addition;
+use crate::addition::Addition;
 use crate::files::Item;
 use crate::inspect::{Inspection, Kind};
 use crate::releases::github_repo;

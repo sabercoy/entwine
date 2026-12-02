@@ -2,8 +2,9 @@
 //! first, showing what each one is and how adding it to the library went.
 //! Each program waits its turn for the Add to Library form (`form`)
 //! before anything is copied or moved.
-//! Also `install`, the step that puts a file into the library, which
-//! downloaded updates go through too.
+//! Also `install`, which puts a planned program into the library (through
+//! `ops::install`, as the command line and downloaded updates do) and says
+//! how it went in the window.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -13,7 +14,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use super::addition::Addition;
+use crate::addition::Addition;
 use super::form;
 use crate::files::Item;
 use crate::inspect::Inspection;
