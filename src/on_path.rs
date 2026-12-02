@@ -51,8 +51,8 @@ pub struct Status {
     pub on_path: bool,
 }
 
-pub fn status() -> Status {
-    let program = crate::system::this_program().ok();
+pub fn status(state: &crate::state::State) -> Status {
+    let program = crate::system::own_program(state).ok();
     let path = std::env::var_os("PATH").unwrap_or_default();
     status_of(&link_path(), program.as_deref(), &path)
 }
@@ -132,13 +132,13 @@ impl Status {
 /// it's already as wanted. Returns what changed, to tell the user, if
 /// anything did; it's an error if it can't be done, or isn't working
 /// after (`~/.local/bin` not on the PATH).
-pub fn sync(wanted: bool) -> Result<Option<String>, String> {
+pub fn sync(state: &crate::state::State) -> Result<Option<String>, String> {
     // Tests change settings, but never the computer's PATH.
     if cfg!(test) {
         return Ok(None);
     }
-    let program = crate::system::this_program()?;
-    sync_at(&link_path(), &program, wanted, &std::env::var_os("PATH").unwrap_or_default())
+    let program = crate::system::own_program(state)?;
+    sync_at(&link_path(), &program, state.add_to_path, &std::env::var_os("PATH").unwrap_or_default())
 }
 
 fn sync_at(link_path: &Path, program: &Path, wanted: bool, path: &std::ffi::OsStr) -> Result<Option<String>, String> {

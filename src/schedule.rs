@@ -84,6 +84,9 @@ pub struct Status {
     pub set_up: bool,
     /// The program it runs, from its service file.
     pub program: Option<PathBuf>,
+    /// The Entwine installed in the library, if it is: the one it should
+    /// run (see `system::own_program`).
+    pub installed: Option<PathBuf>,
     /// What systemd says, or why it couldn't be asked.
     pub systemd: Result<Systemd, String>,
 }
@@ -117,12 +120,14 @@ pub enum RunOutcome {
 }
 
 /// Ask systemd how the timer is now.
-pub fn status() -> Status {
+pub fn status(state: &crate::state::State) -> Status {
     let folder = units_folder();
+    let installed = crate::system::own_app(state).is_some().then(|| crate::system::own_program(state).ok()).flatten();
     let service_file = std::fs::read_to_string(folder.join(format!("{UNIT}.service"))).ok();
     Status {
         set_up: folder.join(format!("{UNIT}.timer")).exists(),
         program: service_file.as_deref().and_then(program_in),
+        installed,
         systemd: ask_systemd(),
     }
 }
@@ -217,9 +222,12 @@ impl Status {
             Some("it's disabled in systemd, so it won't start when you log in".into())
         } else if !systemd.running {
             Some("it's stopped in systemd".into())
+        } else if let Some(gone) = self.program.as_ref().filter(|program| !program.exists()) {
+            Some(format!("it runs {}, which isn't there any more", gone.display()))
         } else {
-            let gone = self.program.as_ref().filter(|program| !program.exists());
-            gone.map(|program| format!("it runs {}, which isn't there any more", program.display()))
+            // Not the installed Entwine (an older version of it, say).
+            let installed = self.installed.as_ref().filter(|installed| self.program.as_ref() != Some(*installed))?;
+            Some(format!("it runs another copy of Entwine, not the one installed in the library ({})", crate::system::home_relative(installed)))
         }
     }
 
@@ -268,16 +276,17 @@ impl Status {
 /// Entwine). Does nothing (and changes nothing) if it's already as wanted.
 /// Returns what changed, to tell the user, if anything did; it's an error
 /// if it still isn't right after.
-pub fn sync(wanted: bool) -> Result<Option<String>, String> {
+pub fn sync(state: &crate::state::State) -> Result<Option<String>, String> {
     // Tests change settings, but never the computer's timers.
     if cfg!(test) {
         return Ok(None);
     }
+    let wanted = wanted(state);
     let folder = units_folder();
     let service_file = folder.join(format!("{UNIT}.service"));
     let timer_file = folder.join(format!("{UNIT}.timer"));
     let timer = format!("{UNIT}.timer");
-    let before = status();
+    let before = status(state);
     if !wanted {
         if !before.set_up && !before.systemd.as_ref().is_ok_and(|systemd| systemd.loaded) {
             return Ok(None);
@@ -290,7 +299,7 @@ pub fn sync(wanted: bool) -> Result<Option<String>, String> {
         systemctl(&["daemon-reload"])?;
         return Ok(Some("Apps are no longer updated in the background".into()));
     }
-    let files = [(&service_file, service(&crate::system::this_program()?)), (&timer_file, TIMER.to_string())];
+    let files = [(&service_file, service(&crate::system::own_program(state)?)), (&timer_file, TIMER.to_string())];
     let changed = files.iter().any(|(path, text)| std::fs::read_to_string(path).ok().as_ref() != Some(text));
     let problem = before.problem(true);
     if !changed && problem.is_none() {
@@ -303,7 +312,7 @@ pub fn sync(wanted: bool) -> Result<Option<String>, String> {
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "--now", &timer])?;
     // Not taken on trust: asked again.
-    if let Some(still) = status().problem(true) {
+    if let Some(still) = status(state).problem(true) {
         return Err(format!("Updating in the background still isn't working after setting it up: {still}"));
     }
     Ok(match problem {
@@ -352,7 +361,7 @@ mod tests {
 
     fn running(program: &str) -> Status {
         let systemd = Systemd { loaded: true, enabled: true, running: true, ..Systemd::default() };
-        Status { set_up: true, program: Some(PathBuf::from(program)), systemd: Ok(systemd) }
+        Status { set_up: true, program: Some(PathBuf::from(program)), installed: None, systemd: Ok(systemd) }
     }
 
     #[test]
@@ -371,7 +380,7 @@ mod tests {
         stopped.systemd = Err("Couldn't run systemctl: not found".into());
         assert!(stopped.summary(true).contains("Couldn't run systemctl"));
 
-        let off = Status { set_up: false, program: None, systemd: Ok(Systemd::default()) };
+        let off = Status { set_up: false, program: None, installed: None, systemd: Ok(Systemd::default()) };
         assert_eq!(off.problem(false), None);
         assert_eq!(off.summary(true), "Not set up yet");
         assert!(off.summary(false).starts_with("Off"));

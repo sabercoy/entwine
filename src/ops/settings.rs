@@ -184,7 +184,7 @@ impl SettingKind {
 /// background is set up, or taken away, to match (see `schedule`).
 fn scheduled(mut done: Done, state: &State, auto_update: bool) -> Done {
     if auto_update {
-        match crate::schedule::sync(crate::schedule::wanted(state)) {
+        match crate::schedule::sync(state) {
             Ok(Some(change)) => done.message += &format!(". {change}"),
             Ok(None) => {}
             Err(why) => done.problems.push(format!("Couldn't change updating in the background: {why}")),
@@ -236,7 +236,7 @@ fn set_library(state: &mut State, setting: Setting) -> Result<Done, String> {
     let mut done = Done::new(message).saved(state);
     // The link in `~/.local/bin`, made or taken away to match.
     if matches!(setting_kind, SettingKind::AddToPath) {
-        match crate::on_path::sync(state.add_to_path) {
+        match crate::on_path::sync(state) {
             Ok(Some(change)) => done.message = change,
             Ok(None) => {}
             Err(why) => done.problems.push(why),
@@ -273,12 +273,12 @@ pub enum AutoUpdateSync {
 /// `~/.local/bin`.)
 pub fn out_of_sync(state: &State) -> OutOfSync {
     let wanted = crate::schedule::wanted(state);
-    let timer = crate::schedule::status();
+    let timer = crate::schedule::status(state);
     let auto_update = timer.fixable(wanted).then_some(match wanted && !timer.set_up {
         true => AutoUpdateSync::Enable,
         false => AutoUpdateSync::Sync,
     });
-    OutOfSync { auto_update, command_line: crate::on_path::status().fixable(state.add_to_path) }
+    OutOfSync { auto_update, command_line: crate::on_path::status(state).fixable(state.add_to_path) }
 }
 
 /// Bring the system in sync with the preferences, as `out_of_sync` finds
@@ -286,7 +286,7 @@ pub fn out_of_sync(state: &State) -> OutOfSync {
 pub fn sync_preferences(state: &State) -> Done {
     let mut changes = Vec::new();
     let mut problems = Vec::new();
-    for result in [crate::schedule::sync(crate::schedule::wanted(state)), crate::on_path::sync(state.add_to_path)] {
+    for result in [crate::schedule::sync(state), crate::on_path::sync(state)] {
         match result {
             Ok(Some(change)) => changes.push(change),
             Ok(None) => {}

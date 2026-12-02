@@ -7,6 +7,9 @@ use super::*;
 /// and its data) to the Trash.
 pub fn remove_app(state: &mut State, name: &str) -> Result<Done, String> {
     let app = state.app(name).ok_or_else(|| not_in_library(name))?;
+    if let Some(why) = state.app_folder(name).as_deref().and_then(running_from) {
+        return Err(why);
+    }
     // Its own desktop entries that Entwine changed go too (Entwine's go once it's saved).
     let problems = crate::desktop_entry::removing(state, app);
     let folder = state.remove_app(name).ok_or("Its folder name isn't safe to remove")?;
@@ -22,6 +25,9 @@ pub fn remove_app(state: &mut State, name: &str) -> Result<Done, String> {
 pub fn remove_version(state: &mut State, name: &str, version: &str) -> Result<Done, String> {
     if state.app(name).is_none() {
         return Err(not_in_library(name));
+    }
+    if let Some(why) = state.version_folder(name, version).as_deref().and_then(running_from) {
+        return Err(why);
     }
     // Found first: once its last version goes, so does the app, and with
     // it where it's kept.

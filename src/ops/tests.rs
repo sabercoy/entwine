@@ -372,6 +372,54 @@ fn an_app_that_updated_itself_is_put_right() {
 }
 
 #[test]
+fn entwine_installs_itself_in_its_library() {
+    let (root, _, state) = script_and_library("own");
+    let _ = std::fs::remove_dir_all(crate::desktop_entry::applications_folder());
+    let library = state.defaults.library_location.clone();
+    let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
+    assert_eq!(install_offer(&store.state.borrow()), Some(Offer::Install));
+
+    // Its library folder can be another, while there's nothing in it.
+    let elsewhere = root.join("apps");
+    assert!(install_folder_problem(&store.state.borrow(), &elsewhere).unwrap().contains("isn't there"));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    assert_eq!(install_folder_problem(&store.state.borrow(), &elsewhere), None);
+    assert_eq!(install_folder_problem(&store.state.borrow(), &library), None, "the one it has");
+
+    // (The running program, here, is this test's.)
+    let done = glib::MainContext::new().block_on(install_self(&store, Some(elsewhere.clone()), |_| {})).unwrap();
+    assert!(done.message.starts_with(&format!("Installed Entwine {VERSION} in ")), "{}", done.message);
+    assert!(done.problems.is_empty(), "{:?}", done.problems);
+    let state = store.state.borrow();
+    assert_eq!(state.defaults.library_location, elsewhere);
+    let app = crate::system::own_app(&state).unwrap();
+    assert_eq!((app.name.as_str(), app.active().unwrap().version_name.as_str()), ("Entwine", VERSION));
+    assert!(app.desktop_entry);
+    // Updated from its releases.
+    assert_eq!(app.source_url.as_deref(), Some("https://github.com/sabercoy/entwine"));
+    assert_eq!(app.asset_pattern, Some(format!("entwine-*-{}.tar.gz", std::env::consts::ARCH)));
+    assert!(releases::Source::of(app).is_ok());
+    let version_folder = state.version_folder("Entwine", VERSION).unwrap();
+    assert!(version_folder.join("core").join(std::env::current_exe().unwrap().file_name().unwrap()).is_file());
+    assert_eq!(std::fs::read(files::find_version_icon(&version_folder).unwrap()).unwrap(), ICON, "its icon, built in");
+    // Its launcher entry is named for its app ID: what its window is matched to.
+    let entry = std::fs::read_to_string(crate::desktop_entry::applications_folder().join("dev.sabercoy.Entwine.desktop")).unwrap();
+    assert!(entry.contains("Name=Entwine"), "{entry}");
+    // The timer and the link run the installed one now.
+    assert_eq!(crate::system::own_program(&state).unwrap(), state.version_file("Entwine", app.active().unwrap()).unwrap());
+
+    // Installed, there's nothing to offer, unless it's a newer version.
+    assert_eq!(install_offer(&state), None);
+    assert!(glib::MainContext::new().block_on(install_self(&store, None, |_| {})).is_err());
+    drop(state);
+    store.state.borrow_mut().app_mut("Entwine").unwrap().versions[0].version_name = "0.0.1".into();
+    assert_eq!(install_offer(&store.state.borrow()), Some(Offer::NewVersion { app: "Entwine".into() }));
+    assert!(install_folder_problem(&store.state.borrow(), &root).unwrap().contains("move it in Preferences"), "it has an app");
+    let _ = std::fs::remove_dir_all(crate::desktop_entry::applications_folder());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn settings() {
     let mut state = library(&[("Foo", &["1.0", "2.0", "3.0"])]);
     state.defaults.version_limit = VersionLimit::Keep(5);

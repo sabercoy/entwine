@@ -23,6 +23,11 @@ pub struct AddChoices {
     pub anyway: bool,
     /// Unpack it, or don't (see `Details::unpack`); `None`: as suggested.
     pub unpack: Option<bool>,
+    /// Its app ID, in place of what its file says (for Entwine itself: see
+    /// `install_self`).
+    pub app_id: Option<String>,
+    /// Whether a new app is in the app launcher; `None`: as suits it.
+    pub desktop_entry: Option<bool>,
     /// The recipe it was downloaded for (see `fetch_recipe`): its details
     /// come before what's suggested, and `choices` before them.
     pub recipe: Option<Rc<crate::recipe::Recipe>>,
@@ -113,6 +118,12 @@ fn plan_with_choices(state: &State, addition: &Addition, choices: AddChoices) ->
         details.unpack = unpack;
     }
     details.unpack &= addition.can_unpack();
+    if choices.app_id.is_some() {
+        details.app_id = choices.app_id;
+    }
+    if choices.desktop_entry.is_some() {
+        details.desktop_entry = choices.desktop_entry;
+    }
     if let Some(name) = choices.name {
         details.name = state::check_folder_name(&name).map_err(|e| format!("Name: {e}"))?;
     }
@@ -166,6 +177,11 @@ fn plan_with_choices(state: &State, addition: &Addition, choices: AddChoices) ->
     let items = addition.items(&plan.core_folder());
     let action = choices.action.unwrap_or(state.add_action);
     Ok((info, plan, items, action))
+}
+
+/// Whether the app named `name` is Entwine itself (see `system::own_app`).
+fn name_is_own(state: &State, name: &str) -> bool {
+    crate::system::own_app(state).is_some_and(|app| app.name == name)
 }
 
 /// Where a refusal's advice is for: what to do differently depends on
@@ -285,6 +301,12 @@ pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item
         && !entry.unpacked
     {
         entry.modified = Some(std::os::unix::fs::MetadataExt::mtime(&meta));
+    }
+    // A new version of Entwine itself: the update timer and the link in
+    // `~/.local/bin` run it now (see `follow_own_program`).
+    if added && name_is_own(&store.state.borrow(), &name) {
+        let state = store.state.borrow();
+        problems.extend(follow_own_program(&state, crate::schedule::status(&state).set_up));
     }
     // Unpacked, the AppImage itself goes, if it was to be moved.
     if unpacking && added && action == AddAction::Move

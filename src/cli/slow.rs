@@ -73,6 +73,10 @@ pub(super) async fn carry_out(store: &ops::Store, command: Command, out: &Out, c
                 done
             }))
         }
+        Command::Install { folder } => {
+            let folder = folder.map(|folder| absolute(cwd, folder));
+            out.done(ops::install_self(store, folder, out.progress(String::new())).await)
+        }
         Command::Update { scheduled: true, .. } => scheduled_update(store, out).await,
         Command::Update { apps, .. } => update(store, &apps, out).await,
         _ => unreachable!("only commands that take a while"),

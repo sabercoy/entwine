@@ -195,6 +195,14 @@ enum Command {
     /// the background, and the link that lets entwine be typed in a
     /// terminal. Needed after moving Entwine, say: entwine show says when
     Sync,
+    /// Install this Entwine in its library, as an app like the others: in
+    /// the app launcher, with its icon. (Or, run from a newer release, add
+    /// it as a new version of the one installed.)
+    Install {
+        /// Make this the library folder (only while the library is empty)
+        #[arg(long, value_name = "FOLDER")]
+        folder: Option<PathBuf>,
+    },
     /// Print what Entwine finds in files, without adding them
     Inspect {
         #[arg(required = true)]
@@ -344,7 +352,7 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
     // on without blocking the window; Entwine, and the command line
     // waiting for them, are kept until they're done.
     let slow = match &command {
-        Command::Add { .. } | Command::Check { .. } | Command::Update { .. } | Command::Move { .. } | Command::MoveLibrary { .. } => true,
+        Command::Add { .. } | Command::Check { .. } | Command::Update { .. } | Command::Move { .. } | Command::MoveLibrary { .. } | Command::Install { .. } => true,
         Command::Set { args } => unpacks(args),
         _ => false,
     };

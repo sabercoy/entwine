@@ -49,6 +49,10 @@ pub struct State {
     /// Keep a link to Entwine in `~/.local/bin`, so `entwine` can be typed
     /// in a terminal (see `on_path`).
     pub add_to_path: bool,
+    /// The version of Entwine whose offer to install itself in the library
+    /// was turned down ("Not Now"): it isn't made again for that version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_declined: Option<String>,
     /// The window's size when it was last closed, to open at again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowSize>,
@@ -230,6 +234,7 @@ impl Default for State {
             library_layout: LibraryLayout::default(),
             grid_icon_size: DEFAULT_GRID_ICON_SIZE,
             add_to_path: false,
+            install_declined: None,
             window: None,
             load_problem: None,
             apps: Vec::new(),

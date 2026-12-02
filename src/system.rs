@@ -19,6 +19,27 @@ pub fn this_program() -> Result<PathBuf, String> {
     if replaced.exists() { Ok(replaced) } else { Err(format!("{} isn't there any more", path.display())) }
 }
 
+/// Entwine itself, in its own library, if it's been installed there (see
+/// `ops::install_self`): known by its app ID.
+pub fn own_app(state: &crate::state::State) -> Option<&crate::state::App> {
+    state.apps.iter().find(|app| app.app_id.as_deref() == Some(crate::APP_ID))
+}
+
+/// The Entwine that the update timer and the link in `~/.local/bin` run:
+/// the one installed in the library (its active version), if it is, so
+/// they go on working whichever copy set them up, and follow it as it
+/// updates; else this one.
+pub fn own_program(state: &crate::state::State) -> Result<PathBuf, String> {
+    let installed = own_app(state).and_then(|app| {
+        let version = app.active().filter(|version| !version.missing)?;
+        state.version_file(&app.name, version).filter(|path| path.is_file())
+    });
+    match installed {
+        Some(path) => Ok(path),
+        None => this_program(),
+    }
+}
+
 /// `/home/sam/Entwine/App/1.0` -> `~/Entwine/App/1.0`.
 pub fn home_relative(path: &Path) -> String {
     match path.strip_prefix(glib::home_dir()) {

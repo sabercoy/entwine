@@ -166,7 +166,7 @@ fn command_line_group(ctx: &Ctx) -> adw::PreferencesGroup {
         move || {
             let link = SyncRow { row, button };
             let wanted = ctx.store.state.borrow().add_to_path;
-            let status = on_path::status();
+            let status = on_path::status(&ctx.store.state.borrow());
             let problem = status.problem(wanted).is_some();
             link.show(&ctx, &status.summary(wanted), problem, status.fixable(wanted));
             // Nothing to say while it's off, and nothing's left behind.
@@ -178,7 +178,7 @@ fn command_line_group(ctx: &Ctx) -> adw::PreferencesGroup {
         ctx.report(result);
         refresh();
     }));
-    link.on_sync(ctx, |state| on_path::sync(state.add_to_path), &refresh);
+    link.on_sync(ctx, on_path::sync, &refresh);
     refresh();
     group.add(&add);
     group.add(&link.row);
@@ -208,7 +208,7 @@ fn background_rows(ctx: &Ctx) -> (adw::ActionRow, adw::ActionRow, Rc<dyn Fn()>) 
         move || {
             let background = SyncRow { row, button };
             let wanted = schedule::wanted(&ctx.store.state.borrow());
-            let status = schedule::status();
+            let status = schedule::status(&ctx.store.state.borrow());
             background.show(&ctx, &status.summary(wanted), status.problem(wanted).is_some(), status.fixable(wanted));
             // What it printed: what it installed, or what went wrong.
             match status.last_run() {
@@ -221,7 +221,7 @@ fn background_rows(ctx: &Ctx) -> (adw::ActionRow, adw::ActionRow, Rc<dyn Fn()>) 
             }
         }
     ));
-    background.on_sync(ctx, |state| schedule::sync(schedule::wanted(state)), &refresh);
+    background.on_sync(ctx, schedule::sync, &refresh);
     refresh();
     (background.row, last_run, refresh)
 }

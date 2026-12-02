@@ -27,6 +27,7 @@ mod icons;
 mod launching;
 mod library;
 mod moves;
+mod own;
 mod recipes;
 mod settings;
 #[cfg(test)]
@@ -40,6 +41,7 @@ pub use icons::*;
 pub use launching::*;
 pub use library::*;
 pub use moves::*;
+pub use own::*;
 pub use recipes::*;
 pub use settings::*;
 pub use unpacking::*;

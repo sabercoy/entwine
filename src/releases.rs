@@ -219,7 +219,7 @@ fn this_processor() -> &'static [&'static str] {
 
 /// Does `name` match `pattern`, where `*` stands for any text and `?` for
 /// any one character? Ignores case (`.AppImage` vs `.appimage`).
-fn matches(pattern: &str, name: &str) -> bool {
+pub fn matches(pattern: &str, name: &str) -> bool {
     let (p, n): (Vec<char>, Vec<char>) = (pattern.to_lowercase().chars().collect(), name.to_lowercase().chars().collect());
     // ok[j]: the pattern so far matches the first j characters of the name.
     let mut ok = vec![false; n.len() + 1];

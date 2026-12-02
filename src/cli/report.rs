@@ -10,7 +10,7 @@ pub(super) const SYNC: &str = "Fix it with: entwine sync (or Sync in Entwine's w
 pub(super) fn background(state: &State) -> String {
     use crate::schedule;
     let wanted = schedule::wanted(state);
-    let status = schedule::status();
+    let status = schedule::status(state);
     let mut lines = vec![format!("Updating in the background: {}", lowercase_first(&status.summary(wanted)))];
     if status.fixable(wanted) {
         lines.push(format!("  {SYNC}"));
@@ -28,7 +28,7 @@ pub(super) fn background(state: &State) -> String {
 /// Add to PATH: whether `entwine` can be typed in a terminal, and if not,
 /// why not.
 pub(super) fn terminal(state: &State) -> String {
-    let status = crate::on_path::status();
+    let status = crate::on_path::status(state);
     let mut lines = vec![format!("  {}", status.summary(state.add_to_path))];
     if status.fixable(state.add_to_path) {
         lines.push(format!("  {SYNC}"));

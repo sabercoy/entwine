@@ -14,6 +14,7 @@ mod inspect;
 mod launch;
 mod moving;
 mod on_path;
+mod own_install;
 mod library;
 mod ops;
 mod preferences;
@@ -273,18 +274,18 @@ fn show_about(ctx: &Ctx) {
     about.present(Some(&ctx.window));
 }
 
-/// Let GTK find Entwine's icon by its name (`APP_ID`): it's shipped next
-/// to the program, or (building it) in `data`. For the About dialog, and
-/// the window's own icon.
+/// Let GTK find Entwine's icon by its name (`APP_ID`), for the About
+/// dialog and the window's own icon: it's built in (see `ops::ICON`), and
+/// written to Entwine's cache folder for GTK to find there, so it's there
+/// wherever Entwine is run from (installed in its library, too).
 fn find_own_icon() {
     let Some(display) = gdk::Display::default() else { return };
-    let theme = gtk::IconTheme::for_display(&display);
-    if let Some(folder) = std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent) {
-        theme.add_search_path(folder);
+    let folder = glib::user_cache_dir().join(APP_NAME).join("icon");
+    let file = folder.join(format!("{APP_ID}.svg"));
+    if std::fs::read(&file).ok().as_deref() != Some(ops::ICON) {
+        let _ = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, ops::ICON));
     }
-    if cfg!(debug_assertions) {
-        theme.add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/data"));
-    }
+    gtk::IconTheme::for_display(&display).add_search_path(&folder);
     gtk::Window::set_default_icon_name(APP_ID);
 }
 
@@ -359,6 +360,10 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     ctx.library.menu_items.append(Some("_Rescan Library Folder"), Some("app.rescan"));
     ctx.library.menu_items.append(Some("Update _Log"), Some("app.update-log"));
     ctx.library.menu_items.append(Some("_Preferences"), Some("app.preferences"));
+    // (Only while Entwine isn't installed in its library: see `own_install`.)
+    let install_item = gio::MenuItem::new(Some("_Install Entwine…"), Some(&format!("app.{}", own_install::ACTION)));
+    install_item.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+    ctx.library.menu_items.append_item(&install_item);
     ctx.library.menu_items.append(Some("_About Entwine"), Some("app.about"));
     let menu_button = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
@@ -439,6 +444,16 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     let about = gio::SimpleAction::new("about", None);
     about.connect_activate(glib::clone!(#[strong] ctx, move |_, _| show_about(&ctx)));
     app.add_action(&about);
+
+    // Main menu → Install Entwine…, while it isn't (see `own_install`).
+    let install_self = gio::SimpleAction::new(own_install::ACTION, None);
+    install_self.connect_activate(glib::clone!(#[strong] ctx, move |_, _| {
+        let offer = ops::install_offer(&ctx.store.state.borrow());
+        if let Some(offer) = offer {
+            own_install::show(&ctx, offer, false);
+        }
+    }));
+    app.add_action(&install_self);
 
     // Main menu → Rescan Library Folder, for changes made outside Entwine.
     let rescan = gio::SimpleAction::new("rescan", None);
@@ -584,6 +599,12 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     // Whether the system is in sync with Auto update and Add to PATH:
     // only looked at, not changed (see `check_sync`).
     check_sync(&ctx);
+    // Offer to install Entwine in its library, if it isn't (once per version).
+    own_install::refresh(&ctx);
+    let offer = ops::should_offer(&ctx.store.state.borrow());
+    if let Some(offer) = offer {
+        own_install::show(&ctx, offer, true);
+    }
 }
 
 /// Show the banner if the system is out of sync with Auto update (its
