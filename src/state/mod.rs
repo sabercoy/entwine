@@ -474,6 +474,12 @@ pub struct Version {
     /// AppImage's runtime would set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unpacked: bool,
+    /// When its file was last changed (seconds since 1970), as it was
+    /// installed, or first looked at: with `size`, to tell when it's
+    /// changed since, as an app that updates itself changes it (see
+    /// `ops::check_changes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<i64>,
     /// Its file wasn't in the library folder when it was last checked (see
     /// `scan`). Not saved: it's worked out afresh each time, so a library on
     /// a drive that isn't plugged in yet loses nothing.

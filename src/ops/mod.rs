@@ -22,6 +22,7 @@ use crate::system::home_relative;
 use crate::{files, inspect};
 
 mod add;
+mod changes;
 mod icons;
 mod launching;
 mod library;
@@ -34,6 +35,7 @@ mod unpacking;
 mod updates;
 
 pub use add::*;
+pub use changes::*;
 pub use icons::*;
 pub use launching::*;
 pub use library::*;

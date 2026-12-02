@@ -37,7 +37,8 @@ pub fn read_metadata(path: &Path) -> Result<Metadata, Error> {
 
     // The order of the `fill` calls below sets priority: the first source to
     // provide a value wins.
-    if let Some(info) = update_info(&file)? {
+    // (A runtime whose sections can't be read loses only this.)
+    if let Ok(Some(info)) = update_info(&file) {
         apply_update_info(&mut meta, &info);
     }
 

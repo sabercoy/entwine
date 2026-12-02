@@ -308,6 +308,32 @@ pub fn check_library(ctx: &Ctx) {
     restore_icons(ctx);
 }
 
+/// Look for apps that updated themselves since the library was last
+/// checked (see `ops::check_changes`), and show what changed: when the
+/// window comes back into focus, as that's often after using one.
+pub fn check_changes(ctx: &Ctx) {
+    // (Not while something's being installed: its file may be on its way.)
+    if ctx.store.installing.get() > 0 {
+        return;
+    }
+    // (Nor in the middle of another change to the library.)
+    let Ok(mut state) = ctx.store.state.try_borrow_mut() else { return };
+    let notes = ops::check_changes(&mut state, None);
+    drop(state);
+    if notes.is_empty() {
+        return;
+    }
+    for note in &notes {
+        ctx.toast(note);
+    }
+    // Paths into a renamed version's folder.
+    for problem in crate::desktop_entry::sync(&ctx.store.state.borrow()).problems {
+        ctx.toast(&problem);
+    }
+    ctx.library.refresh(ctx);
+    crate::app_page::refresh_open(ctx, None);
+}
+
 /// Fetch again the icons apps got from their `iconUrl`, whose files are
 /// gone (see `ops::restore_icons`), and show them once they're back.
 fn restore_icons(ctx: &Ctx) {

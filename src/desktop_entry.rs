@@ -37,7 +37,7 @@ const CHANGED: &str = "X-Entwine-Changed-Exec";
 const GROUP: &str = "Desktop Entry";
 /// An AppImage's own `.desktop` file, kept in its version's `assets`
 /// folder (see `packaged`).
-const PACKAGED: &str = "app.desktop";
+pub const PACKAGED: &str = "app.desktop";
 
 /// `~/.local/share/applications`.
 pub fn applications_folder() -> PathBuf {

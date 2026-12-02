@@ -772,6 +772,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
             sha256: details.sha256.clone(),
             asset_id: None,
             unpacked,
+            modified: None,
             missing: false,
         }],
         source_url: details.source_url.clone(),

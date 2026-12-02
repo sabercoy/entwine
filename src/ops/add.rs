@@ -275,8 +275,17 @@ pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item
         true => unpack_into(&info.path, &plan.core_folder(), program, &progress).await,
         false => files::install(items, action, program, progress, &gio::Cancellable::new()).await.map_err(|e| format!("{verb} failed: {e}")),
     }?;
+    let destination = plan.destination.clone();
     let committed = store.state.borrow_mut().commit_plan(plan);
     let added = matches!(committed.outcome, Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. });
+    // As its file is now: to tell if the app changes it (see `check_changes`).
+    if added
+        && let Ok(meta) = std::fs::metadata(&destination)
+        && let Some(entry) = store.state.borrow_mut().app_mut(&name).and_then(|app| app.versions.iter_mut().find(|v| v.version_name == version))
+        && !entry.unpacked
+    {
+        entry.modified = Some(std::os::unix::fs::MetadataExt::mtime(&meta));
+    }
     // Unpacked, the AppImage itself goes, if it was to be moved.
     if unpacking && added && action == AddAction::Move
         && let Err(e) = std::fs::remove_file(&info.path)

@@ -154,9 +154,15 @@ pub fn rescan(state: &mut State, installing: bool) -> Scanned {
     {
         scanned.notes.push(problem);
     }
+    // Apps that updated themselves, put right (not while anything's being
+    // installed: its file may be on its way).
+    if !installing {
+        scanned.notes.extend(check_changes(state, None));
+    }
     // Their versions are missing too (so they can't be launched), but that
-    // they're unavailable says why.
+    // they're unavailable says why. (Not those just found again, above.)
     scanned.missing = report.missing;
+    scanned.missing.retain(|(app, version)| state.app(app).is_some_and(|app| app.versions.iter().any(|v| v.version_name == *version && v.missing)));
     scanned.missing.retain(|(app, _)| !elsewhere.iter().any(|(name, location, _)| name == app && !location.is_dir()));
     scanned.unknown = report.unknown;
     // And the desktop entries with the library.

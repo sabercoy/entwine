@@ -295,6 +295,57 @@ fn an_appimage_can_be_unpacked_to_run_without_fuse() {
 }
 
 #[test]
+fn an_app_that_updated_itself_is_put_right() {
+    let (root, _, state) = script_and_library("changes");
+    // An AppImage that says its version (as its `.desktop` file does).
+    let appimage = |path: &Path, version: &str, minutes_ago: u64| {
+        let desktop = format!("[Desktop Entry]\nName=App\nX-AppImage-Version={version}\n");
+        crate::appimage::write_fake(path, b"", &[("AppRun", b"#!/bin/sh\n", 0o755), ("app.desktop", desktop.as_bytes(), 0o644)], &[]);
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(minutes_ago * 60);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+    };
+    let download = root.join("download/App.AppImage");
+    appimage(&download, "1.0", 60);
+    let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
+    let AddPlan { info, plan, items, action, .. } = plan_add(&store.state.borrow(), std::slice::from_ref(&download), AddChoices::default()).unwrap();
+    glib::MainContext::new().block_on(install(&store, &info, plan, &items, action, |_| {})).unwrap();
+    let mut state = store.state.borrow_mut();
+    state.pin_version("App", Some("1.0"));
+    let versions = root.join("library/App/versions");
+    let entry = |state: &State| state.app("App").unwrap().versions[0].clone();
+    assert!(entry(&state).modified.is_some(), "noted as it's installed");
+    assert!(check_changes(&mut state, None).is_empty(), "nothing's changed");
+
+    // It replaced its own file: not looked at until it's left alone a while...
+    appimage(&versions.join("1.0/core/App.AppImage"), "2.0", 0);
+    assert!(check_changes(&mut state, None).is_empty());
+    // ...then it's the version it says it is now, and so is its folder.
+    appimage(&versions.join("1.0/core/App.AppImage"), "2.0", 1);
+    assert_eq!(check_changes(&mut state, None), ["“App” updated itself: its version 1.0 is 2.0 now"]);
+    assert!(versions.join("2.0/core/App.AppImage").is_file() && !versions.join("1.0").exists());
+    let now = entry(&state);
+    assert_eq!((now.version_name.as_str(), now.sha256.as_deref()), ("2.0", None));
+    assert_eq!(state.app("App").unwrap().pinned_version.as_deref(), Some("2.0"), "the pin stays on the file that's there");
+    assert!(check_changes(&mut state, None).is_empty(), "once");
+
+    // It put a new AppImage beside its own, and deleted that.
+    std::fs::remove_file(versions.join("2.0/core/App.AppImage")).unwrap();
+    appimage(&versions.join("2.0/core/App-3.0.AppImage"), "3.0", 1);
+    let scanned = rescan(&mut state, false);
+    assert!(scanned.notes.contains(&"“App” updated itself: its version 2.0 is 3.0 now".to_string()), "{:?}", scanned.notes);
+    assert!(scanned.missing.is_empty(), "found again");
+    let now = entry(&state);
+    assert_eq!((now.version_name.as_str(), now.file_name.as_str(), now.missing), ("3.0", "App-3.0.AppImage", false));
+
+    // Added before Entwine looked: noted as it is, if it's still the size it was.
+    state.app_mut("App").unwrap().versions[0].modified = None;
+    assert!(check_changes(&mut state, None).is_empty());
+    assert!(entry(&state).modified.is_some());
+    drop(state);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn settings() {
     let mut state = library(&[("Foo", &["1.0", "2.0", "3.0"])]);
     state.defaults.version_limit = VersionLimit::Keep(5);

@@ -569,6 +569,13 @@ fn build_ui(app: &adw::Application, shared: &Shared) {
     }
     // Bring the library in step with its folder (this also fills the list).
     library::check_library(&ctx);
+    // And again on coming back to it: an app used meanwhile may have
+    // updated itself.
+    ctx.window.connect_is_active_notify(glib::clone!(#[strong] ctx, move |window| {
+        if window.is_active() {
+            library::check_changes(&ctx);
+        }
+    }));
     watch_app_menu(&ctx);
     // `entwine.json` that couldn't be loaded (see `State::load`).
     if let Some(problem) = ctx.store.state.borrow_mut().load_problem.take() {
