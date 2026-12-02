@@ -94,14 +94,18 @@ pub struct Scanned {
     /// Files in the library folder that aren't in the library, which the
     /// user can choose to add (see `add_unknown`).
     pub unknown: Vec<Unknown>,
+    /// Apps whose files changed: that updated themselves (see
+    /// `check_changes`). Also in `notes`.
+    pub noticed: Vec<Noticed>,
 }
 
 /// Compare the library folders with the library, repair what's safe, and
 /// report the rest (see `scan`). The window does this when it opens, and
-/// a command before it starts. `installing`: whether anything is being
+/// a command before it starts (`origin`: which, for the update log, if an
+/// app updated itself). `installing`: whether anything is being
 /// installed, in which case partial copies are left alone (an install's
 /// own looks just like one left over from a crash).
-pub fn rescan(state: &mut State, installing: bool) -> Scanned {
+pub fn rescan(state: &mut State, installing: bool, origin: crate::update_log::Origin) -> Scanned {
     let mut scanned = Scanned::default();
     let root = state.defaults.library_location.clone();
     if !installing && let Err(e) = scan::clean_up(&root) {
@@ -157,7 +161,9 @@ pub fn rescan(state: &mut State, installing: bool) -> Scanned {
     // Apps that updated themselves, put right (not while anything's being
     // installed: its file may be on its way).
     if !installing {
-        scanned.notes.extend(check_changes(state, None));
+        let checked = check_changes(state, None, origin);
+        scanned.notes.extend(checked.notes());
+        scanned.noticed = checked.noticed;
     }
     // Their versions are missing too (so they can't be launched), but that
     // they're unavailable says why. (Not those just found again, above.)

@@ -328,7 +328,10 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
     // First bring the library in step with its folders, as the window
     // does when it opens: so missing files are known, say.
     let installing = store.installing.get() > 0;
-    let mut scanned = ops::rescan(&mut store.state.borrow_mut(), installing);
+    // (For the timer, an app that updated itself is noticed in the background.)
+    let scheduled = matches!(command, Command::Update { scheduled: true, .. });
+    let origin = if scheduled { crate::update_log::Origin::Background } else { crate::update_log::Origin::CommandLine };
+    let mut scanned = ops::rescan(&mut store.state.borrow_mut(), installing, origin);
     // `entwine.json` that couldn't be loaded (see `State::load`).
     if let Some(problem) = store.state.borrow_mut().load_problem.take() {
         out.err(&problem);
@@ -349,7 +352,14 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
         let hold = app.hold();
         let shared = shared.clone();
         let cwd = cmdline.cwd();
+        // Run by the timer, no one sees what's printed: an app that updated
+        // itself (and had its Auto update turned off) is said in a
+        // notification, as an update installed is.
+        let noticed = if scheduled { std::mem::take(&mut scanned.noticed) } else { Vec::new() };
         glib::spawn_future_local(async move {
+            for noticed in noticed {
+                crate::system::notify(&noticed.title(), &noticed.message).await;
+            }
             let status = carry_out(&store, command, &out, cwd).await;
             refresh_window(&shared, None, None);
             out.finish(status, &shared);
@@ -404,7 +414,7 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
                 out.out(&rescan_report(state, &scanned, add));
                 if add && !scanned.unknown.is_empty() {
                     let done = ops::add_unknown(state, &scanned.unknown);
-                    scanned = ops::rescan(state, installing);
+                    scanned = ops::rescan(state, installing, crate::update_log::Origin::CommandLine);
                     Ok(Some(done))
                 } else {
                     Ok(None)

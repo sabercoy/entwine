@@ -152,6 +152,7 @@ fn entry_row(entry: &Entry) -> adw::ActionRow {
         Kind::UpToDate => "object-select-symbolic",
         Kind::Skipped => "action-unavailable-symbolic",
         Kind::Failed => "dialog-warning-symbolic",
+        Kind::UpdatedItself => "software-update-urgent-symbolic",
     };
     row.add_prefix(&gtk::Image::from_icon_name(icon));
     if entry.kind == Kind::Failed {

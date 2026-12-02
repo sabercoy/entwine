@@ -51,10 +51,13 @@ pub enum Kind {
     UpToDate,
     Skipped,
     Failed,
+    /// The app replaced its own file with another version (see
+    /// `ops::check_changes`): not an attempt of Entwine's, but its update.
+    UpdatedItself,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::Installed, Kind::Found, Kind::UpToDate, Kind::Skipped, Kind::Failed];
+    pub const ALL: [Kind; 6] = [Kind::Installed, Kind::Found, Kind::UpToDate, Kind::Skipped, Kind::Failed, Kind::UpdatedItself];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -63,6 +66,7 @@ impl Kind {
             Kind::UpToDate => "Up to date",
             Kind::Skipped => "Skipped",
             Kind::Failed => "Failed",
+            Kind::UpdatedItself => "Updated itself",
         }
     }
 }
@@ -137,9 +141,9 @@ impl Entry {
     }
 
     /// Whether this ended the same way as `other`, so they're one entry.
-    /// (Never for an install: each one is an event of its own.)
+    /// (Never for an update: each one is an event of its own.)
     fn repeats(&self, other: &Entry) -> bool {
-        self.kind != Kind::Installed
+        !matches!(self.kind, Kind::Installed | Kind::UpdatedItself)
             && self.kind == other.kind
             && self.stage == other.stage
             && self.reason == other.reason
@@ -162,6 +166,16 @@ impl Entry {
                 }
                 if !self.trashed.is_empty() {
                     text += &format!("; moved {} to the Trash", self.trashed.join(", "));
+                }
+                text
+            }
+            Kind::UpdatedItself => {
+                let mut text = format!("Updated itself to {}", to.unwrap_or("another version"));
+                if let Some(from) = &self.from {
+                    text += &format!(" (was {from})");
+                }
+                if let Some(reason) = &self.reason {
+                    text += &format!("; {reason}");
                 }
                 text
             }

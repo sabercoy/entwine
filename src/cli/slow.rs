@@ -275,7 +275,7 @@ pub(super) async fn move_apps(store: &ops::Store, app: Option<&str>, to: &std::p
     drop(interrupt);
     // A folder that already has apps in it: say so (see `rescan`).
     if app.is_none() && result.is_ok() {
-        let scanned = ops::rescan(&mut store.state.borrow_mut(), false);
+        let scanned = ops::rescan(&mut store.state.borrow_mut(), false, Origin::CommandLine);
         if !scanned.unknown.is_empty() {
             out.err(&format!("{} (see entwine rescan)", ops::unknown_message(&scanned.unknown)));
         }

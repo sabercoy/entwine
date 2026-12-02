@@ -296,7 +296,7 @@ fn missing_warning() -> gtk::Image {
 /// report the rest (see `ops::rescan`). Run at startup and from "Rescan
 /// Library Folder".
 pub fn check_library(ctx: &Ctx) {
-    let scanned = ops::rescan(&mut ctx.store.state.borrow_mut(), ctx.store.installing.get() > 0);
+    let scanned = ops::rescan(&mut ctx.store.state.borrow_mut(), ctx.store.installing.get() > 0, crate::update_log::Origin::Window);
     for note in &scanned.notes {
         ctx.toast(note);
     }
@@ -318,7 +318,7 @@ pub fn check_changes(ctx: &Ctx) {
     }
     // (Nor in the middle of another change to the library.)
     let Ok(mut state) = ctx.store.state.try_borrow_mut() else { return };
-    let notes = ops::check_changes(&mut state, None);
+    let notes = ops::check_changes(&mut state, None, crate::update_log::Origin::Window).notes();
     drop(state);
     if notes.is_empty() {
         return;

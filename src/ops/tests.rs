@@ -90,7 +90,7 @@ fn rescanning_finds_missing_and_unknown_files() {
         std::fs::write(core(app, version).join(file), "").unwrap();
     }
 
-    let scanned = rescan(&mut state, false);
+    let scanned = rescan(&mut state, false, crate::update_log::Origin::CommandLine);
     assert!(scanned.notes.is_empty(), "{:?}", scanned.notes);
     assert_eq!(scanned.missing, [("Foo".to_string(), "2.0".to_string())]);
     assert_eq!(state.app("Foo").unwrap().versions.iter().map(|v| v.missing).collect::<Vec<_>>(), [false, true]);
@@ -314,32 +314,58 @@ fn an_app_that_updated_itself_is_put_right() {
     let versions = root.join("library/App/versions");
     let entry = |state: &State| state.app("App").unwrap().versions[0].clone();
     assert!(entry(&state).modified.is_some(), "noted as it's installed");
-    assert!(check_changes(&mut state, None).is_empty(), "nothing's changed");
+    assert!(check_changes(&mut state, None, crate::update_log::Origin::Window).notes().is_empty(), "nothing's changed");
 
     // It replaced its own file: not looked at until it's left alone a while...
     appimage(&versions.join("1.0/core/App.AppImage"), "2.0", 0);
-    assert!(check_changes(&mut state, None).is_empty());
+    assert!(check_changes(&mut state, None, crate::update_log::Origin::Window).notes().is_empty());
     // ...then it's the version it says it is now, and so is its folder.
     appimage(&versions.join("1.0/core/App.AppImage"), "2.0", 1);
-    assert_eq!(check_changes(&mut state, None), ["“App” updated itself: its version 1.0 is 2.0 now"]);
+    assert_eq!(
+        check_changes(&mut state, None, crate::update_log::Origin::Window).notes(),
+        ["“App” updated itself: its version 1.0 is 2.0 now. Auto update is off for it now, so Entwine and it don't both update it"]
+    );
     assert!(versions.join("2.0/core/App.AppImage").is_file() && !versions.join("1.0").exists());
     let now = entry(&state);
     assert_eq!((now.version_name.as_str(), now.sha256.as_deref()), ("2.0", None));
     assert_eq!(state.app("App").unwrap().pinned_version.as_deref(), Some("2.0"), "the pin stays on the file that's there");
-    assert!(check_changes(&mut state, None).is_empty(), "once");
+    assert!(check_changes(&mut state, None, crate::update_log::Origin::Window).notes().is_empty(), "once");
+    // Entwine leaves its updates to it, and its update log says why.
+    assert_eq!(state.app("App").unwrap().overrides.auto_update, Some(AutoUpdate::Off));
+    let logged = crate::update_log::read();
+    let last = logged.last().unwrap();
+    assert_eq!(last.kind, crate::update_log::Kind::UpdatedItself);
+    assert_eq!(
+        last.summary(),
+        "Updated itself to 2.0 (was 1.0); Auto update is off for it now, so Entwine and it don't both update it"
+    );
+
+    // Turned on again, that's the user's choice, left as it is: it's said how
+    // to keep the app from updating itself instead.
+    set(&mut state, Some("App"), Setting::AutoUpdate(Some(AutoUpdate::Daily))).unwrap();
+    appimage(&versions.join("2.0/core/App.AppImage"), "2.5", 2);
+    let checked = check_changes(&mut state, None, crate::update_log::Origin::Background);
+    assert_eq!(checked.noticed[0].title(), "App updated itself to 2.5", "a notification's, for the timer");
+    assert_eq!(crate::update_log::read().last().unwrap().origin, crate::update_log::Origin::Background);
+    let notes = checked.notes();
+    assert!(
+        notes[0].ends_with("Its Auto update is on, though: to keep it from updating itself, turn off its own updates, in its settings, or turn on Unpack"),
+        "{notes:?}"
+    );
+    assert_eq!(state.app("App").unwrap().overrides.auto_update, Some(AutoUpdate::Daily));
 
     // It put a new AppImage beside its own, and deleted that.
-    std::fs::remove_file(versions.join("2.0/core/App.AppImage")).unwrap();
-    appimage(&versions.join("2.0/core/App-3.0.AppImage"), "3.0", 1);
-    let scanned = rescan(&mut state, false);
-    assert!(scanned.notes.contains(&"“App” updated itself: its version 2.0 is 3.0 now".to_string()), "{:?}", scanned.notes);
+    std::fs::remove_file(versions.join("2.5/core/App.AppImage")).unwrap();
+    appimage(&versions.join("2.5/core/App-3.0.AppImage"), "3.0", 1);
+    let scanned = rescan(&mut state, false, crate::update_log::Origin::CommandLine);
+    assert!(scanned.notes.iter().any(|note| note.starts_with("“App” updated itself: its version 2.5 is 3.0 now")), "{:?}", scanned.notes);
     assert!(scanned.missing.is_empty(), "found again");
     let now = entry(&state);
     assert_eq!((now.version_name.as_str(), now.file_name.as_str(), now.missing), ("3.0", "App-3.0.AppImage", false));
 
     // Added before Entwine looked: noted as it is, if it's still the size it was.
     state.app_mut("App").unwrap().versions[0].modified = None;
-    assert!(check_changes(&mut state, None).is_empty());
+    assert!(check_changes(&mut state, None, crate::update_log::Origin::Window).notes().is_empty());
     assert!(entry(&state).modified.is_some());
     drop(state);
     std::fs::remove_dir_all(&root).unwrap();

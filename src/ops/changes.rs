@@ -17,6 +17,7 @@ use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::*;
+use crate::update_log::{self, Entry, Kind, Origin};
 
 /// How long a changed file must have been left alone before it's read.
 const SETTLED: Duration = Duration::from_secs(10);
@@ -32,8 +33,8 @@ const LEEWAY: i64 = 2;
 /// time (added before Entwine looked) is noted as it is now, if it's still
 /// the size it was added at. Saves if anything changed. Returns what's
 /// worth telling.
-pub fn check_changes(state: &mut State, only: Option<&str>) -> Vec<String> {
-    let mut notes = Vec::new();
+pub fn check_changes(state: &mut State, only: Option<&str>, origin: Origin) -> Checked {
+    let mut checked = Checked::default();
     let mut changed = false;
     // Where processes are running from, looked up once it's needed.
     let mut running: Option<Vec<PathBuf>> = None;
@@ -50,16 +51,52 @@ pub fn check_changes(state: &mut State, only: Option<&str>) -> Vec<String> {
                     }
                 }
                 Look::Changed(found) => {
-                    notes.push(correct(state, &name, &version, *found));
+                    checked.noticed.push(correct(state, &name, &version, *found, origin));
                     changed = true;
                 }
             }
         }
     }
-    if changed && let Some(problem) = state.save_problem() {
-        notes.push(problem);
+    if changed {
+        checked.problem = state.save_problem();
     }
-    notes
+    checked
+}
+
+/// What `check_changes` found, and put right.
+#[derive(Debug, Default)]
+pub struct Checked {
+    /// Each version whose file changed.
+    pub noticed: Vec<Noticed>,
+    /// Why what was put right couldn't be saved, if it couldn't.
+    pub problem: Option<String>,
+}
+
+impl Checked {
+    /// All of it, to tell.
+    pub fn notes(&self) -> Vec<String> {
+        self.noticed.iter().map(|noticed| noticed.message.clone()).chain(self.problem.clone()).collect()
+    }
+}
+
+/// A version whose file changed (see `check_changes`).
+#[derive(Debug, Clone)]
+pub struct Noticed {
+    pub app: String,
+    /// The version it is now, if the file says it's another: it updated itself.
+    pub to: Option<String>,
+    /// What happened, and what was done about it, in a sentence or two.
+    pub message: String,
+}
+
+impl Noticed {
+    /// What happened, as a notification's title.
+    pub fn title(&self) -> String {
+        match &self.to {
+            Some(to) => format!("{} updated itself to {to}", self.app),
+            None => format!("{}'s file changed", self.app),
+        }
+    }
 }
 
 /// What looking at a version's file found.
@@ -164,7 +201,7 @@ fn version_mut<'a>(state: &'a mut State, name: &str, version: &str) -> Option<&'
 /// another, and its folder is renamed to match; what was known about its
 /// old file (its checksum, its release, the details kept from it) goes.
 /// Returns what happened, to tell.
-fn correct(state: &mut State, name: &str, version: &str, found: Found) -> String {
+fn correct(state: &mut State, name: &str, version: &str, found: Found, origin: Origin) -> Noticed {
     let Found { file_name, size, modified, info } = found;
     let now = info.meta.version.as_deref().and_then(|v| state::check_folder_name(v).ok()).filter(|now| now != version);
     let taken = now.as_ref().is_some_and(|now| state.app(name).is_some_and(|app| app.versions.iter().any(|v| v.version_name == *now)));
@@ -206,11 +243,50 @@ fn correct(state: &mut State, name: &str, version: &str, found: Found) -> String
             let _ = files::save_version_icon(&folder, &icon.0);
         }
     }
-    match (&now, renamed, taken) {
+    let mut said = match (&now, renamed, taken) {
         (Some(now), Some(_), _) => format!("“{name}” updated itself: its version {version} is {now} now"),
         (Some(now), None, true) => format!("“{name}” {version} updated itself to {now}, which it also has as a version of its own"),
         (Some(now), None, false) => format!("“{name}” {version} updated itself to {now}, but its folder couldn't be renamed to match"),
         (None, ..) => format!("“{name}” {version}'s file changed since it was added: it may have updated itself"),
+    };
+    // It's another version now, so it updates itself. (A file that changed
+    // without saying so may just have been edited.)
+    if let Some(now) = &now {
+        let reason = leave_updates_to_it(state, name);
+        if let Some(reason) = &reason {
+            said += &format!(". {reason}");
+        }
+        let entry = Entry { from: Some(version.to_string()), to: Some(now.clone()), reason, ..Entry::new(name, origin, Kind::UpdatedItself) };
+        update_log::record(entry);
+    }
+    Noticed { app: name.to_string(), to: now, message: said }
+}
+
+/// For an app seen updating itself: its Auto update turned off, so Entwine
+/// and it don't both update it, if it had the library's (and that's on).
+/// One of its own is the user's choice: left as it is, with how to keep
+/// the app from updating itself instead. Returns what's to be said of
+/// that, if anything: for the notice, and the update log.
+fn leave_updates_to_it(state: &mut State, name: &str) -> Option<String> {
+    let app = state.app(name)?;
+    let on = state.auto_update(app) != AutoUpdate::Off;
+    match app.overrides.auto_update {
+        None if on => {
+            state.app_mut(name)?.overrides.auto_update = Some(AutoUpdate::Off);
+            Some("Auto update is off for it now, so Entwine and it don't both update it".into())
+        }
+        Some(_) if on => Some(format!("Its Auto update is on, though: to keep it from updating itself, {}", keep_from_updating_itself(app))),
+        _ => None,
+    }
+}
+
+/// How to keep an app from updating itself, so Entwine's the one that does:
+/// "turn off its own updates…".
+pub fn keep_from_updating_itself(app: &state::App) -> &'static str {
+    match app.kind {
+        // (Unpacked, an AppImage's updater usually can't find its file.)
+        state::AppType::AppImage if !app.unpack => "turn off its own updates, in its settings, or turn on Unpack",
+        _ => "turn off its own updates, in its settings",
     }
 }
 
