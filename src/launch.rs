@@ -28,11 +28,18 @@ pub const DATA_FOLDER: &str = "ENTWINE_DATA_FOLDER";
 /// files that came with it.
 pub const VERSION_FOLDER: &str = "ENTWINE_VERSION_FOLDER";
 
+/// What an AppImage's runtime tells the program it runs: the folder it's
+/// in. An unpacked AppImage's `AppRun` looks for its files there.
+pub const APPDIR: &str = "APPDIR";
+
 /// An app's folders, as its launch options can name them (`DATA_FOLDER`,
-/// `VERSION_FOLDER`).
+/// `VERSION_FOLDER`), and as an unpacked AppImage is told (`APPDIR`).
 pub struct Folders {
     pub data: PathBuf,
     pub version: PathBuf,
+    /// The version is an unpacked AppImage (see `Version::unpacked`): its
+    /// folder, which it's told is its `APPDIR`.
+    pub appdir: Option<PathBuf>,
 }
 
 impl Folders {
@@ -40,22 +47,42 @@ impl Folders {
     /// its folder names aren't safe to use.
     pub fn of(state: &State, app: &App) -> Option<Folders> {
         let version = app.active()?;
-        Some(Folders { data: state.data_folder(&app.name)?, version: state.core_folder(&app.name, &version.version_name)? })
+        let core = state.core_folder(&app.name, &version.version_name)?;
+        Some(Folders { data: state.data_folder(&app.name)?, appdir: version.unpacked.then(|| core.clone()), version: core })
+    }
+
+    /// The command that starts `program` with `args`, with `APPDIR` set
+    /// for an unpacked AppImage (by `env`), as words.
+    pub fn program_words(&self, program: &Path, args: &[String]) -> Vec<OsString> {
+        let mut words: Vec<OsString> = Vec::new();
+        if let Some(appdir) = &self.appdir {
+            let mut set = OsString::from(format!("{APPDIR}="));
+            set.push(appdir);
+            words.extend(["/usr/bin/env".into(), set]);
+        }
+        words.push(program.into());
+        words.extend(args.iter().map(Into::into));
+        words
     }
 
     /// `script` (run by `sh`), with the variables `options` uses set first.
     /// They're the script's own, not handed on to the program unless the
     /// options do (`NAME="$ENTWINE_DATA_FOLDER" %command%`). Options that
-    /// use neither leave `script` as it is.
+    /// use neither leave `script` as it is. An unpacked AppImage's
+    /// `APPDIR` is handed on (exported) whatever the options.
     pub fn set_in(&self, options: &str, script: String) -> String {
-        let set: Vec<String> = [(DATA_FOLDER, &self.data), (VERSION_FOLDER, &self.version)]
+        let quote = |folder: &Path| glib::shell_quote(folder).to_string_lossy().into_owned();
+        let mut set: Vec<String> = [(DATA_FOLDER, &self.data), (VERSION_FOLDER, &self.version)]
             .into_iter()
             .filter(|(name, _)| options.contains(name))
-            .map(|(name, folder)| format!("{name}={}", glib::shell_quote(folder).to_string_lossy()))
+            .map(|(name, folder)| format!("{name}={}", quote(folder)))
             .collect();
+        if let Some(appdir) = &self.appdir {
+            set.push(format!("export {APPDIR}={}", quote(appdir)));
+        }
         match set.is_empty() {
             true => script,
-            false => format!("{}; {script}", set.join(" ")),
+            false => format!("{}; {script}", set.join("; ")),
         }
     }
 
@@ -79,9 +106,7 @@ impl Folders {
 pub fn command(options: &str, program: &Path, args: &[String], folders: &Folders) -> Result<Vec<OsString>, String> {
     let options = options.trim();
     if options.is_empty() {
-        let mut command = vec![program.into()];
-        command.extend(args.iter().map(Into::into));
-        return Ok(command);
+        return Ok(folders.program_words(program, args));
     }
     // Quoted, so a path with spaces (`My Photo Editor`) stays one word, and
     // so do the arguments.
@@ -101,7 +126,7 @@ pub fn command(options: &str, program: &Path, args: &[String], folders: &Folders
 
 /// What's wrong with these launch options, if anything (see `command`).
 pub fn check(options: &str) -> Result<(), String> {
-    let folders = Folders { data: "data".into(), version: "version".into() };
+    let folders = Folders { data: "data".into(), version: "version".into(), appdir: None };
     command(options, Path::new("program"), &[], &folders).map(drop)
 }
 
@@ -110,7 +135,7 @@ mod tests {
     use super::*;
 
     fn folders() -> Folders {
-        Folders { data: "/games/My Game/data".into(), version: "/games/My Game/versions/1.0/core".into() }
+        Folders { data: "/games/My Game/data".into(), version: "/games/My Game/versions/1.0/core".into(), appdir: None }
     }
 
     /// Run the command for `options` and `program`, and return what it printed.
@@ -158,5 +183,21 @@ mod tests {
         assert_eq!(command("--fast", Path::new("/app"), &[], &folders()).unwrap(), ["/bin/sh", "-c", "'/app' --fast"]);
         assert_eq!(run("%command% \"$ENTWINE_DATA_FOLDER\" \"$ENTWINE_VERSION_FOLDER\"", "/bin/echo"), "/games/My Game/data /games/My Game/versions/1.0/core\n");
         assert_eq!(run("%command% -c 'echo \"[$ENTWINE_DATA_FOLDER]\"'", "/bin/sh"), "[]\n", "not handed on unless asked");
+    }
+
+    #[test]
+    fn an_unpacked_appimage_is_told_its_folder() {
+        let unpacked = Folders { appdir: Some("/games/My Game/versions/1.0/core".into()), ..folders() };
+        let program = Path::new("/games/My Game/versions/1.0/core/AppRun");
+        assert_eq!(
+            command("", program, &["-v".into()], &unpacked).unwrap(),
+            ["/usr/bin/env", "APPDIR=/games/My Game/versions/1.0/core", "/games/My Game/versions/1.0/core/AppRun", "-v"]
+        );
+        let output = |options: &str| {
+            let command = command(options, Path::new("/bin/sh"), &[], &unpacked).unwrap();
+            String::from_utf8(std::process::Command::new(&command[0]).args(&command[1..]).output().unwrap().stdout).unwrap()
+        };
+        assert_eq!(output("-c 'echo \"$APPDIR\"'"), "/games/My Game/versions/1.0/core\n", "with launch options too");
+        assert_eq!(output("X=1 %command% -c 'echo \"$APPDIR\"'"), "/games/My Game/versions/1.0/core\n");
     }
 }

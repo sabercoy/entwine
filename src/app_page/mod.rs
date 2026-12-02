@@ -10,7 +10,7 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::library::{app_icon, grid_icon_size, summary};
-use crate::state::{App, Outcome, RunIn, State, Target};
+use crate::state::{App, AppType, Outcome, RunIn, State, Target};
 use crate::widgets::{self, IconEditor, choose_icon_image};
 use crate::add::recent;
 use crate::{Ctx, files, ops, system};
@@ -403,6 +403,7 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
         }
     ));
     group.add(&executable);
+    group.add(&unpack_row(ctx, app, toolbar));
 
     let current = RunIn::ALL.iter().position(|r| *r == app.run_in).unwrap_or(0);
     let run_in = widgets::combo_row("Run in", &RunIn::ALL.map(RunIn::label), current, glib::clone!(
@@ -449,6 +450,60 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
         group.add(&row);
     }
     group
+}
+
+/// Unpack (see `App::unpack`), for an AppImage: turned on, the versions it
+/// has are unpacked too, saying how that's going as it goes.
+fn unpack_row(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::SwitchRow {
+    let state = ctx.store.state.borrow();
+    // Its active version can't run as it is: say so, as that's what fixes it.
+    let stuck = app.active().filter(|version| !version.unpacked).and_then(|version| state.version_file(&app.name, version)).is_some_and(|file| {
+        crate::inspect::kind_of(&file).is_ok_and(|kind| kind == crate::inspect::Kind::AppImage) && crate::appimage::needs_missing_fuse(&file)
+    });
+    let subtitle = match (stuck, app.unpack) {
+        (true, _) => "Its active version needs FUSE 2 (libfuse.so.2) to run as an AppImage, which this computer doesn't have: \
+                      unpacked, it runs without it",
+        (false, true) => "Its versions run from their files, unpacked: they start faster, and run without FUSE, but take more room",
+        (false, false) => "Run its versions from their files, unpacked: they start faster, and run without FUSE, but take more room",
+    };
+    let row = adw::SwitchRow::builder().title("Unpack").subtitle(subtitle).active(app.unpack).visible(app.kind == AppType::AppImage).build();
+    if stuck {
+        row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+        row.add_css_class("warning");
+    }
+    row.connect_active_notify(glib::clone!(
+        #[strong] ctx,
+        #[to_owned(rename_to = name)] app.name,
+        #[weak] toolbar,
+        move |row| {
+            let on = row.is_active();
+            let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), ops::Setting::Unpack(on));
+            if !ctx.report(result) || !on {
+                rebuild_later(&ctx, &name, &toolbar);
+                return;
+            }
+            // The versions it has, too. (Not while they're being unpacked.)
+            row.set_sensitive(false);
+            glib::spawn_future_local(glib::clone!(
+                #[strong] ctx,
+                #[strong] name,
+                #[weak] row,
+                #[weak] toolbar,
+                async move {
+                    let status = |status: &str| row.set_subtitle(status);
+                    match ops::unpack_versions(&ctx.store, &name, status).await {
+                        Ok(done) => {
+                            ctx.toast(&done.message);
+                            ctx.report(Ok(done));
+                        }
+                        Err(why) => ctx.toast(&why),
+                    }
+                    rebuild_later(&ctx, &name, &toolbar);
+                }
+            ));
+        }
+    ));
+    row
 }
 
 /// "Show in app launcher" (see `desktop_entry`), "Open in a terminal", and

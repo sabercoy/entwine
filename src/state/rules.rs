@@ -163,6 +163,10 @@ pub struct Details {
     /// Whether a new app is in the app launcher (see `App::desktop_entry`);
     /// `None`: as suits what it is.
     pub desktop_entry: Option<bool>,
+    /// Unpack it, if it's an AppImage (see `App::unpack`). Only for an
+    /// AppImage added on its own: one that comes with other files, or in a
+    /// folder, is added as it is.
+    pub unpack: bool,
 }
 
 impl Details {
@@ -188,6 +192,7 @@ impl Details {
             keywords: Vec::new(),
             sha256: None,
             desktop_entry: None,
+            unpack: info.needs_missing_fuse,
         }
     }
 }
@@ -234,11 +239,14 @@ pub struct Committed {
 
 impl State {
     /// The plan for a downloaded update of the app named `name`.
+    /// `unpackable`: it's an AppImage on its own (not from an archive), so
+    /// it's unpacked if the app's AppImages are (see `App::unpack`).
     /// Returns `None` for files that aren't apps (folders, archives, ...).
-    pub fn plan_update(&self, info: &Inspection, name: &str, sha256: Option<String>) -> Option<Plan> {
+    pub fn plan_update(&self, info: &Inspection, name: &str, sha256: Option<String>, unpackable: bool) -> Option<Plan> {
         let target = Target::VersionOf(name.to_string());
         let mut details = self.details(info, &target);
         details.sha256 = sha256;
+        details.unpack &= unpackable;
         // An update leaves the app's settings as they are.
         details.overrides = None;
         details.run_in = None;
@@ -258,6 +266,7 @@ impl State {
         };
         if let Some(app) = app {
             details.name = app.name.clone();
+            details.unpack |= app.unpack;
         }
         details.overrides = Some(app.map(|app| app.overrides.clone()).unwrap_or_default());
         details.run_in = Some(app.map(|app| app.run_in).unwrap_or_default());
@@ -741,6 +750,14 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         Kind::Script => AppType::Script,
         Kind::Archive(_) | Kind::Folder | Kind::Other => return None,
     };
+    // (Only a type 2 AppImage can be: see `appimage::unpack`.)
+    let unpacked = details.unpack && info.kind == Kind::AppImage && !info.file_name.contains('/');
+    // Updates find its release's file by the pattern: the AppImage's name,
+    // which its program's (`AppRun`) isn't.
+    let asset_pattern = match (&details.asset_pattern, unpacked) {
+        (None, true) => Some(info.file_name.replacen(&details.version, "*", 1)),
+        (pattern, _) => pattern.clone(),
+    };
     Some(App {
         name: folder_name(&details.name),
         kind,
@@ -749,15 +766,16 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         executable: details.executable,
         versions: vec![Version {
             version_name: folder_name(&details.version),
-            file_name: info.file_name.clone(),
+            file_name: if unpacked { crate::appimage::APP_RUN.to_string() } else { info.file_name.clone() },
             size: info.size,
             added: timestamp_now(),
             sha256: details.sha256.clone(),
             asset_id: None,
+            unpacked,
             missing: false,
         }],
         source_url: details.source_url.clone(),
-        asset_pattern: details.asset_pattern.clone(),
+        asset_pattern,
         homepage_url: details.homepage_url.clone(),
         icon_url: None,
         overrides: details.overrides.clone().unwrap_or_default(),
@@ -768,6 +786,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         desktop_entry: details.desktop_entry.unwrap_or(kind == AppType::AppImage || info.windowed),
         keywords: details.keywords.clone(),
         open_in_terminal: false,
+        unpack: unpacked,
         run_in: details.run_in.unwrap_or_default(),
         launch_options: details.launch_options.clone().unwrap_or_default(),
     })
@@ -800,8 +819,13 @@ fn has_version(app: &App, version: &Version) -> bool {
         // (Known to be different files: an app from an archive keeps its
         // program's name, and maybe its size, when just its other files change.)
         let different = matches!((&v.sha256, &version.sha256), (Some(a), Some(b)) if a != b);
-        !v.missing
-            && (v.version_name == version.version_name || (v.file_name == version.file_name && v.size == version.size && !different))
+        let same_file = match v.unpacked || version.unpacked {
+            // (Every unpacked AppImage's program is `AppRun`: only its
+            // AppImage's checksum tells.)
+            true => matches!((&v.sha256, &version.sha256), (Some(a), Some(b)) if a == b),
+            false => v.file_name == version.file_name && v.size == version.size && !different,
+        };
+        !v.missing && (v.version_name == version.version_name || same_file)
     })
 }
 

@@ -72,7 +72,9 @@ pub(super) fn versions_group(ctx: &Ctx, app: &App, reload: &Rc<dyn Fn()>, all: b
         let mut subtitle = if version.missing {
             format!("Missing: {} isn't in its folder", version.file_name)
         } else {
-            format!("{} · {:.1} MB · added {added}", version.file_name, version.size as f64 / 1_048_576.0)
+            // (The AppImage's size, before it was unpacked.)
+            let file = if version.unpacked { "Unpacked AppImage" } else { &version.file_name };
+            format!("{file} · {:.1} MB · added {added}", version.size as f64 / 1_048_576.0)
         };
         if active == Some(version.version_name.as_str()) {
             subtitle = format!("Active · {subtitle}");

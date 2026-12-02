@@ -30,6 +30,7 @@ mod recipes;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod unpacking;
 mod updates;
 
 pub use add::*;
@@ -39,6 +40,7 @@ pub use library::*;
 pub use moves::*;
 pub use recipes::*;
 pub use settings::*;
+pub use unpacking::*;
 pub use updates::*;
 
 /// The library, and what's being done to it. Changes that take a while let

@@ -11,7 +11,7 @@ use crate::update_log::{self, Origin};
 /// in, which a file it names is in (this process may be elsewhere).
 pub(super) async fn carry_out(store: &ops::Store, command: Command, out: &Out, cwd: Option<PathBuf>) -> glib::ExitCode {
     match command {
-        Command::Add { paths, to, folder, anyway, name, version, program, source, pattern, move_, copy } => {
+        Command::Add { paths, to, folder, anyway, name, version, program, source, pattern, move_, copy, unpack, no_unpack } => {
             let paths: Vec<PathBuf> = paths.into_iter().map(|path| cwd.as_ref().map_or_else(|| path.clone(), |cwd| cwd.join(&path))).collect();
             let folder = folder.map(|folder| absolute(cwd, folder));
             let action = match (move_, copy) {
@@ -19,7 +19,8 @@ pub(super) async fn carry_out(store: &ops::Store, command: Command, out: &Out, c
                 (_, true) => Some(AddAction::Copy),
                 _ => None,
             };
-            let choices = ops::AddChoices { program, name, version, source_url: source, asset_pattern: pattern, action, folder, anyway, ..Default::default() };
+            let unpack = (unpack || no_unpack).then_some(unpack);
+            let choices = ops::AddChoices { program, name, version, source_url: source, asset_pattern: pattern, action, folder, anyway, unpack, ..Default::default() };
             // Recipes, and only recipes: their apps (see `add_recipe`).
             // A recipe among other files is just a file, as in the window.
             let recipes: Vec<_> = paths.iter().map(|path| Recipe::read_file(path)).collect();
@@ -54,6 +55,23 @@ pub(super) async fn carry_out(store: &ops::Store, command: Command, out: &Out, c
             let to = absolute(cwd, folder);
             let done = move_apps(store, None, &to, anyway, out).await;
             out.done(done)
+        }
+        // `APP unpack yes` (see `unpacks`): set, then the versions it has unpacked.
+        Command::Set { args } => {
+            let app = match find_app(&store.state.borrow(), &args[0]) {
+                Ok(app) => app,
+                Err(why) => return out.done(Err(why)),
+            };
+            let set = match ops::set(&mut store.state.borrow_mut(), Some(&app), ops::Setting::Unpack(true)) {
+                Ok(set) => set,
+                Err(why) => return out.done(Err(why)),
+            };
+            let unpacked = ops::unpack_versions(store, &app, out.progress(String::new())).await;
+            out.done(unpacked.map(|mut done| {
+                done.message = format!("{}. {}", set.message, done.message);
+                done.problems.splice(0..0, set.problems);
+                done
+            }))
         }
         Command::Update { scheduled: true, .. } => scheduled_update(store, out).await,
         Command::Update { apps, .. } => update(store, &apps, out).await,

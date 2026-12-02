@@ -29,6 +29,10 @@ pub enum Setting {
     Terminal(bool),
     /// Words it's found by in the app launcher (see `App::keywords`).
     Keywords(Vec<String>),
+    /// Its AppImages are unpacked (see `App::unpack`). Turning it on
+    /// unpacks only the versions added from then on: `unpack_versions`
+    /// does the rest.
+    Unpack(bool),
 }
 
 impl Setting {
@@ -50,6 +54,7 @@ impl Setting {
             Setting::DesktopEntry(_) => "desktop entry",
             Setting::Terminal(_) => "whether it opens in a terminal",
             Setting::Keywords(_) => "search keywords",
+            Setting::Unpack(_) => "whether its AppImages are unpacked",
         }
     }
 
@@ -113,6 +118,10 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::Terminal(false) => format!("“{name}” no longer opens in a terminal"),
         Setting::Keywords(words) if words.is_empty() => format!("“{name}” has no search keywords now"),
         Setting::Keywords(words) => format!("{what} are now: {}", words.join(", ")),
+        Setting::Unpack(true) => format!("New versions of “{name}” are unpacked now"),
+        Setting::Unpack(false) => {
+            format!("New versions of “{name}” stay AppImages now, unless they can't run here as they are; those unpacked stay unpacked")
+        }
         Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     });
     // Checked before anything changes.
@@ -123,6 +132,7 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
             }
         }
         Setting::LaunchOptions(options) => crate::launch::check(options).map_err(|e| format!("Launch options: {e}"))?,
+        Setting::Unpack(_) if app.kind != state::AppType::AppImage => return Err(format!("“{name}” isn't an AppImage, so there's nothing to unpack")),
         Setting::Executable(on) => {
             for path in state.version_files(name) {
                 if let Err(e) = files::set_executable(&path, *on) {
@@ -146,6 +156,7 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::DesktopEntry(on) => app.desktop_entry = on,
         Setting::Terminal(on) => app.open_in_terminal = on,
         Setting::Keywords(words) => app.keywords = crate::state::merge_keywords([words]),
+        Setting::Unpack(on) => app.unpack = on,
         Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     }
     let auto_update = matches!(setting_kind, SettingKind::AutoUpdate);

@@ -237,7 +237,7 @@ async fn install_inspected(
         releases::version_name(release, state.app(name).ok_or_else(|| failed("It's no longer in the library".into()))?)
     };
     info.meta.version = Some(version.clone());
-    let mut plan = store.state.borrow().plan_update(&info, name, Some(sha256.clone())).ok_or_else(|| failed("The downloaded file isn't a program".into()))?;
+    let mut plan = store.state.borrow().plan_update(&info, name, Some(sha256.clone()), addition.is_none()).ok_or_else(|| failed("The downloaded file isn't a program".into()))?;
     // So later checks know this file without reading it again.
     plan.entry.versions[0].sha256 = Some(sha256);
     plan.entry.versions[0].asset_id = Some(release.asset_id);

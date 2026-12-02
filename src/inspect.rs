@@ -108,6 +108,9 @@ pub struct Inspection {
     /// For programs: whether it uses a library for windows or graphics
     /// (see `WINDOWED`), so it likely has a window.
     pub windowed: bool,
+    /// For AppImages: it can't run here as it is, only unpacked (see
+    /// `appimage::needs_missing_fuse`).
+    pub needs_missing_fuse: bool,
     pub meta: Metadata,
 }
 
@@ -175,6 +178,7 @@ pub fn inspect_as(path: &Path, folder: Option<&str>) -> io::Result<Inspection> {
         size: stat.len(),
         interpreter: if kind == Kind::Script { interpreter(&header) } else { None },
         windowed: kind == Kind::Elf && uses_window(path),
+        needs_missing_fuse: kind == Kind::AppImage && appimage::needs_missing_fuse(path),
         meta,
     })
 }

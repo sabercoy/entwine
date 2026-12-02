@@ -219,6 +219,82 @@ fn installing_an_addition() {
 }
 
 #[test]
+fn an_appimage_can_be_unpacked_to_run_without_fuse() {
+    let (root, script, state) = script_and_library("unpack");
+    // (Its `.desktop` file's name is its app ID.)
+    let appimage_of = |id: &str, version: &str| {
+        let path = root.join(format!("download/App-{version}-x86_64.AppImage"));
+        let desktop = format!("{id}.desktop");
+        let files: &[(&str, &[u8], u16)] = &[("AppRun", b"#!/bin/sh\necho \"$APPDIR\"\n", 0o755), (&desktop, b"[Desktop Entry]\nName=App\n", 0o644)];
+        crate::appimage::write_fake(&path, b"", files, &[]);
+        path
+    };
+    let appimage = |version: &str| appimage_of("app", version);
+    fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+        glib::MainContext::new().block_on(future)
+    }
+    let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
+    let add = |path: &Path, choices: AddChoices| {
+        let AddPlan { addition, info, plan, items, action } = plan_add(&store.state.borrow(), &[path.to_path_buf()], choices).unwrap();
+        let Installed { outcome, done, .. } = wait(install(&store, &info, plan, &items, action, |_| {})).unwrap();
+        addition.tidy_up(action);
+        assert!(done.problems.is_empty(), "{:?}", done.problems);
+        outcome
+    };
+
+    // Unpacked, it's run by its AppRun, told where it is.
+    let first = appimage("1.0");
+    let choices = AddChoices { name: Some("App".into()), unpack: Some(true), action: Some(AddAction::Copy), ..Default::default() };
+    assert_eq!(add(&first, choices), Outcome::NewApp);
+    let core = root.join("library/App/versions/1.0/core");
+    assert!(core.join("app.desktop").is_file());
+    assert!(!core.join(format!(".unpacking{}", files::PARTIAL)).exists(), "nothing left half-done");
+    assert!(first.is_file(), "copied: the AppImage is kept");
+    {
+        let state = store.state.borrow();
+        let app = state.app("App").unwrap();
+        assert!(app.unpack, "and so are its new versions");
+        assert_eq!(app.asset_pattern.as_deref(), Some("App-*-x86_64.AppImage"), "its releases are AppImages still");
+        let version = app.active().unwrap();
+        assert!(version.unpacked);
+        assert_eq!(version.file_name, crate::appimage::APP_RUN);
+        let (command, _) = launch_command(&state, app, &[]).unwrap();
+        let output = std::process::Command::new(&command[0]).args(&command[1..]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), core.display().to_string());
+    }
+
+    // A new version follows it, and moved, the AppImage goes.
+    let second = appimage("2.0");
+    let to_app = || AddChoices { target: Target::VersionOf("App".into()), action: Some(AddAction::Move), ..Default::default() };
+    assert_eq!(add(&second, to_app()), Outcome::Active);
+    assert!(root.join("library/App/versions/2.0/core/AppRun").is_file());
+    assert!(!second.exists(), "moved: deleted once it's unpacked");
+
+    // Only an AppImage on its own can be.
+    let with_files = [script.clone(), first.clone()];
+    let unpacking = || AddChoices { unpack: Some(true), ..Default::default() };
+    assert!(plan_add(&store.state.borrow(), &with_files, unpacking()).err().unwrap().contains("on its own"));
+    assert!(plan_add(&store.state.borrow(), std::slice::from_ref(&script), unpacking()).err().unwrap().contains("on its own"));
+
+    // One added as it is is unpacked once its app's are.
+    let third = appimage_of("other", "3.0");
+    let choices = AddChoices { name: Some("Other".into()), unpack: Some(false), ..Default::default() };
+    assert_eq!(add(&third, choices), Outcome::NewApp);
+    assert!(!store.state.borrow().app("Other").unwrap().versions[0].unpacked);
+    set(&mut store.state.borrow_mut(), Some("Other"), Setting::Unpack(true)).unwrap();
+    let done = wait(unpack_versions(&store, "Other", |_| {})).unwrap();
+    assert_eq!(done.message, "Unpacked 3.0 of “Other”");
+    assert!(done.problems.is_empty(), "{:?}", done.problems);
+    let other = root.join("library/Other/versions/3.0/core");
+    assert!(other.join("AppRun").is_file() && !other.join("App-3.0-x86_64.AppImage").exists());
+    let version = store.state.borrow().app("Other").unwrap().versions[0].clone();
+    assert!(version.unpacked && version.file_name == "AppRun");
+    assert_eq!(wait(unpack_versions(&store, "Other", |_| {})).unwrap().message, "No version of “Other” needed unpacking");
+    assert_eq!(store.installing.get(), 0);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn settings() {
     let mut state = library(&[("Foo", &["1.0", "2.0", "3.0"])]);
     state.defaults.version_limit = VersionLimit::Keep(5);

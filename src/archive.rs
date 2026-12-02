@@ -129,8 +129,7 @@ fn hoist(folder: &Path, into: &Path) -> io::Result<()> {
 fn unpack_one(archive: &Path, into: &Path) -> Result<(), String> {
     let format = format_of(archive).ok_or("it isn't an archive that can be unpacked")?;
     let file = BufReader::new(File::open(archive).map_err(|e| e.to_string())?);
-    let room = crate::files::free_space(into).map_or(u64::MAX, |free| free.saturating_sub(SPARE));
-    let mut out = Out { root: into, written: 0, limit: MAX_UNPACKED.min(room), room_is_limit: room < MAX_UNPACKED };
+    let mut out = Out::new(into);
     let decoder_failed = |e: io::Error| e.to_string();
     match format {
         Format::Zip => unpack_zip(file, &mut out),
@@ -186,8 +185,9 @@ fn unpack_tar(reader: impl Read, out: &mut Out) -> Result<(), String> {
     Ok(())
 }
 
-/// Where an archive is being unpacked, and how much has been.
-struct Out<'a> {
+/// Where an archive (or an AppImage: see `appimage::unpack`) is being
+/// unpacked, and how much has been.
+pub struct Out<'a> {
     root: &'a Path,
     written: u64,
     limit: u64,
@@ -195,7 +195,18 @@ struct Out<'a> {
     room_is_limit: bool,
 }
 
-impl Out<'_> {
+impl<'a> Out<'a> {
+    /// Unpacking into `root`: up to `MAX_UNPACKED`, or the room on its drive.
+    pub fn new(root: &'a Path) -> Out<'a> {
+        let room = crate::files::free_space(root).map_or(u64::MAX, |free| free.saturating_sub(SPARE));
+        Out { root, written: 0, limit: MAX_UNPACKED.min(room), room_is_limit: room < MAX_UNPACKED }
+    }
+
+    /// How many bytes have been written.
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
     /// Where an entry named `name` goes: `Err` if that's not in `root`,
     /// or would be written through a link. `None` for the root itself.
     fn place(&self, name: &Path) -> Result<Option<PathBuf>, String> {
@@ -228,7 +239,7 @@ impl Out<'_> {
         }
     }
 
-    fn dir(&mut self, name: &Path, mode: u32) -> Result<(), String> {
+    pub fn dir(&mut self, name: &Path, mode: u32) -> Result<(), String> {
         let Some(path) = self.place(name)? else { return Ok(()) };
         fs::create_dir_all(&path).map_err(|e| e.to_string())?;
         // Always openable and writable by its owner, so it can be moved and
@@ -236,7 +247,7 @@ impl Out<'_> {
         fs::set_permissions(&path, fs::Permissions::from_mode((mode & 0o777) | 0o700)).map_err(|e| e.to_string())
     }
 
-    fn file(&mut self, name: &Path, mode: u32, content: &mut dyn Read) -> Result<(), String> {
+    pub fn file(&mut self, name: &Path, mode: u32, content: &mut dyn Read) -> Result<(), String> {
         let Some(path) = self.place(name)? else { return Ok(()) };
         Out::ready(&path).map_err(|e| e.to_string())?;
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|e| e.to_string())?;
@@ -256,7 +267,7 @@ impl Out<'_> {
         fs::set_permissions(&path, fs::Permissions::from_mode((mode & 0o777) | 0o600)).map_err(|e| e.to_string())
     }
 
-    fn symlink(&mut self, name: &Path, target: &Path) -> Result<(), String> {
+    pub fn symlink(&mut self, name: &Path, target: &Path) -> Result<(), String> {
         let Some(path) = self.place(name)? else { return Ok(()) };
         let relative = path.strip_prefix(self.root).unwrap_or(&path);
         if target.is_absolute() || within(relative.parent().unwrap_or(Path::new("")), target).is_none() {

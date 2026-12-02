@@ -1,6 +1,7 @@
 //! Launching an app, as its Launch button and `entwine launch` do.
 
 use super::*;
+use crate::state::AppType;
 
 /// What launching an app runs (see `launch::command`), and the folder
 /// it's run in (see `RunIn`). `Err`: why it can't be launched.
@@ -32,9 +33,13 @@ pub fn launch(store: &Store, name: &str, args: &[String], quit_early: impl Fn(St
         let state = store.state.borrow();
         let app = state.app(name).ok_or_else(|| not_in_library(name))?;
         let (command, folder) = launch_command(&state, app, args)?;
-        // If it quits straight away, the likeliest reason for an app that
-        // came with other files: it looks for them where it's started.
+        // If it quits straight away, the likeliest reason: an AppImage that
+        // can't mount itself here, or, for an app that came with other
+        // files, that it looks for them where it's started.
         let hint = match app.active() {
+            Some(version) if app.kind == AppType::AppImage && !version.unpacked && needs_missing_fuse(&state, name, version) => {
+                Some(" · It needs FUSE 2 (libfuse.so.2) to run as an AppImage, which this computer doesn't have: turn on Unpack on its page to run it without FUSE")
+            }
             Some(version) if app.run_in != RunIn::Version => state
                 .core_folder(name, &version.version_name)
                 .is_some_and(|core| came_with_files(&core, &version.file_name))
@@ -90,6 +95,12 @@ pub fn launch(store: &Store, name: &str, args: &[String], quit_early: impl Fn(St
         }
     ));
     Ok(Done::new(format!("Launching “{name}”…")))
+}
+
+/// Whether a version's file is an AppImage that can't run here as it is
+/// (see `appimage::needs_missing_fuse`).
+fn needs_missing_fuse(state: &State, name: &str, version: &state::Version) -> bool {
+    state.version_file(name, version).is_some_and(|file| crate::appimage::needs_missing_fuse(&file))
 }
 
 /// Whether a version's `core` folder has more in it than its `program`

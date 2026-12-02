@@ -73,6 +73,10 @@ pub struct Recipe {
     /// running can't be).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_entry: Option<bool>,
+    /// Whether its AppImage is unpacked (see `App::unpack`). Without it,
+    /// only if it can't run as it is on the computer it's added on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpack: Option<bool>,
     /// The release downloaded for it (not part of a recipe), with the
     /// SHA-256 of what was downloaded.
     #[serde(skip)]
@@ -155,6 +159,8 @@ impl Recipe {
             // AppImage starts with it on anyway. (And not off: an app added
             // before Entwine made desktop entries has it off.)
             desktop_entry: (app.desktop_entry && app.kind != crate::state::AppType::AppImage).then_some(true),
+            // (Only on: off, it's unpacked anyway where it can't run as it is.)
+            unpack: app.unpack.then_some(true),
             release: None,
             icon: None,
         })
@@ -208,6 +214,8 @@ impl Recipe {
         if self.desktop_entry.is_some() {
             details.desktop_entry = self.desktop_entry;
         }
+        // (Off, it's still unpacked where it can't run as it is.)
+        details.unpack |= self.unpack == Some(true);
     }
 
     /// What the form should point out before it's added, as (setting,
@@ -288,6 +296,12 @@ mod tests {
         assert_eq!(Recipe::parse(&json).unwrap(), recipe, "and reads back the same");
 
         assert_eq!(recipe.desktop_entry, None, "an AppImage's starts on anyway");
+        assert_eq!(recipe.unpack, None, "nor is it unpacked");
+        let unpacked = App { unpack: true, ..app.clone() };
+        assert_eq!(Recipe::of(&unpacked).unwrap().unpack, Some(true));
+        let mut details = Details::default();
+        Recipe::of(&unpacked).unwrap().apply(&mut details);
+        assert!(details.unpack, "and is when it's added");
 
         // A program that's in the app launcher: it says so, as one may not
         // be told to have a window.

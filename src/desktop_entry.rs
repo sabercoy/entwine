@@ -427,12 +427,23 @@ fn kind_icon(app: &App) -> &'static str {
 
 /// An AppImage's own `.desktop` file, as packaged: kept in its version's
 /// `assets` folder once it's read, so it's read from the AppImage once.
+/// An unpacked one's is at the top of its folder, beside its `AppRun`.
 fn packaged(version_folder: &Path, program: &Path) -> Option<String> {
     let kept = version_folder.join(ASSETS).join(PACKAGED);
     if let Ok(text) = std::fs::read_to_string(&kept) {
         return Some(text);
     }
-    let text = crate::appimage::read_desktop_entry(program)?;
+    let unpacked = || {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(program.parent()?)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "desktop") && path.is_file())
+            .collect();
+        found.sort();
+        std::fs::read_to_string(found.first()?).ok()
+    };
+    let text = crate::appimage::read_desktop_entry(program).or_else(unpacked)?;
     if std::fs::create_dir_all(version_folder.join(ASSETS)).is_ok() {
         let _ = std::fs::write(&kept, &text);
     }
@@ -473,7 +484,7 @@ fn field_code(exec: &str) -> Option<String> {
 fn exec(app: &App, program: &Path, args: &[String], field: Option<&str>, folders: &crate::launch::Folders) -> String {
     let options = app.launch_options.trim();
     let mut words: Vec<String> = if options.is_empty() && !app.open_in_terminal {
-        std::iter::once(program.display().to_string()).chain(args.iter().cloned()).map(|word| exec_quote(&word)).collect()
+        folders.program_words(program, args).iter().map(|word| exec_quote(&word.to_string_lossy())).collect()
     } else {
         // As `launch::command` runs it: by `sh`, with the files or links
         // handed on after the program ("$@").
@@ -619,7 +630,7 @@ mod tests {
     }
 
     fn folders() -> crate::launch::Folders {
-        crate::launch::Folders { data: "/home/sam/Entwine/My App/data $1 100%".into(), version: "/home/sam/Entwine/My App/versions/1.0/core".into() }
+        crate::launch::Folders { data: "/home/sam/Entwine/My App/data $1 100%".into(), version: "/home/sam/Entwine/My App/versions/1.0/core".into(), appdir: None }
     }
 
     #[test]
@@ -636,6 +647,13 @@ mod tests {
         // Run as the launcher would, with a file to open.
         let out = std::process::Command::new("/bin/sh").args(["-c", &words[2].replace(&glib::shell_quote(program.as_os_str()).to_string_lossy().to_string(), "printf '%s|'"), "sh", "a b.png"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "--new|a b.png|--fast|", "{}", words[2]);
+
+        // An unpacked AppImage is told its folder, as it is when launched.
+        let appdir = crate::launch::Folders { appdir: Some("/home/sam/Entwine/My App/versions/1.0/core".into()), ..folders() };
+        assert_eq!(
+            argv(&exec(&app("", false), program, &[], Some("%U"), &appdir)),
+            ["/usr/bin/env".to_string(), "APPDIR=/home/sam/Entwine/My App/versions/1.0/core".into(), program.display().to_string()]
+        );
 
         let terminal = argv(&exec(&app("", true), program, &[], None, &folders()));
         assert!(terminal[2].contains("Press Enter to close") && terminal[2].contains("\"$@\""), "{terminal:?}");

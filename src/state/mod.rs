@@ -403,6 +403,15 @@ pub struct App {
     /// window of its own), kept open once it ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub open_in_terminal: bool,
+    /// Its AppImage versions are unpacked into their folders, and run from
+    /// there (by its `AppRun`), not from the AppImage: so they start
+    /// faster, and run without FUSE, but take more room. Versions added
+    /// from then on: one already added stays as it is until it's unpacked
+    /// (see `ops::unpack_versions`). Starts on for an AppImage that can't
+    /// run here as it is (see `Inspection::needs_missing_fuse`), and a
+    /// version that can't is unpacked even with it off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpack: bool,
     /// The last attempt to install an update failed: a scheduled update
     /// tries again at its next run, however recently it was checked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -459,6 +468,12 @@ pub struct Version {
     /// same thing for releases GitHub has no SHA-256 for.
     #[serde(default)]
     pub asset_id: Option<u64>,
+    /// An AppImage, unpacked into its `core` folder (see `App::unpack`):
+    /// `file_name` is its `AppRun`, and `size` and `sha256` are the
+    /// AppImage's. It's run with `APPDIR` set to that folder, as the
+    /// AppImage's runtime would set it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpacked: bool,
     /// Its file wasn't in the library folder when it was last checked (see
     /// `scan`). Not saved: it's worked out afresh each time, so a library on
     /// a drive that isn't plugged in yet loses nothing.

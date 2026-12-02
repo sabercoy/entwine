@@ -99,6 +99,8 @@ pub struct Form {
     pattern: adw::EntryRow,
     auto_update: adw::ComboRow,
     executable: adw::SwitchRow,
+    /// Unpack it (an AppImage added on its own: see `Details::unpack`).
+    unpack: adw::SwitchRow,
     location: adw::ActionRow,
     /// "Change…" and "Use the Library Folder", on `location`.
     choose_location: gtk::Button,
@@ -139,6 +141,7 @@ pub fn show(
     if let Some(recipe) = &recipe {
         recipe.apply(&mut details);
     }
+    let can_unpack = info.kind == Kind::AppImage && addition.can_unpack();
     let run_in_suggested = target == Target::NewApp && addition.brings_files() && details.run_in == Some(RunIn::Version);
     let job = Rc::new(Job {
         addition: addition.clone(),
@@ -190,6 +193,12 @@ pub fn show(
             .title("Executable")
             .subtitle("Allow its file to run as a program")
             .active(details.executable)
+            .build(),
+        unpack: adw::SwitchRow::builder()
+            .title("Unpack")
+            .subtitle(unpack_subtitle(&info))
+            .active(details.unpack && can_unpack)
+            .visible(can_unpack)
             .build(),
         run_in: {
             let row = combo_row("Run in", &RunIn::ALL.map(RunIn::label), RunIn::ALL.iter().position(|r| *r == run_in).unwrap_or(0), |_| true);
@@ -294,6 +303,7 @@ pub fn show(
     form.show_location(ctx, &job);
     options.add(&form.location);
     options.add(&form.executable);
+    options.add(&form.unpack);
     options.add(&form.run_in);
     options.add(&form.launch);
     options.add(&form.limit);
@@ -324,6 +334,8 @@ pub fn show(
     }
     let changed = refresh();
     form.executable.connect_active_notify(move |_| changed());
+    let changed = refresh();
+    form.unpack.connect_active_notify(move |_| changed());
     for row in [&form.auto_update, &form.limit, &form.action, &form.run_in] {
         let refresh = refresh();
         row.connect_selected_notify(move |_| refresh());
@@ -486,6 +498,8 @@ impl Form {
             // Set by `evaluate`, from the job.
             sha256: None,
             desktop_entry: None,
+            // (Hidden, and off, for anything else.)
+            unpack: self.unpack.is_visible() && self.unpack.is_active(),
         })
     }
 
@@ -765,20 +779,38 @@ fn optional(row: &adw::EntryRow) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// What the Unpack switch says: why it's on, for an AppImage that can't run
+/// here as it is.
+fn unpack_subtitle(info: &Inspection) -> &'static str {
+    if info.needs_missing_fuse {
+        "It needs FUSE 2 (libfuse.so.2) to run as it is, which this computer doesn't have, so it runs unpacked"
+    } else {
+        "Run it from its files, unpacked: it starts faster, and runs without FUSE, but takes more room"
+    }
+}
+
 /// What adding a planned program (with everything else in `addition`
 /// going into its version) will do, and whether it can be added at all.
 fn describe(plan: &Plan, action: AddAction, addition: &Addition) -> (String, bool) {
     let name = &plan.entry.name;
     let version = &plan.version().version_name;
+    let unpacked = plan.version().unpacked;
     let verb = match (&addition.archive, action) {
+        _ if unpacked => "unpacked",
         (Some(_), _) => "unpacked",
         (None, AddAction::Copy) => "copied",
         (None, AddAction::Move) => "moved",
     };
     let folder = home_relative(&plan.core_folder());
     let files = addition.entries.len();
-    let what = if files > 1 || plan.version().file_name.contains('/') { "Its files" } else { "Its file" };
-    let destination = format!("{what} will be {verb} to {folder}.");
+    let what = if files > 1 || unpacked || plan.version().file_name.contains('/') { "Its files" } else { "Its file" };
+    let mut destination = format!("{what} will be {verb} to {folder}.");
+    if unpacked {
+        destination += match action {
+            AddAction::Copy => " The AppImage is kept.",
+            AddAction::Move => " The AppImage is deleted once it's unpacked.",
+        };
+    }
     match &plan.outcome {
         Outcome::NewApp => (format!("Adds “{name}” {version} to the library as a new app. {destination}"), true),
         Outcome::Active => (

@@ -108,6 +108,13 @@ enum Command {
         /// Copy it into the library (otherwise, as Preferences say)
         #[arg(long)]
         copy: bool,
+        /// Unpack an AppImage into its version's folder, to run without FUSE
+        /// (otherwise, only if it can't run here as it is, or its app's are)
+        #[arg(long, conflicts_with = "no_unpack")]
+        unpack: bool,
+        /// Add an AppImage as it is, not unpacked
+        #[arg(long)]
+        no_unpack: bool,
     },
     /// Check apps (with none given, every one that can be) for a newer
     /// release, without installing it
@@ -223,7 +230,10 @@ An app's options (entwine set APP SETTING VALUE):
                    ends (by entwine launch, Launch, and its desktop entry)
   keywords         words it's found by in the app launcher, besides its name,
                    separated by commas, semicolons or spaces, e.g.
-                   \"photo, editor\" (none for none)";
+                   \"photo, editor\" (none for none)
+  unpack           yes or no, for an AppImage: whether its versions are unpacked
+                   into their folders and run from there, without FUSE (yes
+                   unpacks the versions it has, too)";
 
 /// The arguments to hand on (see `prepare`), and whether they're a
 /// command, rather than just opening the window.
@@ -327,24 +337,30 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
         out.err(note);
     }
 
+    // These take a while (copying, downloading, unpacking), so they carry
+    // on without blocking the window; Entwine, and the command line
+    // waiting for them, are kept until they're done.
+    let slow = match &command {
+        Command::Add { .. } | Command::Check { .. } | Command::Update { .. } | Command::Move { .. } | Command::MoveLibrary { .. } => true,
+        Command::Set { args } => unpacks(args),
+        _ => false,
+    };
+    if slow {
+        let hold = app.hold();
+        let shared = shared.clone();
+        let cwd = cmdline.cwd();
+        glib::spawn_future_local(async move {
+            let status = carry_out(&store, command, &out, cwd).await;
+            refresh_window(&shared, None, None);
+            out.finish(status, &shared);
+            drop(hold);
+        });
+        // Replaced by `finish`'s.
+        return glib::ExitCode::SUCCESS;
+    }
+
     let mut renamed = None;
     let result = match command {
-        // These take a while (copying, downloading), so they carry on
-        // without blocking the window; Entwine, and the command line
-        // waiting for them, are kept until they're done.
-        Command::Add { .. } | Command::Check { .. } | Command::Update { .. } | Command::Move { .. } | Command::MoveLibrary { .. } => {
-            let hold = app.hold();
-            let shared = shared.clone();
-            let cwd = cmdline.cwd();
-            glib::spawn_future_local(async move {
-                let status = carry_out(&store, command, &out, cwd).await;
-                refresh_window(&shared, None, None);
-                out.finish(status, &shared);
-                drop(hold);
-            });
-            // Replaced by `finish`'s.
-            return glib::ExitCode::SUCCESS;
-        }
         Command::List { json } => {
             out.out(&list(&store.state.borrow(), json));
             if !json && !scanned.unknown.is_empty() {
@@ -453,6 +469,12 @@ fn refresh_window(shared: &Shared, unknown: Option<Vec<Unknown>>, renamed: Optio
 }
 
 
+/// Whether `entwine set` is turning Unpack on for an app (`APP unpack
+/// yes`): then the versions it has are unpacked too (see `carry_out`).
+fn unpacks(args: &[String]) -> bool {
+    matches!(args, [_, setting, value] if setting == "unpack" && matches!(value.as_str(), "yes" | "on" | "true"))
+}
+
 /// A setting typed as `entwine set [APP] SETTING VALUE` (see `SETTINGS_HELP`).
 fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setting, String> {
     use ops::Setting;
@@ -505,6 +527,7 @@ fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setti
         "desktop-entry" => Setting::DesktopEntry(yes_no()?),
         "terminal" => Setting::Terminal(yes_no()?),
         "keywords" => Setting::Keywords(none_or().map(|words| crate::state::parse_keywords(&words)).unwrap_or_default()),
+        "unpack" => Setting::Unpack(yes_no()?),
         _ => return Err(format!("There's no setting “{setting}” (see entwine set --help)")),
     })
 }
@@ -535,7 +558,7 @@ fn change(state: &mut State, command: Command, renamed: &mut Option<(String, Str
                 _ => unreachable!("clap takes 2 or 3"),
             };
             const LIBRARY_ONLY: [&str; 3] = ["when-added", "make-executable", "layout"];
-            const APP_ONLY: [&str; 9] = ["executable", "run-in", "launch-options", "source", "pattern", "homepage", "desktop-entry", "terminal", "keywords"];
+            const APP_ONLY: [&str; 10] = ["executable", "run-in", "launch-options", "source", "pattern", "homepage", "desktop-entry", "terminal", "keywords", "unpack"];
             if app.is_some() && LIBRARY_ONLY.contains(&setting.as_str()) {
                 return Err(format!("“{setting}” is the library's setting, for every app: leave out the app"));
             }

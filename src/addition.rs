@@ -206,6 +206,12 @@ impl Addition {
         self.entries.len() > 1 || self.entries.iter().any(|entry| entry.folder)
     }
 
+    /// Whether its program may be unpacked (see `Details::unpack`): it's an
+    /// AppImage added on its own, not with other files or in a folder.
+    pub fn can_unpack(&self) -> bool {
+        !self.folder && self.archive.is_none() && self.entries.len() == 1 && self.appimages == 1
+    }
+
     /// What adding it remembers of the archive it came from: so update
     /// checks know a release's file (the archive) as this version.
     pub fn stamp(&self, plan: &mut crate::state::Plan) {

@@ -74,6 +74,9 @@ pub(super) fn show(state: &State, name: Option<&str>) -> String {
         if v.missing {
             notes.push("missing");
         }
+        if v.unpacked {
+            notes.push("unpacked");
+        }
         let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
         lines.push(format!("  {}{notes}  {}", v.version_name, v.file_name));
     }
@@ -98,6 +101,9 @@ pub(super) fn show(state: &State, name: Option<&str>) -> String {
         format!("terminal:         {}", if app.open_in_terminal { "yes" } else { "no" }),
         format!("keywords:         {}", if app.keywords.is_empty() { "none".into() } else { app.keywords.join(", ") }),
     ]);
+    if app.kind == crate::state::AppType::AppImage {
+        lines.push(format!("unpack:           {}", if app.unpack { "yes" } else { "no" }));
+    }
     if let Some(app_id) = &app.app_id {
         lines.push(format!("App ID:           {app_id}"));
     }

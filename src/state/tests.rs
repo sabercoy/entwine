@@ -13,6 +13,7 @@ fn appimage(version: &str) -> Inspection {
         size: 1000,
         interpreter: None,
         windowed: false,
+        needs_missing_fuse: false,
         meta: Metadata {
             name: Some("PhotoCraft".into()),
             app_id: Some("ai.storyteller.photocraft".into()),
@@ -531,6 +532,7 @@ fn script(file_name: &str, size: u64) -> Inspection {
         size,
         interpreter: Some("bash".into()),
         windowed: false,
+        needs_missing_fuse: false,
         meta: Metadata { name: Some("backup".into()), version: Some("1.0".into()), ..Default::default() },
     }
 }
@@ -670,10 +672,46 @@ fn form_starts_with_an_existing_apps_settings_and_updates_keep_them() {
     assert_eq!(details.launch_options.as_deref(), Some("%command% -f"));
 
     // An update (which plans without the form) leaves them as they are.
-    let plan = state.plan_update(&appimage("2.0"), "PhotoCraft", None).unwrap();
+    let plan = state.plan_update(&appimage("2.0"), "PhotoCraft", None, true).unwrap();
     state.commit_plan(plan);
     assert_eq!(state.app("PhotoCraft").unwrap().overrides, own);
     assert_eq!(state.app("PhotoCraft").unwrap().launch_options, "%command% -f");
+}
+
+#[test]
+fn an_appimage_that_cant_run_as_it_is_is_unpacked() {
+    let mut state = State::default();
+    let stuck = |version: &str| Inspection { needs_missing_fuse: true, ..appimage(version) };
+    let new = plan(&state, &stuck("1.0"), &Target::NewApp);
+    assert!(new.version().unpacked && new.entry.unpack);
+    assert_eq!(new.version().file_name, "AppRun");
+    assert_eq!(new.destination.file_name().unwrap(), "AppRun");
+    assert_eq!(new.core_folder().file_name().unwrap(), CORE);
+    assert_eq!(new.entry.asset_pattern.as_deref(), Some("photocraft-*.AppImage"), "updates look for AppImages still");
+    state.commit_plan(new);
+
+    // Its new versions are, too, even one that would run as it is...
+    let next = plan(&state, &appimage("2.0"), &target(&state));
+    assert_eq!(next.outcome, Outcome::Active);
+    assert!(next.version().unpacked);
+    state.commit_plan(next);
+    // ...but not one that's in an archive (see `Addition::can_unpack`).
+    let in_archive = state.plan_update(&appimage("3.0"), "PhotoCraft", None, false).unwrap();
+    assert!(!in_archive.version().unpacked);
+    // A program or script never is.
+    let script = Inspection { needs_missing_fuse: true, ..script("backup.sh", 10) };
+    let mut details = state.details(&script, &Target::NewApp);
+    details.unpack = true;
+    assert!(!state.plan_with(&script, &details, &Target::NewApp).unwrap().version().unpacked);
+
+    // Saved only for what's unpacked.
+    let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(json["apps"][0]["unpack"], true);
+    assert_eq!(json["apps"][0]["versions"][1]["unpacked"], true);
+    let mut other = State::default();
+    drop_file(&mut other, "1.0");
+    let json = serde_json::to_string(&other).unwrap();
+    assert!(!json.contains("unpack"), "{json}");
 }
 
 #[test]

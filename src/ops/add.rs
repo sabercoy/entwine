@@ -21,6 +21,8 @@ pub struct AddChoices {
     pub folder: Option<PathBuf>,
     /// Add it to `folder` even if programs can't run from there.
     pub anyway: bool,
+    /// Unpack it, or don't (see `Details::unpack`); `None`: as suggested.
+    pub unpack: Option<bool>,
     /// The recipe it was downloaded for (see `fetch_recipe`): its details
     /// come before what's suggested, and `choices` before them.
     pub recipe: Option<Rc<crate::recipe::Recipe>>,
@@ -104,6 +106,13 @@ fn plan_with_choices(state: &State, addition: &Addition, choices: AddChoices) ->
     if let Some(recipe) = &choices.recipe {
         recipe.apply(&mut details);
     }
+    if let Some(unpack) = choices.unpack {
+        if unpack && !(info.kind == inspect::Kind::AppImage && addition.can_unpack()) {
+            return Err("Only an AppImage added on its own can be unpacked".into());
+        }
+        details.unpack = unpack;
+    }
+    details.unpack &= addition.can_unpack();
     if let Some(name) = choices.name {
         details.name = state::check_folder_name(&name).map_err(|e| format!("Name: {e}"))?;
     }
@@ -237,14 +246,18 @@ pub struct Installed {
 /// Copy or move a planned program (and `items`: everything that goes with
 /// it, the program included) into the library, and record it there: the
 /// part of adding that's the same for a file added and for an update.
-/// `status` hears how it's going. `Err`: the files couldn't be copied or
-/// moved. Otherwise the outcome, which may still be that it wasn't added
-/// (the library changed while it was being copied).
+/// A version to be unpacked (see `Version::unpacked`) is unpacked from its
+/// AppImage (`info`) instead, which is then kept or deleted as `action`
+/// says. `status` hears how it's going. `Err`: the files couldn't be
+/// copied or moved. Otherwise the outcome, which may still be that it
+/// wasn't added (the library changed while it was being copied).
 pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item], action: AddAction, status: impl Fn(&str)) -> Result<Installed, String> {
     let _installing = Installing::start(&store.installing);
     let name = plan.entry.name.clone();
     let version = plan.version().version_name.clone();
+    let unpacking = plan.version().unpacked;
     let verb = match action {
+        _ if unpacking => "Unpacking",
         AddAction::Copy => "Copying",
         AddAction::Move => "Moving",
     };
@@ -258,9 +271,18 @@ pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item
     if location != store.state.borrow().defaults.library_location && !location.is_dir() {
         return Err(format!("{verb} failed: {}", state::unavailable(&location)));
     }
-    let mut problems = files::install(items, action, program, progress, &gio::Cancellable::new()).await.map_err(|e| format!("{verb} failed: {e}"))?;
+    let mut problems = match unpacking {
+        true => unpack_into(&info.path, &plan.core_folder(), program, &progress).await,
+        false => files::install(items, action, program, progress, &gio::Cancellable::new()).await.map_err(|e| format!("{verb} failed: {e}")),
+    }?;
     let committed = store.state.borrow_mut().commit_plan(plan);
     let added = matches!(committed.outcome, Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. });
+    // Unpacked, the AppImage itself goes, if it was to be moved.
+    if unpacking && added && action == AddAction::Move
+        && let Err(e) = std::fs::remove_file(&info.path)
+    {
+        problems.push(format!("Added, but couldn't remove the original {}: {e}", info.path.display()));
+    }
 
     // Keep each version's icon in its own folder, so switching versions
     // never means re-reading or replacing an icon.
