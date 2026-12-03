@@ -75,6 +75,9 @@ pub async fn unpack_versions(store: &Store, name: &str, status: impl Fn(&str)) -
         status(&format!("Unpacking {version}…"));
         let progress = |fraction: f64| status(&format!("Unpacking {version}… {:.0}%", fraction * 100.0));
         let program = core.join(crate::appimage::APP_RUN);
+        // Its SHA-1 first, while there's an AppImage to read: a zsync file
+        // tells its file by it (see `Version::sha1`).
+        let sha1 = files::checksum(&file, glib::ChecksumType::Sha1).await.ok();
         if let Err(why) = unpack_into(&file, &core, executable.then_some(program.as_path()), &progress).await {
             problems.push(format!("{version}: {why}"));
             continue;
@@ -85,8 +88,8 @@ pub async fn unpack_versions(store: &Store, name: &str, status: impl Fn(&str)) -
             let mut state = store.state.borrow_mut();
             let app = state.app_mut(name);
             // Updates find their file by its name, which `AppRun` isn't.
-            // (A feed says which file is its AppImage: see `releases::Feed`.)
-            let from_feed = app.as_ref().and_then(|app| app.source_url.as_deref()).is_some_and(releases::is_feed);
+            // (A feed or a zsync file says which file is its AppImage.)
+            let from_feed = app.as_ref().and_then(|app| app.source_url.as_deref()).is_some_and(releases::names_its_file);
             let pattern = app.as_ref().and_then(|app| app.versions.last()).filter(|newest| !newest.unpacked && !from_feed).map(releases::default_pattern);
             match app.and_then(|app| {
                 app.asset_pattern = app.asset_pattern.take().or(pattern);
@@ -95,6 +98,7 @@ pub async fn unpack_versions(store: &Store, name: &str, status: impl Fn(&str)) -
                 Some(entry) => {
                     entry.file_name = crate::appimage::APP_RUN.to_string();
                     entry.unpacked = true;
+                    entry.sha1 = entry.sha1.take().or(sha1);
                     true
                 }
                 None => false,

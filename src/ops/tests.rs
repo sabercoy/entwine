@@ -154,6 +154,7 @@ fn a_recipe_from_a_feed_is_known_by_its_sha512() {
         size: 0,
         asset_id: None,
         sha512: Some("def".into()),
+        sha1: None,
         sha256: Some("abc".into()),
     });
     let choices = AddChoices { recipe: Some(Rc::new(recipe)), ..Default::default() };
@@ -181,6 +182,7 @@ fn planning_an_addition_from_a_recipe() {
         size: 0,
         asset_id: Some(7),
         sha512: None,
+        sha1: None,
         sha256: Some("abc".into()),
     });
     let recipe = Rc::new(recipe);
@@ -594,6 +596,7 @@ fn adding_and_updating_from_archives() {
         size: 0,
         asset_id: Some(8),
         sha512: None,
+        sha1: None,
         sha256: None,
     };
     let updated = wait(install_file(&store, "Tool", &release, crate::update_log::Origin::CommandLine, &next)).unwrap();
@@ -636,6 +639,7 @@ fn an_update_from_a_feed_is_checked_by_its_sha512_and_unpacked() {
         asset_id: None,
         sha256: None,
         sha512: Some(sha512.into()),
+        sha1: None,
     };
     // Not the file the feed says: refused.
     let damaged = wait(install_file(&store, "App", &release(&"0".repeat(128)), Origin::Window, &download));
@@ -647,6 +651,97 @@ fn an_update_from_a_feed_is_checked_by_its_sha512_and_unpacked() {
     assert_eq!((version.version_name.as_str(), version.unpacked, version.sha512.as_deref()), ("2.0", true, Some(sha512.as_str())));
     assert_eq!(releases::decide(release(&sha512), state.app("App").unwrap()), Found::UpToDate("2.0".into()));
     drop(state);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_update_from_a_zsync_file_is_known_by_its_sha1_and_versioned_by_its_file() {
+    use crate::update_log::Origin;
+    let (root, _, state) = script_and_library("zsync-update");
+    let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
+    fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+        glib::MainContext::new().block_on(future)
+    }
+    // AppImages that say their version (`X-AppImage-Version`), as the
+    // update's version comes from the file.
+    // (Its app ID is its `.desktop` file's name: `app`, unless it's renamed.)
+    let renamed_appimage = |name: &str, version: Option<&str>, id: &str| {
+        let path = root.join(name);
+        let desktop = format!("[Desktop Entry]\nType=Application\nName=App\n{}", version.map(|v| format!("X-AppImage-Version={v}\n")).unwrap_or_default());
+        let entry = format!("{id}.desktop");
+        crate::appimage::write_fake(&path, b"", &[("AppRun", b"#!/bin/sh\n", 0o755), (entry.as_str(), desktop.as_bytes(), 0o644)], &[]);
+        path
+    };
+    let appimage = |name: &str, version: Option<&str>| renamed_appimage(name, version, "app");
+    let sha1 = |path: &Path| wait(files::checksum(path, glib::ChecksumType::Sha1)).unwrap();
+    let release = |sha1: &str| Release {
+        version: String::new(),
+        published: "2026-12-01T10:00:00Z".into(),
+        page: None,
+        file_name: "App-x86_64.AppImage".into(),
+        url: String::new(),
+        size: 1,
+        asset_id: None,
+        sha256: None,
+        sha512: None,
+        sha1: Some(sha1.into()),
+    };
+
+    // Added unpacked: its SHA-1 is worked out first, while it's an AppImage.
+    let first = appimage("App-1.0.AppImage", Some("1.0"));
+    let first_sha1 = sha1(&first); // (Moved in, as an update's download is.)
+    let zsync = "https://example.com/app/App-x86_64.AppImage.zsync";
+    let choices = AddChoices { name: Some("App".into()), source_url: Some(zsync.into()), unpack: Some(true), ..Default::default() };
+    let AddPlan { info, plan, items, action, .. } = plan_add(&store.state.borrow(), std::slice::from_ref(&first), choices).unwrap();
+    assert_eq!(plan.entry.asset_pattern, None, "a zsync file says which file is its AppImage");
+    wait(install(&store, &info, plan, &items, action, |_| {})).map(|_| ()).unwrap();
+    let app = || store.state.borrow().app("App").unwrap().clone();
+    assert!(releases::Source::of(&app()).is_ok(), "its zsync file can be checked");
+    assert_eq!((app().versions[0].unpacked, app().versions[0].sha1.clone()), (true, Some(first_sha1.clone())));
+    assert_eq!(releases::decide(release(&first_sha1), &app()), Found::UpToDate("1.0".into()), "the same file");
+
+    // Another file: an update, though the zsync file doesn't say its version.
+    let second = appimage("App-2.0.AppImage", Some("2.0"));
+    let second_sha1 = sha1(&second);
+    assert!(matches!(releases::decide(release(&second_sha1), &app()), Found::Newer(_)));
+    let damaged = wait(install_file(&store, "App", &release(&"0".repeat(40)), Origin::Window, &second));
+    assert!(damaged.err().unwrap().contains("damaged"), "not the file it says");
+    let updated = wait(install_file(&store, "App", &release(&second_sha1), Origin::Window, &second)).unwrap();
+    assert_eq!(updated.version, "2.0", "the file says");
+    assert_eq!(app().active().unwrap().sha1, Some(second_sha1.clone()));
+    assert_eq!(releases::decide(release(&second_sha1), &app()), Found::UpToDate("2.0".into()));
+
+    // Rolled back (pinned): its latest file is still known, not fetched again.
+    pin(&mut store.state.borrow_mut(), "App", Some("1.0")).unwrap();
+    assert_eq!(releases::decide(release(&second_sha1), &app()), Found::UpToDate("2.0".into()));
+    pin(&mut store.state.borrow_mut(), "App", None).unwrap();
+
+    // The source has an older file: not installed, and not downloaded again.
+    let older = appimage("App-0.9.AppImage", Some("0.9"));
+    let older_sha1 = sha1(&older);
+    let passed = wait(install_file(&store, "App", &release(&older_sha1), Origin::Window, &older)).unwrap();
+    assert!(matches!(passed.outcome, Outcome::AlreadyKnown) && passed.done.message.contains("older than 2.0"), "{}", passed.done.message);
+    assert_eq!(app().versions.len(), 2);
+    assert_eq!(releases::decide(release(&older_sha1), &app()), Found::UpToDate("2.0".into()));
+
+    // A file that doesn't say its version: named as an added one is.
+    let plain = appimage("App.AppImage", None);
+    let updated = wait(install_file(&store, "App", &release(&sha1(&plain)), Origin::Window, &plain)).unwrap();
+    assert!(updated.version.starts_with("unversioned-"), "{}", updated.version);
+
+    // The publisher changed its app ID: still its app, from the one file its
+    // zsync file names, and now known by the new ID.
+    let renamed = renamed_appimage("App-3.0.AppImage", Some("3.0"), "org.example.App");
+    let renamed_sha1 = sha1(&renamed);
+    let mut github = app();
+    github.source_url = Some("https://github.com/example/app".into());
+    let info = inspect::inspect(&renamed).unwrap();
+    store.state.borrow_mut().apps.push(crate::state::App { name: "Other".into(), ..github });
+    assert!(matches!(store.state.borrow().plan_update(&info, "Other", None, true).unwrap().outcome, Outcome::DifferentApp { .. }), "a pattern's pick: refused");
+    store.state.borrow_mut().apps.retain(|app| app.name != "Other");
+    let updated = wait(install_file(&store, "App", &release(&renamed_sha1), Origin::Window, &renamed)).unwrap();
+    assert_eq!(updated.version, "3.0");
+    assert_eq!(app().app_id.as_deref(), Some("org.example.App"));
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -680,6 +775,7 @@ fn updates_are_logged_and_a_failed_one_is_tried_again() {
         size: 20,
         asset_id: Some(7),
         sha512: None,
+        sha1: None,
         sha256: sha256.map(str::to_string),
     };
     let is_due = |store: &Store| {

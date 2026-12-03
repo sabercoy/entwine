@@ -197,9 +197,20 @@ pub fn same_drive(a: &Path, b: &Path) -> bool {
 pub fn can_run_programs(folder: &Path) -> io::Result<bool> {
     let test = folder.join(format!(".entwine-run-test-{}", std::process::id()));
     std::fs::write(&test, "#!/bin/sh\nexit 0\n")?;
+    // (Run again if it's "busy": a program started elsewhere at the moment
+    // it was written can briefly hold it open for writing.)
+    let run = || {
+        for _ in 0..20 {
+            match std::process::Command::new(&test).status() {
+                Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => std::thread::sleep(std::time::Duration::from_millis(10)),
+                result => return result.ok(),
+            }
+        }
+        None
+    };
     let ran = std::fs::set_permissions(&test, std::fs::Permissions::from_mode(0o755))
         .ok()
-        .and_then(|()| std::process::Command::new(&test).status().ok())
+        .and_then(|()| run())
         .is_some_and(|status| status.success());
     let _ = std::fs::remove_file(&test);
     Ok(ran)

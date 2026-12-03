@@ -85,6 +85,9 @@ pub struct Plan {
     /// ...and its launch options.
     pub launch_options: Option<String>,
     pub target: Target,
+    /// The app's ID becomes the file's (see `plan_update`), not just filled
+    /// in if it had none.
+    pub new_app_id: bool,
 }
 
 impl Plan {
@@ -251,7 +254,26 @@ impl State {
         details.overrides = None;
         details.run_in = None;
         details.launch_options = None;
-        self.plan_with(info, &details, &target)
+        // From a source that names its one file (a feed, or a zsync file),
+        // checked against the checksum it gives: the publisher's own app,
+        // even under an app ID it's changed (LibreWolf's went from
+        // `io.gitlab.librewolf-community` to `net.librewolf.LibreWolf`). It
+        // takes the new one. (A GitHub release's file is picked by a
+        // pattern, which could pick another app's: there it's refused.)
+        let renamed = self.app(name).filter(|app| {
+            app.source_url.as_deref().is_some_and(crate::releases::names_its_file)
+                && app.app_id.is_some()
+                && details.app_id.is_some()
+                && details.app_id != app.app_id
+                // (Not to another app's in the library.)
+                && !self.apps.iter().any(|other| other.app_id == details.app_id)
+        });
+        let Some(app) = renamed else { return self.plan_with(info, &details, &target) };
+        let new_id = std::mem::replace(&mut details.app_id, app.app_id.clone());
+        let mut plan = self.plan_with(info, &details, &target)?;
+        plan.entry.app_id = new_id;
+        plan.new_app_id = true;
+        Some(plan)
     }
 
     /// The details to start the Add to Library form with: what the file
@@ -334,6 +356,7 @@ impl State {
             run_in: details.run_in,
             launch_options: details.launch_options.clone(),
             target: target.clone(),
+            new_app_id: false,
         })
     }
 
@@ -342,7 +365,7 @@ impl State {
     /// the current library, since other drops may have finished since the
     /// plan was made.
     pub fn commit_plan(&mut self, plan: Plan) -> Committed {
-        let Plan { mut entry, overrides, run_in, launch_options, target, destination, .. } = plan;
+        let Plan { mut entry, overrides, run_in, launch_options, target, destination, new_app_id, .. } = plan;
         let version = entry.versions.remove(0);
         // Not added after all: retire just the installed file, where it was
         // installed. (Its folder may be another app's.)
@@ -394,7 +417,10 @@ impl State {
         }
 
         // Keep anything we already knew; only fill in gaps.
-        app.app_id = app.app_id.take().or(entry.app_id);
+        app.app_id = match new_app_id {
+            true => entry.app_id.or(app.app_id.take()),
+            false => app.app_id.take().or(entry.app_id),
+        };
         // (The newest version's: it changes with the Electron it's built on.)
         app.window_class = entry.window_class.or(app.window_class.take());
         app.source_url = app.source_url.take().or(entry.source_url);
@@ -757,7 +783,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
     // Updates from GitHub find its release's file by the pattern: the
     // AppImage's name, which its program's (`AppRun`) isn't. (A feed says
     // which file is its AppImage.)
-    let from_feed = details.source_url.as_deref().is_some_and(crate::releases::is_feed);
+    let from_feed = details.source_url.as_deref().is_some_and(crate::releases::names_its_file);
     let asset_pattern = match (&details.asset_pattern, unpacked && !from_feed) {
         (None, true) => Some(info.file_name.replacen(&details.version, "*", 1)),
         (pattern, _) => pattern.clone(),
@@ -776,6 +802,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
             added: timestamp_now(),
             sha256: details.sha256.clone(),
             sha512: None,
+            sha1: None,
             asset_id: None,
             unpacked,
             modified: None,
@@ -788,6 +815,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         overrides: details.overrides.clone().unwrap_or_default(),
         last_checked: None,
         retry_update: false,
+        older_file: None,
         // (Programs without a window, a server say, would be in the app
         // launcher for nothing: see `Inspection::windowed`.)
         desktop_entry: details.desktop_entry.unwrap_or(kind == AppType::AppImage || info.windowed),

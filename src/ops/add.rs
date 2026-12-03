@@ -267,7 +267,7 @@ pub struct Installed {
 /// says. `status` hears how it's going. `Err`: the files couldn't be
 /// copied or moved. Otherwise the outcome, which may still be that it
 /// wasn't added (the library changed while it was being copied).
-pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item], action: AddAction, status: impl Fn(&str)) -> Result<Installed, String> {
+pub async fn install(store: &Store, info: &Inspection, mut plan: Plan, items: &[Item], action: AddAction, status: impl Fn(&str)) -> Result<Installed, String> {
     let _installing = Installing::start(&store.installing);
     let name = plan.entry.name.clone();
     let version = plan.version().version_name.clone();
@@ -286,6 +286,12 @@ pub async fn install(store: &Store, info: &Inspection, plan: Plan, items: &[Item
     let location = plan.location();
     if location != store.state.borrow().defaults.library_location && !location.is_dir() {
         return Err(format!("{verb} failed: {}", state::unavailable(&location)));
+    }
+    // Its SHA-1 first, while there's an AppImage to read: a zsync file tells
+    // its file by it (see `Version::sha1`).
+    if unpacking && plan.version().sha1.is_none() {
+        status("Reading it…");
+        plan.entry.versions[0].sha1 = files::checksum(&info.path, glib::ChecksumType::Sha1).await.ok();
     }
     let mut problems = match unpacking {
         true => unpack_into(&info.path, &plan.core_folder(), program, &progress).await,

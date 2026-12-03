@@ -18,8 +18,9 @@
 //! }
 //! ```
 //!
-//! Only `sourceUrl` is needed: a GitHub repository, or an updater feed
-//! (`https://…/latest-linux.yml`, see `releases::Feed`): adding from a recipe
+//! Only `sourceUrl` is needed: a GitHub repository, an updater feed
+//! (`https://…/latest-linux.yml`, see `releases::Feed`), or a zsync file
+//! (`https://….AppImage.zsync`, see `releases::Zsync`): adding from a recipe
 //! downloads its latest release (and its `iconUrl`'s icon, see `icon_url`),
 //! then opens the Add to Library form filled in from it. Anything only true on one computer (versions, pins, folders)
 //! or that's the user's own choice (how often to update, how many versions
@@ -27,7 +28,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::releases::{is_feed, source_address};
+use crate::releases::{names_its_file, source_address};
 use crate::releases::Release;
 use crate::state::{Details, App, RunIn, check_folder_name};
 
@@ -48,8 +49,8 @@ pub struct Recipe {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
-    /// Where the app's releases are: its GitHub repository, or its updater
-    /// feed (always there in a recipe that's been read).
+    /// Where the app's releases are: its GitHub repository, its updater
+    /// feed, or its zsync file (always there in a recipe that's been read).
     #[serde(default)]
     pub source_url: String,
     /// Which release file is the app. Without one, the release's only
@@ -105,7 +106,7 @@ impl Recipe {
             return Err("It doesn't say where the app's releases are published (its “sourceUrl”)".into());
         }
         recipe.source_url = source_address(&recipe.source_url).ok_or(
-            "Its “sourceUrl” is neither a GitHub repository nor an update feed (https://…-linux.yml): only apps released on one can be added from a recipe",
+            "Its “sourceUrl” isn't a GitHub repository, an update feed (https://…-linux.yml) or a zsync file (https://….zsync): only apps released on one can be added from a recipe",
         )?;
         recipe.icon_url = recipe.icon_url.map(|url| url.trim().to_string()).filter(|url| !url.is_empty());
         if let Some(options) = &recipe.launch_options {
@@ -141,9 +142,10 @@ impl Recipe {
     pub fn of(app: &App) -> Option<Recipe> {
         let source_url = source_address(app.source_url.as_deref()?)?;
         // The pattern updates use: the app's own, else its newest file's name
-        // with the version as `*` (not for a feed, which says which file).
+        // with the version as `*` (not for a feed or a zsync file, which
+        // says which file).
         let asset_pattern = app.asset_pattern.clone().or_else(|| {
-            if is_feed(&source_url) {
+            if names_its_file(&source_url) {
                 return None;
             }
             let newest = app.versions.last()?;
@@ -186,7 +188,8 @@ impl Recipe {
     /// and versioned like its release.
     pub fn apply_to_file(&self, info: &mut crate::inspect::Inspection) {
         info.meta.name = self.name.clone().or(info.meta.name.take());
-        info.meta.version = self.release.as_ref().map(|release| release.version.clone()).or(info.meta.version.take());
+        // (A zsync file doesn't say: then the file does.)
+        info.meta.version = self.release.as_ref().map(|release| release.version.clone()).filter(|version| !version.is_empty()).or(info.meta.version.take());
     }
 
     /// What adding the file downloaded for it remembers of its release: so
@@ -196,6 +199,7 @@ impl Recipe {
             plan.entry.versions[0].sha256 = release.sha256.clone();
             plan.entry.versions[0].asset_id = release.asset_id;
             plan.entry.versions[0].sha512 = release.sha512.clone();
+            plan.entry.versions[0].sha1 = release.sha1.clone();
         }
     }
 

@@ -1,5 +1,6 @@
 //! Finding and downloading an app's newest version, from where it's
-//! published (its `sourceUrl`): its GitHub releases, or an updater feed.
+//! published (its `sourceUrl`): its GitHub releases, an updater feed, or a
+//! zsync file.
 //!
 //! - GitHub: only the latest release counts (GitHub's "latest": not a
 //!   draft or a pre-release). Its file is picked by the app's
@@ -9,10 +10,16 @@
 //!   reads, published wherever the app's releases are (see `Feed`). It
 //!   says the latest version, and its files with their SHA-512s. Its file
 //!   is picked by the app's `assetPattern`, or else it's the feed's AppImage.
+//! - A zsync file (`App.AppImage.zsync`): what an AppImage's own update
+//!   information often points to (see `Zsync`). Its header says where the
+//!   latest file is, and its SHA-1, but not its version: that's read from
+//!   the file once it's downloaded. (Only the header's read: the file is
+//!   downloaded whole, not pieced together from the installed one.)
 //!
 //! Whether that file is new is decided without downloading it: the
-//! release file's checksum (GitHub's SHA-256, or the feed's SHA-512) is
-//! compared with the installed files' (see [`decide`]), else its version.
+//! release file's checksum (GitHub's SHA-256, the feed's SHA-512, or the
+//! zsync file's SHA-1) is compared with the installed files' (see
+//! [`decide`]), else its version.
 
 use std::cmp::Ordering;
 use std::path::PathBuf;
@@ -28,7 +35,8 @@ use crate::version;
 /// The latest release's file for an app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
-    /// The release's tag, without a leading `v`.
+    /// The release's tag, without a leading `v`. Empty when its source
+    /// doesn't say (a zsync file): the file says, once it's downloaded.
     pub version: String,
     /// When it was published, e.g. `2026-11-06T00:48:33Z`.
     pub published: String,
@@ -45,6 +53,15 @@ pub struct Release {
     pub sha256: Option<String>,
     /// SHA-512 of the file, as lowercase hex: a feed's.
     pub sha512: Option<String>,
+    /// SHA-1 of the file, as lowercase hex: a zsync file's.
+    pub sha1: Option<String>,
+}
+
+impl Release {
+    /// Its version, to show; `unknown` if its source doesn't say.
+    pub fn version_or<'a>(&'a self, unknown: &'a str) -> &'a str {
+        if self.version.is_empty() { unknown } else { &self.version }
+    }
 }
 
 /// What checking found.
@@ -72,6 +89,8 @@ enum SourceKind {
     GitHub(String),
     /// An updater feed's address (see `Feed`).
     Feed(String),
+    /// A zsync file's address (see `Zsync`).
+    Zsync(String),
 }
 
 impl Source {
@@ -83,7 +102,8 @@ impl Source {
         if newest.file_name.contains('/') {
             return Err("Apps added as a folder can't be updated from releases yet");
         }
-        // (A feed says which file is its AppImage: no pattern's needed.)
+        // (A feed or a zsync file says which file is its AppImage: no
+        // pattern's needed.)
         let pattern = app.asset_pattern.clone().or_else(|| github_repo(url).map(|_| default_pattern(newest)));
         Source::of_url(url, pattern).ok_or(NOT_A_SOURCE)
     }
@@ -95,19 +115,38 @@ impl Source {
             let api_url = repo.replacen("https://github.com/", "https://api.github.com/repos/", 1) + "/releases/latest";
             return Some(Source { kind: SourceKind::GitHub(api_url), pattern });
         }
+        if is_zsync(url) {
+            return Some(Source { kind: SourceKind::Zsync(url.to_string()), pattern });
+        }
         is_feed(url).then(|| Source { kind: SourceKind::Feed(url.to_string()), pattern })
     }
 }
 
 /// Why an address isn't a source updates can be checked from.
-pub const NOT_A_SOURCE: &str = "Its source is neither a GitHub repository nor an update feed (https://…-linux.yml), so it can't be checked";
+pub const NOT_A_SOURCE: &str =
+    "Its source isn't a GitHub repository, an update feed (https://…-linux.yml) or a zsync file (https://….zsync), so it can't be checked";
 
 /// A source's address as it's kept: a GitHub repository's (any page of it
-/// means it: see `github_repo`), or an updater feed's (see `is_feed`).
-/// `None`: it's neither, so updates can't come from it.
+/// means it: see `github_repo`), an updater feed's (see `is_feed`), or a
+/// zsync file's (see `is_zsync`). `None`: it's none of these, so updates
+/// can't come from it.
 pub fn source_address(url: &str) -> Option<String> {
     let url = url.trim();
-    github_repo(url).or_else(|| is_feed(url).then(|| url.to_string()))
+    github_repo(url).or_else(|| (is_feed(url) || is_zsync(url)).then(|| url.to_string()))
+}
+
+/// Whether a source says which file is the app's, so it needs no release
+/// file pattern: an updater feed, or a zsync file.
+pub fn names_its_file(url: &str) -> bool {
+    is_feed(url) || is_zsync(url)
+}
+
+/// Whether a source is a zsync file's address (see `Zsync`): a secure web
+/// address of a `.zsync` file, like `https://example.com/App.AppImage.zsync`.
+/// (Only `https`, as for feeds: see `is_feed`.)
+pub fn is_zsync(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    path.starts_with("https://") && path.ends_with(".zsync")
 }
 
 /// Whether a source is an updater feed's address (see `Feed`): a secure
@@ -150,6 +189,7 @@ pub async fn latest(source: &Source) -> Result<Release, String> {
     match &source.kind {
         SourceKind::GitHub(api_url) => latest_on_github(api_url, source.pattern.as_deref()).await,
         SourceKind::Feed(url) => latest_in_feed(url, source.pattern.as_deref()).await,
+        SourceKind::Zsync(url) => latest_from_zsync(url).await,
     }
 }
 
@@ -189,6 +229,122 @@ async fn latest_in_feed(url: &str, pattern: Option<&str>) -> Result<Release, Str
     }
     let text = std::str::from_utf8(&body).map_err(|_| "Its update feed isn't text".to_string())?;
     Feed::parse(text)?.release(url, pattern)
+}
+
+/// How much of a zsync file is read for its header (see `Zsync`): the rest
+/// is its blocks' checksums, which aren't needed.
+const MAX_ZSYNC_HEADER: usize = 64 << 10;
+
+/// Read a zsync file's header (see `Zsync`) for the latest file: only its
+/// start is downloaded.
+async fn latest_from_zsync(url: &str) -> Result<Release, String> {
+    let message = soup::Message::new("GET", url).map_err(|e| e.to_string())?;
+    if let Some(headers) = message.request_headers() {
+        headers.append("Range", &format!("bytes=0-{}", MAX_ZSYNC_HEADER - 1));
+    }
+    let stream = session().send_future(&message, glib::Priority::DEFAULT).await.map_err(|e| e.to_string())?;
+    match message.status().into_glib() {
+        200 | 206 => {}
+        404 => return Err("Its zsync file isn't there (the server answered “404 Not Found”)".into()),
+        429 => return Err("Its zsync file's server is getting too many checks; try again later".into()),
+        code => return Err(format!("Its zsync file's server answered “{code} {}”", message.reason_phrase().unwrap_or_default())),
+    }
+    // Read until the header's end (a blank line), as far as it may go:
+    // a server that sends the whole file anyway is cut off.
+    let mut header = Vec::new();
+    while header.len() < MAX_ZSYNC_HEADER && !header.windows(2).any(|pair| pair == b"\n\n") {
+        let bytes = stream.read_bytes_future(MAX_ZSYNC_HEADER - header.len(), glib::Priority::DEFAULT).await.map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            break;
+        }
+        header.extend_from_slice(&bytes);
+    }
+    let _ = stream.close_future(glib::Priority::DEFAULT).await;
+    let end = header.windows(2).position(|pair| pair == b"\n\n").ok_or("Its zsync file has no header Entwine can read")?;
+    let text = std::str::from_utf8(&header[..end]).map_err(|_| "Its zsync file's header isn't text".to_string())?;
+    Zsync::parse(text)?.release(url)
+}
+
+/// A zsync file's header: `Key: value` lines, then a blank line, then the
+/// checksums of its file's blocks (for piecing the file together from an
+/// older one, which Entwine doesn't do).
+///
+/// ```text
+/// zsync: 0.6.2
+/// Filename: App-x86_64.AppImage
+/// MTime: Tue, 01 Dec 2026 10:00:00 +0000
+/// Blocksize: 2048
+/// Length: 104857600
+/// Hash-Lengths: 2,2,5
+/// URL: App-x86_64.AppImage
+/// SHA-1: 2fd4e1c67a2d28fced849ee1bb76e7391b93eb12
+/// ```
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Zsync {
+    file_name: Option<String>,
+    modified: Option<String>,
+    length: Option<u64>,
+    url: Option<String>,
+    sha1: Option<String>,
+}
+
+impl Zsync {
+    fn parse(header: &str) -> Result<Zsync, String> {
+        let mut zsync = Zsync::default();
+        let mut versioned = false;
+        for line in header.lines() {
+            let Some((key, value)) = line.split_once(':') else { continue };
+            let value = value.trim().to_string();
+            match key.trim() {
+                "zsync" => versioned = true,
+                "Filename" => zsync.file_name = Some(value),
+                "MTime" => zsync.modified = Some(value),
+                "Length" => zsync.length = value.parse().ok(),
+                "URL" => zsync.url = Some(value),
+                "SHA-1" => zsync.sha1 = Some(value.to_ascii_lowercase()),
+                _ => {}
+            }
+        }
+        if !versioned {
+            return Err("It isn't a zsync file".into());
+        }
+        if !zsync.sha1.as_ref().is_some_and(|sha1| sha1.len() == 40 && sha1.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err("Its zsync file doesn't give the file's SHA-1".into());
+        }
+        Ok(zsync)
+    }
+
+    /// The latest file it describes, to download from where it says
+    /// (relative to the zsync file at `url`), else from beside it, named
+    /// like it without `.zsync`.
+    fn release(self, url: &str) -> Result<Release, String> {
+        let own_name = file_name_of(url);
+        let beside = own_name.strip_suffix(".zsync").unwrap_or(&own_name).to_string();
+        let relative = self.url.clone().unwrap_or_else(|| glib::Uri::escape_string(&beside, None, false).to_string());
+        let download = glib::Uri::resolve_relative(Some(url), &relative, glib::UriFlags::NONE).map_err(|e| format!("Its zsync file gives an unusable address: {e}"))?;
+        let file_name = self.file_name.filter(|name| !name.is_empty()).unwrap_or_else(|| file_name_of(&download));
+        if !crate::state::is_plain(&file_name) {
+            return Err(format!("Its zsync file gives an unusable file name: {file_name}"));
+        }
+        let published = self
+            .modified
+            .and_then(|time| soup::date_time_new_from_http_string(&time))
+            .and_then(|time| time.to_utc().ok()?.format_iso8601().ok())
+            .map(|time| time.to_string())
+            .unwrap_or_default();
+        Ok(Release {
+            version: String::new(),
+            published,
+            page: None,
+            file_name,
+            url: download.to_string(),
+            size: self.length.unwrap_or(0),
+            asset_id: None,
+            sha256: None,
+            sha512: None,
+            sha1: self.sha1,
+        })
+    }
 }
 
 /// An updater feed, as Electron's updater (`electron-updater`) publishes
@@ -306,6 +462,7 @@ impl Feed {
             asset_id: None,
             sha256: file.sha2.map(|sha| sha.to_ascii_lowercase()),
             sha512,
+            sha1: None,
             version,
         })
     }
@@ -358,6 +515,7 @@ fn pick(release: &serde_json::Value, pattern: Option<&str>) -> Result<Release, S
         asset_id: Some(asset["id"].as_u64().ok_or("The release file has no id")?),
         sha256: asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase),
         sha512: None,
+        sha1: None,
         version,
     })
 }
@@ -381,8 +539,9 @@ fn choose<'a, T>(files: &'a [T], name: impl Fn(&T) -> String, pattern: Option<&s
 
 /// Is the release's file already installed, or older than what is? In order:
 ///
-/// 1. The same file is installed (same SHA-256, or downloaded from the same
-///    release file): up to date.
+/// 1. The same file is installed (same SHA-256, SHA-512 or SHA-1, or
+///    downloaded from the same release file): up to date. So is a file
+///    that turned out older than what's installed (see `App::older_file`).
 /// 2. The tag is a version, and an installed version is the same or newer:
 ///    up to date. (No downgrades, and no "update" to another build of the
 ///    same version, e.g. a file that was dropped in rather than downloaded.)
@@ -392,14 +551,20 @@ fn choose<'a, T>(files: &'a [T], name: impl Fn(&T) -> String, pattern: Option<&s
 /// Only compares the SHA-256s of installed files that have one worked out:
 /// the caller does that first (see [`needs_hashing`]).
 pub fn decide(release: Release, app: &App) -> Found {
-    let same_file = app.versions.iter().find(|v| match (&release.sha256, &release.sha512, release.asset_id) {
+    let same_file = app.versions.iter().find(|v| match (&release.sha256, &release.sha512, &release.sha1, release.asset_id) {
         (Some(sha256), ..) => v.sha256.as_ref() == Some(sha256),
-        (None, Some(sha512), _) => v.sha512.as_ref() == Some(sha512),
-        (None, None, Some(id)) => v.asset_id == Some(id),
-        (None, None, None) => false,
+        (None, Some(sha512), ..) => v.sha512.as_ref() == Some(sha512),
+        (None, None, Some(sha1), _) => v.sha1.as_ref() == Some(sha1),
+        (None, None, None, Some(id)) => v.asset_id == Some(id),
+        (None, None, None, None) => false,
     });
     if let Some(v) = same_file {
         return Found::UpToDate(v.version_name.clone());
+    }
+    if release.sha1.is_some() && release.sha1 == app.older_file
+        && let Some(newest) = app.versions.last()
+    {
+        return Found::UpToDate(newest.version_name.clone());
     }
     let same_or_newer = app
         .versions
@@ -412,7 +577,7 @@ pub fn decide(release: Release, app: &App) -> Found {
     }
 }
 
-/// The checksum `decide` compares (`Sha256`, else `Sha512`), if it needs
+/// The checksum `decide` compares (`Sha256`, else `Sha512`, else `Sha1`), if it needs
 /// that of any installed file that doesn't have one yet. (Not of an
 /// unpacked version: its AppImage is gone, so its version tells.)
 pub fn needs_hashing(release: &Release, app: &App) -> Option<glib::ChecksumType> {
@@ -421,6 +586,8 @@ pub fn needs_hashing(release: &Release, app: &App) -> Option<glib::ChecksumType>
         lacks(|v| v.sha256.is_none()).then_some(glib::ChecksumType::Sha256)
     } else if release.sha512.is_some() {
         lacks(|v| v.sha512.is_none()).then_some(glib::ChecksumType::Sha512)
+    } else if release.sha1.is_some() {
+        lacks(|v| v.sha1.is_none()).then_some(glib::ChecksumType::Sha1)
     } else {
         None
     }
@@ -710,6 +877,43 @@ releaseDate: '2026-12-01T02:07:49.803Z'
         assert_eq!(source_address("http://example.com/latest-linux.yml"), None);
         assert_eq!(source_title(feed), "download.todesktop.com");
         assert_eq!(source_title("https://github.com/a/b"), "a/b");
+    }
+
+    #[test]
+    fn a_zsync_files_header_says_where_its_file_is() {
+        let header = "zsync: 0.6.2\nFilename: LibreWolf.x86_64.AppImage\nMTime: Tue, 01 Dec 2026 10:00:00 +0000\nBlocksize: 2048\nLength: 104857600\nHash-Lengths: 2,2,5\nURL: LibreWolf.x86_64.AppImage\nSHA-1: 2FD4E1C67A2D28FCED849EE1BB76E7391B93EB12";
+        let url = "https://gitlab.com/api/v4/projects/24386000/packages/generic/librewolf/latest/LibreWolf.x86_64.AppImage.zsync";
+        let release = Zsync::parse(header).unwrap().release(url).unwrap();
+        assert_eq!(release.version, "", "it doesn't say: the file does");
+        assert_eq!(release.version_or("An update"), "An update");
+        assert_eq!(release.file_name, "LibreWolf.x86_64.AppImage");
+        assert_eq!(release.url, "https://gitlab.com/api/v4/projects/24386000/packages/generic/librewolf/latest/LibreWolf.x86_64.AppImage", "beside it");
+        assert_eq!((release.size, release.sha1.as_deref()), (104857600, Some("2fd4e1c67a2d28fced849ee1bb76e7391b93eb12")));
+        assert_eq!(release.published, "2026-12-01T10:00:00Z");
+
+        // Its file elsewhere, or not named: from its address, else beside it.
+        let elsewhere = Zsync::parse("zsync: 0.6.2\nURL: https://cdn.example.com/v2/App%20Two.AppImage\nSHA-1: 2fd4e1c67a2d28fced849ee1bb76e7391b93eb12").unwrap();
+        let release = elsewhere.release("https://example.com/App.AppImage.zsync").unwrap();
+        assert_eq!((release.url.as_str(), release.file_name.as_str()), ("https://cdn.example.com/v2/App%20Two.AppImage", "App Two.AppImage"));
+        let bare = Zsync::parse("zsync: 0.6.2\nSHA-1: 2fd4e1c67a2d28fced849ee1bb76e7391b93eb12").unwrap();
+        assert_eq!(bare.release("https://example.com/dl/App.AppImage.zsync?x=1").unwrap().url, "https://example.com/dl/App.AppImage");
+
+        // What can't be used says why.
+        assert!(Zsync::parse("SHA-1: 2fd4e1c67a2d28fced849ee1bb76e7391b93eb12").unwrap_err().contains("isn't a zsync file"));
+        assert!(Zsync::parse("zsync: 0.6.2\nSHA-1: nope").unwrap_err().contains("SHA-1"));
+        let escaping = Zsync::parse("zsync: 0.6.2\nFilename: ../../.bashrc\nSHA-1: 2fd4e1c67a2d28fced849ee1bb76e7391b93eb12").unwrap();
+        assert!(escaping.release("https://example.com/App.AppImage.zsync").unwrap_err().contains("unusable file name"));
+    }
+
+    #[test]
+    fn zsync_files_are_told_by_their_address() {
+        let url = "https://example.com/App-x86_64.AppImage.zsync";
+        assert!(is_zsync(url) && is_zsync("https://example.com/App.AppImage.ZSYNC?token=1"));
+        assert!(!is_zsync("http://example.com/App.AppImage.zsync"), "only over https");
+        assert!(!is_zsync("https://example.com/App.AppImage"));
+        assert_eq!(source_address(&format!(" {url}")).as_deref(), Some(url));
+        assert!(names_its_file(url) && names_its_file("https://example.com/latest-linux.yml") && !names_its_file("https://github.com/a/b"));
+        assert_eq!(source_title(url), "example.com");
     }
 
     #[test]

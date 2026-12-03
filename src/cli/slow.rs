@@ -178,7 +178,7 @@ pub(super) fn checkable(state: &State, typed: &[String]) -> Result<Vec<String>, 
         let names: Vec<String> =
             state.apps.iter().filter(|app| releases::Source::of(app).is_ok()).map(|app| app.name.clone()).collect();
         if names.is_empty() {
-            return Err("No app in the library can be checked for updates: only apps released on GitHub or through an update feed can".into());
+            return Err("No app in the library can be checked for updates: only apps released on GitHub, through an update feed or a zsync file can".into());
         }
         return Ok(names);
     }
@@ -208,7 +208,7 @@ pub(super) async fn check(store: &ops::Store, apps: &[String], out: &Out) -> gli
                 let app = state.app(&name);
                 let running = app.and_then(|app| app.active()).map(|v| format!(" ({} now)", v.version_name)).unwrap_or_default();
                 let blocked = app.and_then(|app| state.update_blocked(app)).map(|why| format!(", but can't be installed: {why}"));
-                out.out(&format!("{name}: {} is available{running}{}", release.version, blocked.unwrap_or_default()));
+                out.out(&format!("{name}: {} is available{running}{}", release.version_or("an update"), blocked.unwrap_or_default()));
             }
             Err(why) => {
                 out.err(&format!("{name}: couldn't check: {why}"));

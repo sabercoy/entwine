@@ -225,6 +225,7 @@ fn correct(state: &mut State, name: &str, version: &str, found: Found, origin: O
             entry.modified = Some(modified);
             entry.sha256 = None;
             entry.sha512 = None;
+            entry.sha1 = None;
             entry.asset_id = None;
             entry.missing = false;
             // Back in age order (see `App::add_version`).

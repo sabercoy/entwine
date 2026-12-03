@@ -1,5 +1,5 @@
-//! Updating apps from where they're published (their GitHub releases, or
-//! an updater feed: see `releases`): checking for a newer one,
+//! Updating apps from where they're published (their GitHub releases, an
+//! updater feed, or a zsync file: see `releases`): checking for a newer one,
 //! downloading and installing it, and when a scheduled update is due.
 
 use super::*;
@@ -61,7 +61,8 @@ fn up_to_date_entry(name: &str, origin: Origin, version: &str) -> Entry {
 
 fn release_entry(entry: Entry, release: &Release) -> Entry {
     Entry {
-        to: Some(release.version.clone()),
+        // (Not known yet, for a zsync file's: see `install_inspected`.)
+        to: Some(release.version.clone()).filter(|version| !version.is_empty()),
         file: Some(release.file_name.clone()),
         size: Some(release.size),
         release_url: release.page.clone(),
@@ -73,17 +74,21 @@ fn failure_entry(entry: Entry, stage: Stage, why: &str) -> Entry {
     Entry { stage: Some(stage), reason: Some(why.to_string()), ..entry }
 }
 
-/// Work out (and save) the checksum `release` has (its SHA-256, or a
-/// feed's SHA-512) of installed files that don't have one yet, if comparing
+/// Work out (and save) the checksum `release` has (its SHA-256, a feed's
+/// SHA-512, or a zsync file's SHA-1) of installed files that don't have one yet, if comparing
 /// them with it needs it (see `releases::needs_hashing`). Only ever once
 /// per file: added files don't get one until the first check.
 async fn hash_installed(store: &Store, name: &str, release: &Release) {
-    let sha256 = glib::ChecksumType::Sha256;
+    use glib::ChecksumType::{Sha256, Sha512};
     let (kind, to_hash): (glib::ChecksumType, Vec<(String, PathBuf)>) = {
         let state = store.state.borrow();
         let Some(app) = state.app(name) else { return };
         let Some(kind) = releases::needs_hashing(release, app) else { return };
-        let lacks = |v: &state::Version| if kind == sha256 { v.sha256.is_none() } else { v.sha512.is_none() };
+        let lacks = |v: &state::Version| match kind {
+            Sha256 => v.sha256.is_none(),
+            Sha512 => v.sha512.is_none(),
+            _ => v.sha1.is_none(),
+        };
         let files = app
             .versions
             .iter()
@@ -98,9 +103,10 @@ async fn hash_installed(store: &Store, name: &str, release: &Release) {
             Ok(checksum) => {
                 let mut state = store.state.borrow_mut();
                 if let Some(v) = state.app_mut(name).and_then(|app| app.versions.iter_mut().find(|v| v.version_name == version)) {
-                    match kind == sha256 {
-                        true => v.sha256 = Some(checksum),
-                        false => v.sha512 = Some(checksum),
+                    match kind {
+                        Sha256 => v.sha256 = Some(checksum),
+                        Sha512 => v.sha512 = Some(checksum),
+                        _ => v.sha1 = Some(checksum),
                     }
                 }
                 if let Some(problem) = state.save_problem() {
@@ -151,7 +157,7 @@ async fn download_and_install(store: &Store, name: &str, release: &Release, stat
     let progress = |fraction: f64| status(&format!("Downloading… {:.0}%", fraction * 100.0));
     let path = releases::download(release, progress)
         .await
-        .map_err(|why| Failure { stage: Stage::Download, why: format!("Couldn't download {}: {why}", release.version) })?;
+        .map_err(|why| Failure { stage: Stage::Download, why: format!("Couldn't download {}: {why}", release.version_or("the update")) })?;
     let result = install_download(store, name, release, &path, status).await;
     let _ = std::fs::remove_file(&path); // still there if it wasn't installed
     result
@@ -193,7 +199,8 @@ fn finish_install(store: &Store, name: &str, release: &Release, origin: Origin, 
 }
 
 /// Check a download against the checksums published with its release (a
-/// GitHub release's SHA-256, a feed's SHA-512: see `releases::Feed`).
+/// GitHub release's SHA-256, a feed's SHA-512: see `releases::Feed`, a
+/// zsync file's SHA-1: see `releases::Zsync`).
 /// Returns its SHA-256, or why it can't be used.
 pub(super) async fn check_download(release: &Release, path: &Path) -> Result<String, String> {
     let unreadable = |e: std::io::Error| format!("Couldn't read the download: {e}");
@@ -202,9 +209,10 @@ pub(super) async fn check_download(release: &Release, path: &Path) -> Result<Str
     if release.sha256.as_ref().is_some_and(|expected| *expected != sha256) {
         return Err(damaged());
     }
-    if let Some(expected) = &release.sha512 {
-        let sha512 = files::checksum(path, glib::ChecksumType::Sha512).await.map_err(unreadable)?;
-        if *expected != sha512 {
+    for (expected, kind) in [(&release.sha512, glib::ChecksumType::Sha512), (&release.sha1, glib::ChecksumType::Sha1)] {
+        if let Some(expected) = expected
+            && *expected != files::checksum(path, kind).await.map_err(unreadable)?
+        {
             return Err(damaged());
         }
     }
@@ -257,18 +265,38 @@ async fn install_inspected(
         None => inspect::inspect(path),
     };
     let mut info = inspected.map_err(|e| failed(format!("Couldn't read the download: {e}")))?;
-    // Named after the release's tag (not whatever the file says), like
-    // every version that came from a release.
-    let version = {
+    {
         let state = store.state.borrow();
-        releases::version_name(release, state.app(name).ok_or_else(|| failed("It's no longer in the library".into()))?)
-    };
-    info.meta.version = Some(version.clone());
+        let app = state.app(name).ok_or_else(|| failed("It's no longer in the library".into()))?;
+        // Named after the release's tag (not whatever the file says), like
+        // every version that came from a release. A zsync file doesn't say,
+        // so then it's what the file says (if anything).
+        let found = match release.version.is_empty() {
+            true => info.meta.version.clone(),
+            false => Some(release.version.clone()),
+        };
+        // A zsync file only says its file's different: one that's older than
+        // what's installed isn't an update, and isn't downloaded again.
+        if release.version.is_empty()
+            && let Some(found) = &found
+            && let Some(newer) = app.versions.iter().rev().find(|v| crate::version::compare(found, &v.version_name) == Some(std::cmp::Ordering::Less))
+        {
+            let newer = newer.version_name.clone();
+            drop(state);
+            update_app(store, name, |app| app.older_file = release.sha1.clone());
+            let done = Done::new(format!("The file at the source of “{name}” is version {found}, older than {newer} in the library: it isn't installed"));
+            return Ok(Updated { version: newer, outcome: Outcome::AlreadyKnown, done, replaced, trashed: Vec::new() });
+        }
+        info.meta.version = found.map(|found| releases::version_name(&Release { version: found, ..release.clone() }, app));
+    }
     let mut plan = store.state.borrow().plan_update(&info, name, Some(sha256.clone()), addition.is_none()).ok_or_else(|| failed("The downloaded file isn't a program".into()))?;
+    // (Without a version, it's named as an added file is: `unversioned-…`.)
+    let version = plan.version().version_name.clone();
     // So later checks know this file without reading it again.
     plan.entry.versions[0].sha256 = Some(sha256);
     plan.entry.versions[0].asset_id = release.asset_id;
     plan.entry.versions[0].sha512 = release.sha512.clone();
+    plan.entry.versions[0].sha1 = release.sha1.clone();
     match &plan.outcome {
         Outcome::DifferentApp { .. } | Outcome::DifferentType { .. } | Outcome::BelongsTo { .. } | Outcome::NameTaken => {
             return Err(failed("The downloaded file seems to be a different app".into()));
@@ -358,7 +386,7 @@ pub async fn update(store: &Store, name: &str, origin: Origin, status: impl Fn(&
     if let Some(why) = blocked {
         let skipped = Entry { reason: Some(why.clone()), ..Entry::new(name, origin, Kind::Skipped) };
         update_log::record(release_entry(skipped, &release));
-        return Err(format!("{} is available, but can't be installed: {why}", release.version));
+        return Err(format!("{} is available, but can't be installed: {why}", release.version_or("An update")));
     }
     let updated = install_update(store, name, &release, origin, status).await?;
     let mut done = updated.done;

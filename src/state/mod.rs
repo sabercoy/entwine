@@ -427,6 +427,11 @@ pub struct App {
     /// tries again at its next run, however recently it was checked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_update: bool,
+    /// The SHA-1 of the file at its zsync source (see `releases::Zsync`)
+    /// that turned out, once downloaded, to be older than what's installed:
+    /// it isn't downloaded again, until the source has another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_file: Option<String>,
 
     /// This app's own values for the library's `defaults`.
     #[serde(default)]
@@ -480,6 +485,12 @@ pub struct Version {
     /// one, as `sha256` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha512: Option<String>,
+    /// SHA-1 of its file, as lowercase hex: what a zsync file gives (see
+    /// `releases::Zsync`). Worked out for an app updated from one, as
+    /// `sha256` is, and for every AppImage as it's unpacked (after which
+    /// its file's gone, so it can't be).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
     /// The GitHub release file it was downloaded from, if it was. Tells the
     /// same thing for releases GitHub has no SHA-256 for.
     #[serde(default)]

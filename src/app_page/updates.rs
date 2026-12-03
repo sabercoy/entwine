@@ -47,7 +47,8 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
     let group = adw::PreferencesGroup::builder()
         .title("Updates")
         .description(format!(
-            "Where new versions are published: with a GitHub repository, or an update feed (a …-linux.yml address), \
+            "Where new versions are published: with a GitHub repository, an update feed (a …-linux.yml address) \
+             or a zsync file (a ….zsync address), \
              the latest version can be checked for and installed. The pattern picks the release's file, with * for \
              the version.{pattern}"
         ))
@@ -58,7 +59,7 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
         ctx.updates.borrow_mut().states.remove(&name);
         reload();
     }));
-    let source = super::optional_row(ctx, &name, "Source (GitHub repository or update feed)", app.source_url.as_deref(), ops::Setting::Source, true, &changed);
+    let source = super::optional_row(ctx, &name, "Source (GitHub, update feed or zsync file)", app.source_url.as_deref(), ops::Setting::Source, true, &changed);
     // Anything else can be saved, but can't be checked for releases.
     let checkable = |text: &str| text.is_empty() || crate::releases::source_address(text).is_some();
     widgets::mark(&source, checkable(app.source_url.as_deref().unwrap_or_default()));
@@ -159,9 +160,9 @@ fn draw_updates(state: &State, app: &App, update: Option<UpdateState>, auto: &ad
                 Some(why) => {
                     button.set_sensitive(false);
                     button.set_tooltip_text(Some(why));
-                    format!("{} is available, but can't be installed: {why}", release.version)
+                    format!("{} is available, but can't be installed: {why}", release.version_or("An update"))
                 }
-                None => format!("{} is available", release.version),
+                None => format!("{} is available", release.version_or("An update")),
             }
         }
         (_, Some(UpdateState::Installing(status))) => {
