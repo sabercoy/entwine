@@ -150,7 +150,7 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::RunIn(run_in) => app.run_in = run_in,
         Setting::LaunchOptions(options) => app.launch_options = options,
         // Any page of a GitHub repository means the repository.
-        Setting::Source(url) => app.source_url = url.map(|url| releases::github_repo(&url).unwrap_or(url)),
+        Setting::Source(url) => app.source_url = url.map(|url| releases::source_address(&url).unwrap_or(url)),
         Setting::Pattern(pattern) => app.asset_pattern = pattern,
         Setting::Homepage(url) => app.homepage_url = url,
         Setting::DesktopEntry(on) => app.desktop_entry = on,

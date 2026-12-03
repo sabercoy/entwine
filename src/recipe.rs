@@ -18,7 +18,8 @@
 //! }
 //! ```
 //!
-//! Only `sourceUrl`, a GitHub repository, is needed: adding from a recipe
+//! Only `sourceUrl` is needed: a GitHub repository, or an updater feed
+//! (`https://…/latest-linux.yml`, see `releases::Feed`): adding from a recipe
 //! downloads its latest release (and its `iconUrl`'s icon, see `icon_url`),
 //! then opens the Add to Library form filled in from it. Anything only true on one computer (versions, pins, folders)
 //! or that's the user's own choice (how often to update, how many versions
@@ -26,7 +27,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::releases::github_repo;
+use crate::releases::{is_feed, source_address};
 use crate::releases::Release;
 use crate::state::{Details, App, RunIn, check_folder_name};
 
@@ -47,7 +48,8 @@ pub struct Recipe {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
-    /// The app's GitHub repository (always there in a recipe that's been read).
+    /// Where the app's releases are: its GitHub repository, or its updater
+    /// feed (always there in a recipe that's been read).
     #[serde(default)]
     pub source_url: String,
     /// Which release file is the app. Without one, the release's only
@@ -102,8 +104,9 @@ impl Recipe {
         if recipe.source_url.trim().is_empty() {
             return Err("It doesn't say where the app's releases are published (its “sourceUrl”)".into());
         }
-        recipe.source_url = github_repo(recipe.source_url.trim())
-            .ok_or("Its “sourceUrl” isn't a GitHub repository: only apps released on GitHub can be added from a recipe")?;
+        recipe.source_url = source_address(&recipe.source_url).ok_or(
+            "Its “sourceUrl” is neither a GitHub repository nor an update feed (https://…-linux.yml): only apps released on one can be added from a recipe",
+        )?;
         recipe.icon_url = recipe.icon_url.map(|url| url.trim().to_string()).filter(|url| !url.is_empty());
         if let Some(options) = &recipe.launch_options {
             crate::launch::check(options).map_err(|e| format!("Its launch options can't be used: {e}"))?;
@@ -134,12 +137,15 @@ impl Recipe {
 
     /// The recipe for an app in the library, to share: what anyone adding
     /// it needs, and nothing that's only true on this computer. `None`
-    /// without a GitHub source (there'd be nothing to download).
+    /// without a source updates come from (there'd be nothing to download).
     pub fn of(app: &App) -> Option<Recipe> {
-        let source_url = github_repo(app.source_url.as_deref()?)?;
+        let source_url = source_address(app.source_url.as_deref()?)?;
         // The pattern updates use: the app's own, else its newest file's name
-        // with the version as `*`.
+        // with the version as `*` (not for a feed, which says which file).
         let asset_pattern = app.asset_pattern.clone().or_else(|| {
+            if is_feed(&source_url) {
+                return None;
+            }
             let newest = app.versions.last()?;
             let pattern = newest.file_name.replacen(&newest.version_name, "*", 1);
             (pattern.contains('*') && !pattern.contains('/')).then_some(pattern)
@@ -171,9 +177,9 @@ impl Recipe {
     }
 
     /// What to call it before anything's downloaded: its name, else its
-    /// repository's (`owner/repo`).
+    /// source's (`owner/repo`, or a feed's site).
     pub fn title(&self) -> String {
-        self.name.clone().unwrap_or_else(|| self.source_url.trim_start_matches("https://github.com/").to_string())
+        self.name.clone().unwrap_or_else(|| crate::releases::source_title(&self.source_url))
     }
 
     /// The file downloaded for it, as the recipe says: named as it says,
@@ -188,7 +194,8 @@ impl Recipe {
     pub fn stamp(&self, plan: &mut crate::state::Plan) {
         if let Some(release) = &self.release {
             plan.entry.versions[0].sha256 = release.sha256.clone();
-            plan.entry.versions[0].asset_id = Some(release.asset_id);
+            plan.entry.versions[0].asset_id = release.asset_id;
+            plan.entry.versions[0].sha512 = release.sha512.clone();
         }
     }
 
@@ -242,6 +249,11 @@ mod tests {
         assert_eq!(recipe.source_url, "https://github.com/storytold/photocraft", "any page of the repository means it");
         assert_eq!(recipe.title(), "storytold/photocraft");
         assert!(recipe.to_review().is_empty());
+
+        // Or an updater feed's address.
+        let feed = "https://download.todesktop.com/241130tqe9q3y/latest-linux.yml";
+        let recipe = Recipe::parse(&format!(r#"{{ "sourceUrl": " {feed} " }}"#)).unwrap();
+        assert_eq!((recipe.source_url.as_str(), recipe.title().as_str()), (feed, "download.todesktop.com"));
     }
 
     #[test]
@@ -251,6 +263,7 @@ mod tests {
         assert!(problem("[1, 2]").contains("JSON object"));
         assert!(problem(r#"{ "name": "PhotoCraft" }"#).contains("sourceUrl"));
         assert!(problem(r#"{ "sourceUrl": "https://gitlab.com/a/b" }"#).contains("GitHub"));
+        assert!(problem(r#"{ "sourceUrl": "http://example.com/latest-linux.yml" }"#).contains("https://"), "a feed only over https");
         assert!(problem(r#"{ "schemaVersion": 2, "sourceUrl": "https://github.com/a/b" }"#).contains("newer version"));
         assert!(problem(r#"{ "sourceUrl": "https://github.com/a/b", "launchOptions": "--name \"oops" }"#).contains("launch options"));
         assert!(problem(r#"{ "sourceUrl": "https://github.com/a/b", "runIn": "somewhere" }"#).contains("somewhere"));
@@ -302,6 +315,16 @@ mod tests {
         let mut details = Details::default();
         Recipe::of(&unpacked).unwrap().apply(&mut details);
         assert!(details.unpack, "and is when it's added");
+
+        // One updated from a feed: the feed says which file, so no pattern's
+        // made up (its version's an unpacked AppImage's folder, besides).
+        let feed = "https://download.todesktop.com/241130tqe9q3y/latest-linux.yml";
+        let mut from_feed = App { source_url: Some(feed.into()), asset_pattern: None, ..unpacked.clone() };
+        from_feed.versions[0].file_name = "1.2.3/AppRun".into();
+        let recipe = Recipe::of(&from_feed).unwrap();
+        assert_eq!((recipe.source_url.as_str(), recipe.asset_pattern.as_deref()), (feed, None));
+        assert_eq!(Recipe::parse(&recipe.to_json()).unwrap(), recipe, "and reads back the same");
+        assert!(Recipe::of(&App { source_url: Some("http://example.com/latest-linux.yml".into()), ..from_feed }).is_none(), "not over http");
 
         // A program that's in the app launcher: it says so, as one may not
         // be told to have a window.

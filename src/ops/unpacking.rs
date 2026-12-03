@@ -85,7 +85,9 @@ pub async fn unpack_versions(store: &Store, name: &str, status: impl Fn(&str)) -
             let mut state = store.state.borrow_mut();
             let app = state.app_mut(name);
             // Updates find their file by its name, which `AppRun` isn't.
-            let pattern = app.as_ref().and_then(|app| app.versions.last()).filter(|newest| !newest.unpacked).map(releases::default_pattern);
+            // (A feed says which file is its AppImage: see `releases::Feed`.)
+            let from_feed = app.as_ref().and_then(|app| app.source_url.as_deref()).is_some_and(releases::is_feed);
+            let pattern = app.as_ref().and_then(|app| app.versions.last()).filter(|newest| !newest.unpacked && !from_feed).map(releases::default_pattern);
             match app.and_then(|app| {
                 app.asset_pattern = app.asset_pattern.take().or(pattern);
                 app.versions.iter_mut().find(|v| v.version_name == version)

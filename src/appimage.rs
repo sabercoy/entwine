@@ -7,7 +7,9 @@
 //! - inside the SquashFS:
 //!   - the `.desktop` file at the root (name, version, icon name)
 //!   - AppStream metainfo in `usr/share/metainfo/` (id, name, version, URLs)
-//!   - `resources/app-update.yml`, which Electron apps use for auto-updates
+//!   - `resources/app-update.yml`, which Electron apps use for auto-updates:
+//!     where their releases are (a GitHub repository, or an updater feed)
+//!   - `resources/app.asar`'s `package.json`: an Electron app's version
 //!   - the icon (`.DirIcon`, or the one the .desktop file names)
 
 use std::collections::HashMap;
@@ -72,6 +74,9 @@ pub fn read_metadata(path: &Path) -> Result<Metadata, Error> {
     fill(&mut meta.name, appstream.name);
     fill(&mut meta.name, desktop.name);
     fill(&mut meta.version, appstream.version);
+    // (An Electron app's own, before its `.desktop` file's: that can be a
+    // build's ID, not a version.)
+    fill(&mut meta.version, tree.electron_version());
     fill(&mut meta.version, desktop.version);
     fill(&mut meta.summary, appstream.summary);
     fill(&mut meta.summary, desktop.comment);
@@ -198,16 +203,59 @@ fn apply_update_info(meta: &mut Metadata, info: &str) {
     }
 }
 
-/// Electron's `app-update.yml` is flat `key: value` lines, e.g.
-/// `provider: github`, `owner: someone`, `repo: something`.
+/// Electron's `app-update.yml` is flat `key: value` lines, saying where
+/// its updater looks: `provider: github`, with `owner` and `repo`; or for
+/// an updater feed (see `releases::Feed`) on a server of the app's own,
+/// `provider: generic` and its `url`, or on Amazon S3 or DigitalOcean
+/// Spaces, where the feed's address is made from their `bucket` (or
+/// `name`), `region` and `path`.
 fn apply_electron_update(meta: &mut Metadata, yaml: &str) {
+    fill(&mut meta.source_url, electron_source(yaml));
+}
+
+/// Where `app-update.yml` (see `apply_electron_update`) says an app's
+/// updates are: its GitHub repository, or its feed's address.
+fn electron_source(yaml: &str) -> Option<String> {
     let values: HashMap<&str, &str> = yaml
         .lines()
         .filter_map(|line| line.split_once(':'))
         .map(|(k, v)| (k.trim(), v.trim().trim_matches(['"', '\''])))
         .collect();
-    if let (Some(&"github"), Some(owner), Some(repo)) = (values.get("provider"), values.get("owner"), values.get("repo")) {
-        fill(&mut meta.source_url, Some(format!("https://github.com/{owner}/{repo}")));
+    let get = |key: &str| values.get(key).copied().filter(|value| !value.is_empty());
+    let folder = match get("provider")? {
+        "github" => return Some(format!("https://github.com/{}/{}", get("owner")?, get("repo")?)),
+        "generic" => get("url")?.to_string(),
+        "s3" => {
+            let bucket = get("bucket")?;
+            let host = match (get("endpoint"), get("region")) {
+                (Some(endpoint), _) => format!("{}/{bucket}", endpoint.trim_end_matches('/')),
+                (None, Some(region)) => format!("https://{bucket}.s3.{region}.amazonaws.com"),
+                (None, None) => format!("https://{bucket}.s3.amazonaws.com"),
+            };
+            with_path(host, get("path"))
+        }
+        "spaces" => with_path(format!("https://{}.{}.digitaloceanspaces.com", get("name")?, get("region")?), get("path")),
+        // Others (Keygen, private GitHub, an app's own) need signing in, or
+        // aren't known.
+        _ => return None,
+    };
+    // Its channel's feed, for this computer's processor (as the updater
+    // names it: `latest-linux.yml`, `beta-linux-arm64.yml`).
+    let channel = get("channel").unwrap_or("latest");
+    let processor = match std::env::consts::ARCH {
+        "aarch64" => "-arm64",
+        "arm" => "-armv7l",
+        _ => "",
+    };
+    // (Not one over plain http: see `releases::is_feed`.)
+    Some(format!("{}/{channel}-linux{processor}.yml", folder.trim_end_matches('/'))).filter(|url| crate::releases::is_feed(url))
+}
+
+/// A folder's address with `path` (a folder in it) after it, if there's one.
+fn with_path(host: String, path: Option<&str>) -> String {
+    match path.map(|path| path.trim_matches('/')).filter(|path| !path.is_empty()) {
+        Some(path) => format!("{host}/{path}"),
+        None => host,
     }
 }
 
@@ -251,6 +299,36 @@ impl<'a, 'b> Tree<'a, 'b> {
     /// First path (alphabetically, so results are repeatable) matching `test`.
     fn find(&self, test: impl Fn(&Path) -> bool) -> Option<&'a Path> {
         self.nodes.keys().copied().filter(|p| test(p)).min()
+    }
+
+    /// An Electron app's version: its `package.json`'s, in
+    /// `resources/app.asar`. An asar archive is an index (JSON), then the
+    /// files: only as much as `package.json` is read, if that's near the
+    /// start (it's read through, not jumped to: the AppImage is compressed).
+    fn electron_version(&self) -> Option<String> {
+        /// How far into the archive `package.json` may be.
+        const MAX_READ: u64 = 16 << 20;
+        let InnerNode::File(file) = &self.nodes.get(Path::new("/resources/app.asar"))?.inner else { return None };
+        let mut reader = self.fs.file(file).reader().take(MAX_READ);
+        // Its header: 4 bytes, the size of what follows it up to the
+        // files, 4 more, and the index's length.
+        let mut header = [0u8; 16];
+        reader.read_exact(&mut header).ok()?;
+        let word = |at: usize| u64::from(u32::from_le_bytes(header[at..at + 4].try_into().unwrap_or_default()));
+        let (files_at, index_length) = (8 + word(4), word(12));
+        let mut index = vec![0; usize::try_from(index_length).ok()?];
+        reader.read_exact(&mut index).ok()?;
+        let index: serde_json::Value = serde_json::from_slice(&index).ok()?;
+        let entry = &index["files"]["package.json"];
+        // (One left beside the archive, unpacked: rare, and not looked for.)
+        let offset: u64 = entry["offset"].as_str()?.parse().ok()?;
+        let size = entry["size"].as_u64().filter(|size| *size <= MAX_TEXT)?;
+        let skip = (files_at + offset).checked_sub(16 + index_length)?;
+        std::io::copy(&mut (&mut reader).take(skip), &mut std::io::sink()).ok()?;
+        let mut package = vec![0; usize::try_from(size).ok()?];
+        reader.read_exact(&mut package).ok()?;
+        let package: serde_json::Value = serde_json::from_slice(&package).ok()?;
+        package["version"].as_str().map(str::to_string)
     }
 
     fn find_text(&self, test: impl Fn(&Path) -> bool) -> Option<String> {
@@ -519,6 +597,27 @@ mod tests {
         assert_eq!(needs_missing_fuse(&old), !fuse2_here());
         assert!(!loads_libfuse2(Path::new("/nonexistent")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn electrons_update_settings_say_where_its_feed_is() {
+        let feed = |file: &str| match std::env::consts::ARCH {
+            "aarch64" => file.replace("-linux.yml", "-linux-arm64.yml"),
+            _ => file.to_string(),
+        };
+        let source = |yaml: &str| electron_source(yaml);
+        assert_eq!(
+            source("channel: latest\nprovider: generic\nurl: https://download.todesktop.com/241130tqe9q3y\nupdaterCacheDirName: comfyui-desktop-2-updater\n"),
+            Some(feed("https://download.todesktop.com/241130tqe9q3y/latest-linux.yml"))
+        );
+        assert_eq!(source("provider: generic\nurl: 'https://example.com/app/'\nchannel: beta\n"), Some(feed("https://example.com/app/beta-linux.yml")));
+        assert_eq!(source("provider: github\nowner: someone\nrepo: app\n").as_deref(), Some("https://github.com/someone/app"));
+        assert_eq!(source("provider: s3\nbucket: my-app\nregion: eu-west-1\npath: /releases\n"), Some(feed("https://my-app.s3.eu-west-1.amazonaws.com/releases/latest-linux.yml")));
+        assert_eq!(source("provider: s3\nbucket: my-app\n"), Some(feed("https://my-app.s3.amazonaws.com/latest-linux.yml")));
+        assert_eq!(source("provider: spaces\nname: my-app\nregion: nyc3\n"), Some(feed("https://my-app.nyc3.digitaloceanspaces.com/latest-linux.yml")));
+        assert_eq!(source("provider: keygen\naccount: x\n"), None, "needs signing in");
+        assert_eq!(source("provider: generic\n"), None, "nowhere");
+        assert_eq!(source("provider: generic\nurl: http://example.com/app\n"), None, "not over plain http");
     }
 
     #[test]

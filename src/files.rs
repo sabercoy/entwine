@@ -306,13 +306,19 @@ async fn copy_with_progress(source: &Path, destination: &Path, progress: impl Fn
     Ok(())
 }
 
-/// A file's SHA-256, as lowercase hex. Reads the whole file, on a worker
-/// thread so the window keeps responding (a big AppImage takes seconds).
+/// A file's SHA-256, as lowercase hex (see `checksum`).
 pub async fn sha256(path: &Path) -> io::Result<String> {
+    checksum(path, glib::ChecksumType::Sha256).await
+}
+
+/// A file's checksum of this kind, as lowercase hex. Reads the whole file,
+/// on a worker thread so the window keeps responding (a big AppImage takes
+/// seconds).
+pub async fn checksum(path: &Path, kind: glib::ChecksumType) -> io::Result<String> {
     let path = path.to_path_buf();
     let hashing = gio::spawn_blocking(move || {
         let mut file = std::fs::File::open(&path)?;
-        let mut checksum = glib::Checksum::new(glib::ChecksumType::Sha256).expect("GLib always has SHA-256");
+        let mut checksum = glib::Checksum::new(kind).ok_or_else(|| io::Error::other("GLib can't work that checksum out"))?;
         let mut buffer = vec![0; 1 << 20];
         loop {
             let read = file.read(&mut buffer)?;

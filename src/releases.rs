@@ -1,12 +1,18 @@
-//! Finding and downloading an app's newest version, from its GitHub releases.
+//! Finding and downloading an app's newest version, from where it's
+//! published (its `sourceUrl`): its GitHub releases, or an updater feed.
 //!
-//! Only the latest release counts (GitHub's "latest": not a draft or a
-//! pre-release). Its file is picked by the app's `assetPattern`, or else by
-//! the name of the newest installed file with its version swapped for `*`.
+//! - GitHub: only the latest release counts (GitHub's "latest": not a
+//!   draft or a pre-release). Its file is picked by the app's
+//!   `assetPattern`, or else by the name of the newest installed file with
+//!   its version swapped for `*`.
+//! - An updater feed: the `latest-linux.yml` (say) that Electron's updater
+//!   reads, published wherever the app's releases are (see `Feed`). It
+//!   says the latest version, and its files with their SHA-512s. Its file
+//!   is picked by the app's `assetPattern`, or else it's the feed's AppImage.
 //!
-//! Whether that file is new is decided without downloading it: GitHub
-//! gives each release file's SHA-256, which is compared with the installed
-//! files' (see [`decide`]).
+//! Whether that file is new is decided without downloading it: the
+//! release file's checksum (GitHub's SHA-256, or the feed's SHA-512) is
+//! compared with the installed files' (see [`decide`]), else its version.
 
 use std::cmp::Ordering;
 use std::path::PathBuf;
@@ -31,11 +37,14 @@ pub struct Release {
     pub file_name: String,
     pub url: String,
     pub size: u64,
-    /// GitHub's id for the file: a new upload gets a new one, even under the same tag.
-    pub asset_id: u64,
-    /// SHA-256 of the file, as lowercase hex. Only for files uploaded since
-    /// GitHub started recording it (2025).
+    /// GitHub's id for the file: a new upload gets a new one, even under
+    /// the same tag. (A feed's files have none.)
+    pub asset_id: Option<u64>,
+    /// SHA-256 of the file, as lowercase hex: GitHub's (only for files
+    /// uploaded since it started recording it, in 2025), or an older feed's.
     pub sha256: Option<String>,
+    /// SHA-512 of the file, as lowercase hex: a feed's.
+    pub sha512: Option<String>,
 }
 
 /// What checking found.
@@ -51,31 +60,72 @@ pub enum Found {
 /// check doesn't hold on to it while waiting for the network.
 #[derive(Debug, Clone)]
 pub struct Source {
-    api_url: String,
+    kind: SourceKind,
     /// Which release file is the app's, e.g. `photocraft-*-x86_64.AppImage`.
-    /// `None` (only from a recipe): the release's AppImage (see `pick`).
+    /// `None`: the release's AppImage (see `choose`).
     pattern: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum SourceKind {
+    /// GitHub's API address for the repository's latest release.
+    GitHub(String),
+    /// An updater feed's address (see `Feed`).
+    Feed(String),
 }
 
 impl Source {
     /// `Err`: why this app's releases can't be checked.
     pub fn of(app: &App) -> Result<Source, &'static str> {
         let url = app.source_url.as_deref().ok_or("It doesn't say where its releases are published")?;
-        let repo = crate::releases::github_repo(url).ok_or("Only apps released on GitHub can be checked")?;
         let newest = app.versions.last().ok_or("It has no versions")?;
         // A release is one file; this app's versions are folders of them.
         if newest.file_name.contains('/') {
             return Err("Apps added as a folder can't be updated from releases yet");
         }
-        let pattern = app.asset_pattern.clone().unwrap_or_else(|| default_pattern(newest));
-        Ok(Source::of_repo(&repo, Some(pattern)))
+        // (A feed says which file is its AppImage: no pattern's needed.)
+        let pattern = app.asset_pattern.clone().or_else(|| github_repo(url).map(|_| default_pattern(newest)));
+        Source::of_url(url, pattern).ok_or(NOT_A_SOURCE)
     }
 
-    /// For a GitHub repository (`https://github.com/owner/repo`), and the
-    /// pattern its app's file has, if it's known.
-    pub fn of_repo(repo: &str, pattern: Option<String>) -> Source {
-        Source { api_url: repo.replacen("https://github.com/", "https://api.github.com/repos/", 1) + "/releases/latest", pattern }
+    /// For a source's address (see `source_address`), and the pattern its
+    /// app's file has, if it's known. `None`: it isn't one.
+    pub fn of_url(url: &str, pattern: Option<String>) -> Option<Source> {
+        if let Some(repo) = github_repo(url) {
+            let api_url = repo.replacen("https://github.com/", "https://api.github.com/repos/", 1) + "/releases/latest";
+            return Some(Source { kind: SourceKind::GitHub(api_url), pattern });
+        }
+        is_feed(url).then(|| Source { kind: SourceKind::Feed(url.to_string()), pattern })
     }
+}
+
+/// Why an address isn't a source updates can be checked from.
+pub const NOT_A_SOURCE: &str = "Its source is neither a GitHub repository nor an update feed (https://…-linux.yml), so it can't be checked";
+
+/// A source's address as it's kept: a GitHub repository's (any page of it
+/// means it: see `github_repo`), or an updater feed's (see `is_feed`).
+/// `None`: it's neither, so updates can't come from it.
+pub fn source_address(url: &str) -> Option<String> {
+    let url = url.trim();
+    github_repo(url).or_else(|| is_feed(url).then(|| url.to_string()))
+}
+
+/// Whether a source is an updater feed's address (see `Feed`): a secure
+/// web address of a `.yml` file, like `https://example.com/app/latest-linux.yml`.
+/// (Only `https`: over plain `http`, the file and the checksum the feed
+/// gives for it could both be changed on the way.)
+pub fn is_feed(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    path.starts_with("https://") && (path.ends_with(".yml") || path.ends_with(".yaml"))
+}
+
+/// What to call a source in a few words: a GitHub repository's
+/// `owner/repo`, a feed's site (`download.example.com`).
+pub fn source_title(url: &str) -> String {
+    if let Some(repo) = github_repo(url) {
+        return repo.trim_start_matches("https://github.com/").to_string();
+    }
+    glib::Uri::parse(url, glib::UriFlags::NONE).ok().and_then(|uri| uri.host()).map(String::from).unwrap_or_else(|| url.to_string())
 }
 
 /// The release file pattern for an app that has none of its own: its
@@ -94,10 +144,17 @@ pub fn github_repo(url: &str) -> Option<String> {
     Some(format!("https://github.com/{owner}/{repo}"))
 }
 
-/// Ask GitHub for the latest release's file. Downloads only the release's
-/// description, not the file.
+/// Ask where the app's published for its latest release's file. Downloads
+/// only the release's description (or the feed), not the file.
 pub async fn latest(source: &Source) -> Result<Release, String> {
-    let message = soup::Message::new("GET", &source.api_url).map_err(|e| e.to_string())?;
+    match &source.kind {
+        SourceKind::GitHub(api_url) => latest_on_github(api_url, source.pattern.as_deref()).await,
+        SourceKind::Feed(url) => latest_in_feed(url, source.pattern.as_deref()).await,
+    }
+}
+
+async fn latest_on_github(api_url: &str, pattern: Option<&str>) -> Result<Release, String> {
+    let message = soup::Message::new("GET", api_url).map_err(|e| e.to_string())?;
     if let Some(headers) = message.request_headers() {
         headers.append("Accept", "application/vnd.github+json");
     }
@@ -110,7 +167,171 @@ pub async fn latest(source: &Source) -> Result<Release, String> {
         code => return Err(format!("GitHub answered “{code} {}”", message.reason_phrase().unwrap_or_default())),
     }
     let release: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("GitHub's answer couldn't be read: {e}"))?;
-    pick(&release, source.pattern.as_deref())
+    pick(&release, pattern)
+}
+
+/// The most a feed is read: feeds are small, and anything bigger is
+/// something else.
+const MAX_FEED: usize = 1 << 20;
+
+/// Read an updater feed (see `Feed`) for its latest file.
+async fn latest_in_feed(url: &str, pattern: Option<&str>) -> Result<Release, String> {
+    let message = soup::Message::new("GET", url).map_err(|e| e.to_string())?;
+    let body = session().send_and_read_future(&message, glib::Priority::DEFAULT).await.map_err(|e| e.to_string())?;
+    match message.status().into_glib() {
+        200 => {}
+        404 => return Err("Its update feed isn't there (the server answered “404 Not Found”)".into()),
+        429 => return Err("Its update feed's server is getting too many checks; try again later".into()),
+        code => return Err(format!("Its update feed's server answered “{code} {}”", message.reason_phrase().unwrap_or_default())),
+    }
+    if body.len() > MAX_FEED {
+        return Err("Its update feed is too big to be one".into());
+    }
+    let text = std::str::from_utf8(&body).map_err(|_| "Its update feed isn't text".to_string())?;
+    Feed::parse(text)?.release(url, pattern)
+}
+
+/// An updater feed, as Electron's updater (`electron-updater`) publishes
+/// and reads it, wherever an app's releases are (`latest-linux.yml`, say):
+///
+/// ```yaml
+/// version: 1.2.3
+/// files:
+///   - url: App-1.2.3-x86_64.AppImage
+///     sha512: g47Xcse1…==
+///     size: 250703060
+/// releaseDate: '2026-12-01T02:07:49.803Z'
+/// ```
+///
+/// (Older ones give `sha2:`, a SHA-256, and some just `path:` and
+/// `sha512:` for their one file.) Read for those fields alone: it's YAML,
+/// but only ever this shape of it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Feed {
+    version: Option<String>,
+    release_date: Option<String>,
+    files: Vec<FeedFile>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct FeedFile {
+    url: String,
+    /// As the feed gives it: base64.
+    sha512: Option<String>,
+    /// As the feed gives it: hex.
+    sha2: Option<String>,
+    size: Option<u64>,
+}
+
+impl Feed {
+    fn parse(text: &str) -> Result<Feed, String> {
+        let mut feed = Feed::default();
+        // Its one file, the old way (`path:` and `sha512:` at the top).
+        let mut only = FeedFile::default();
+        let mut in_files = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let top = trimmed.len() == line.len();
+            let (item, entry) = match trimmed.strip_prefix("- ") {
+                Some(rest) => (true, rest),
+                None => (false, trimmed),
+            };
+            let Some((key, value)) = entry.split_once(':') else { continue };
+            let value = unquote(value);
+            if top {
+                in_files = key == "files";
+                match key {
+                    "version" => feed.version = Some(value),
+                    "releaseDate" => feed.release_date = Some(value),
+                    "path" => only.url = value,
+                    "sha512" => only.sha512 = Some(value),
+                    "sha2" => only.sha2 = Some(value),
+                    _ => {}
+                }
+                continue;
+            }
+            if !in_files {
+                continue;
+            }
+            if item {
+                feed.files.push(FeedFile::default());
+            }
+            let Some(file) = feed.files.last_mut() else { continue };
+            match key.trim() {
+                "url" => file.url = value,
+                "sha512" => file.sha512 = Some(value),
+                "sha2" => file.sha2 = Some(value),
+                "size" => file.size = value.parse().ok(),
+                _ => {}
+            }
+        }
+        if feed.files.is_empty() && !only.url.is_empty() {
+            feed.files.push(only);
+        }
+        feed.files.retain(|file| !file.url.is_empty());
+        if feed.version.is_none() {
+            return Err("Its update feed doesn't say what the latest version is".into());
+        }
+        Ok(feed)
+    }
+
+    /// The release it describes: its file picked by `pattern`, or else its
+    /// AppImage (see `choose`), to download from where the feed (`url`) is.
+    fn release(self, url: &str, pattern: Option<&str>) -> Result<Release, String> {
+        let version = crate::inspect::normalize_version(self.version.as_deref().unwrap_or_default());
+        let name = |file: &FeedFile| file_name_of(&file.url);
+        let file = choose(&self.files, name, pattern, &version)?.clone();
+        let file_name = name(&file);
+        if !crate::state::is_plain(&file_name) {
+            return Err(format!("Version {version}'s file has an unusable name: {file_name}"));
+        }
+        let download = glib::Uri::resolve_relative(Some(url), &file.url, glib::UriFlags::NONE)
+            .map_err(|e| format!("Version {version}'s file has an unusable address: {e}"))?;
+        let sha512 = match &file.sha512 {
+            Some(base64) => Some(hex(&glib::base64_decode(base64)).to_string()).filter(|hex| hex.len() == 128),
+            None => None,
+        };
+        if file.sha512.is_some() && sha512.is_none() {
+            return Err(format!("Version {version}'s SHA-512 in the feed can't be read"));
+        }
+        Ok(Release {
+            published: self.release_date.unwrap_or_default(),
+            page: None,
+            file_name,
+            url: download.to_string(),
+            size: file.size.unwrap_or(0),
+            asset_id: None,
+            sha256: file.sha2.map(|sha| sha.to_ascii_lowercase()),
+            sha512,
+            version,
+        })
+    }
+}
+
+/// A YAML value as written: without its quotes, if it has them.
+fn unquote(value: &str) -> String {
+    let value = value.trim();
+    for quote in ['"', '\''] {
+        if let Some(inner) = value.strip_prefix(quote).and_then(|v| v.strip_suffix(quote)) {
+            return inner.to_string();
+        }
+    }
+    value.to_string()
+}
+
+/// A file's name, from its address (relative or not), without any query.
+fn file_name_of(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let name = path.rsplit('/').next().unwrap_or_default();
+    glib::Uri::unescape_string(name, None::<&str>).map_or_else(|| name.to_string(), |name| name.to_string())
+}
+
+/// Bytes as lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The part of `latest` that reads GitHub's answer.
@@ -122,23 +343,8 @@ fn pick(release: &serde_json::Value, pattern: Option<&str>) -> Result<Release, S
     let tag = release["tag_name"].as_str().ok_or("The latest release has no tag")?;
     let version = crate::inspect::normalize_version(tag);
     let assets = release["assets"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let name = |asset: &serde_json::Value| asset["name"].as_str().unwrap_or_default().to_lowercase();
-    let asset = match pattern {
-        Some(pattern) => assets
-            .iter()
-            .find(|asset| matches(pattern, &name(asset)))
-            .ok_or_else(|| format!("Release {version} has no file named like {pattern}"))?,
-        None => {
-            let appimages: Vec<&serde_json::Value> = assets.iter().filter(|asset| name(asset).ends_with(".appimage")).collect();
-            let for_here: Vec<&serde_json::Value> =
-                appimages.iter().copied().filter(|asset| this_processor().iter().any(|arch| name(asset).contains(arch))).collect();
-            match (&appimages[..], &for_here[..]) {
-                ([one], _) | (_, [one]) => *one,
-                ([], _) => return Err(format!("Release {version} has no AppImage, so the recipe has to say which file is the app (its “assetPattern”)")),
-                _ => return Err(format!("Release {version} has several AppImages, so the recipe has to say which (its “assetPattern”)")),
-            }
-        }
-    };
+    let name = |asset: &serde_json::Value| asset["name"].as_str().unwrap_or_default().to_string();
+    let asset = choose(assets, name, pattern, &version)?;
     let file_name = asset["name"].as_str().unwrap_or_default().to_string();
     if !crate::state::is_plain(&file_name) {
         return Err(format!("Release {version}'s file has an unusable name: {file_name}"));
@@ -149,10 +355,28 @@ fn pick(release: &serde_json::Value, pattern: Option<&str>) -> Result<Release, S
         file_name,
         url: asset["browser_download_url"].as_str().ok_or("The release file has no download link")?.to_string(),
         size: asset["size"].as_u64().unwrap_or(0),
-        asset_id: asset["id"].as_u64().ok_or("The release file has no id")?,
+        asset_id: Some(asset["id"].as_u64().ok_or("The release file has no id")?),
         sha256: asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase),
+        sha512: None,
         version,
     })
+}
+
+/// Which of a release's `files` is the app's: the one named like
+/// `pattern`. Without one, its AppImage: the only one, or of several, the
+/// only one for this computer's processor (named `x86_64`, `amd64`...).
+fn choose<'a, T>(files: &'a [T], name: impl Fn(&T) -> String, pattern: Option<&str>, version: &str) -> Result<&'a T, String> {
+    if let Some(pattern) = pattern {
+        return files.iter().find(|file| matches(pattern, &name(file))).ok_or_else(|| format!("Version {version} has no file named like {pattern}"));
+    }
+    let lower = |file: &T| name(file).to_lowercase();
+    let appimages: Vec<&T> = files.iter().filter(|file| lower(file).ends_with(".appimage")).collect();
+    let for_here: Vec<&T> = appimages.iter().copied().filter(|file| this_processor().iter().any(|arch| lower(file).contains(arch))).collect();
+    match (&appimages[..], &for_here[..]) {
+        ([one], _) | (_, [one]) => Ok(*one),
+        ([], _) => Err(format!("Version {version} has no AppImage, so its release file pattern has to say which file is the app")),
+        _ => Err(format!("Version {version} has several AppImages, so its release file pattern has to say which")),
+    }
 }
 
 /// Is the release's file already installed, or older than what is? In order:
@@ -168,9 +392,11 @@ fn pick(release: &serde_json::Value, pattern: Option<&str>) -> Result<Release, S
 /// Only compares the SHA-256s of installed files that have one worked out:
 /// the caller does that first (see [`needs_hashing`]).
 pub fn decide(release: Release, app: &App) -> Found {
-    let same_file = app.versions.iter().find(|v| match &release.sha256 {
-        Some(sha256) => v.sha256.as_ref() == Some(sha256),
-        None => v.asset_id == Some(release.asset_id),
+    let same_file = app.versions.iter().find(|v| match (&release.sha256, &release.sha512, release.asset_id) {
+        (Some(sha256), ..) => v.sha256.as_ref() == Some(sha256),
+        (None, Some(sha512), _) => v.sha512.as_ref() == Some(sha512),
+        (None, None, Some(id)) => v.asset_id == Some(id),
+        (None, None, None) => false,
     });
     if let Some(v) = same_file {
         return Found::UpToDate(v.version_name.clone());
@@ -186,10 +412,18 @@ pub fn decide(release: Release, app: &App) -> Found {
     }
 }
 
-/// Whether `decide` needs the SHA-256 of any installed file that doesn't
-/// have one yet. (Not when GitHub has none for the release's file.)
-pub fn needs_hashing(release: &Release, app: &App) -> bool {
-    release.sha256.is_some() && app.versions.iter().any(|v| v.sha256.is_none() && !v.missing)
+/// The checksum `decide` compares (`Sha256`, else `Sha512`), if it needs
+/// that of any installed file that doesn't have one yet. (Not of an
+/// unpacked version: its AppImage is gone, so its version tells.)
+pub fn needs_hashing(release: &Release, app: &App) -> Option<glib::ChecksumType> {
+    let lacks = |missing: fn(&crate::state::Version) -> bool| app.versions.iter().any(|v| missing(v) && !v.missing && !v.unpacked);
+    if release.sha256.is_some() {
+        lacks(|v| v.sha256.is_none()).then_some(glib::ChecksumType::Sha256)
+    } else if release.sha512.is_some() {
+        lacks(|v| v.sha512.is_none()).then_some(glib::ChecksumType::Sha512)
+    } else {
+        None
+    }
 }
 
 /// The version name to install a release under: its tag, unless the app
@@ -203,7 +437,7 @@ pub fn version_name(release: &Release, app: &App) -> String {
     let digits: String = release.published.chars().filter(char::is_ascii_digit).collect();
     match (digits.get(0..8), digits.get(8..14)) {
         (Some(date), Some(time)) => format!("{}-{}-{}-{}-{time}", release.version, &date[0..4], &date[4..6], &date[6..8]),
-        _ => format!("{}-{}", release.version, release.asset_id),
+        _ => format!("{}-{}", release.version, release.asset_id.unwrap_or_default()),
     }
 }
 
@@ -353,7 +587,7 @@ mod tests {
     #[test]
     fn reads_the_release() {
         let r = release("v3.0", Some("ABC"), 7);
-        assert_eq!((r.version.as_str(), r.file_name.as_str(), r.asset_id), ("3.0", "App-x86_64.AppImage", 7));
+        assert_eq!((r.version.as_str(), r.file_name.as_str(), r.asset_id), ("3.0", "App-x86_64.AppImage", Some(7)));
         assert_eq!(r.sha256.as_deref(), Some("abc"));
         assert_eq!(release("v3.0", None, 7).sha256, None);
         let json = serde_json::json!({ "tag_name": "v4.0", "assets": [] });
@@ -409,11 +643,97 @@ mod tests {
         assert!(matches!(decide(release("2.1", Some("ccc"), 5), &app), Found::Newer(_)));
     }
 
+    /// ComfyUI's, as published.
+    const COMFYUI_FEED: &str = "version: 1.2.3
+files:
+  - url: comfyui-desktop-2-1.2.3-build-261201obhz5ydeo-x86_64.AppImage
+    sha512: g47Xcse1KsZdu7Xg47Iwp/bskxuoS3fQkkoVPsJb+ju+qHYDBqZjg5SMOzeNpNxJ+v7JEJy02do0WClrti2/8Q==
+    size: 250703060
+    blockMapSize: 253160
+  - url: comfyui-desktop-2-1.2.3-build-261201obhz5ydeo-amd64.deb
+    sha512: N1W99+CibD+hY+nVD5ve2zKoRCjqto1b8uZ/p3ao3Fmqq3mboiC9vysVTEyhx3hk5vKmU5gOZMyeLLug996meQ==
+    size: 164029774
+path: comfyui-desktop-2-1.2.3-build-261201obhz5ydeo-x86_64.AppImage
+sha512: g47Xcse1KsZdu7Xg47Iwp/bskxuoS3fQkkoVPsJb+ju+qHYDBqZjg5SMOzeNpNxJ+v7JEJy02do0WClrti2/8Q==
+releaseDate: '2026-12-01T02:07:49.803Z'
+";
+    const COMFYUI_SHA512: &str = "838ed772c7b52ac65dbbb5e0e3b230a7f6ec931ba84b77d0924a153ec25bfa3bbea8760306a66383948c3b378da4dc49fafec9109cb4d9da3458296bb62dbff1";
+
+    #[test]
+    fn a_feed_says_its_latest_file() {
+        let url = "https://download.todesktop.com/241130tqe9q3y/latest-linux.yml";
+        let release = Feed::parse(COMFYUI_FEED).unwrap().release(url, None).unwrap();
+        assert_eq!(release.version, "1.2.3");
+        assert_eq!(release.file_name, "comfyui-desktop-2-1.2.3-build-261201obhz5ydeo-x86_64.AppImage", "its AppImage, not its .deb");
+        assert_eq!(release.url, "https://download.todesktop.com/241130tqe9q3y/comfyui-desktop-2-1.2.3-build-261201obhz5ydeo-x86_64.AppImage");
+        assert_eq!((release.size, release.sha512.as_deref(), release.sha256, release.asset_id), (250703060, Some(COMFYUI_SHA512), None, None));
+        assert_eq!(release.published, "2026-12-01T02:07:49.803Z", "without its quotes");
+        // A pattern picks another of its files.
+        let deb = Feed::parse(COMFYUI_FEED).unwrap().release(url, Some("*.deb")).unwrap();
+        assert_eq!(deb.size, 164029774);
+        assert!(Feed::parse(COMFYUI_FEED).unwrap().release(url, Some("*.rpm")).unwrap_err().contains("no file named like"));
+    }
+
+    #[test]
+    fn older_and_odder_feeds() {
+        let base = "https://example.com/app/latest-linux.yml";
+        // Its one file, the old way, and a SHA-256 (`sha2`).
+        let old = Feed::parse("version: v2.0.0\npath: App-2.0.0.AppImage\nsha2: ABC123\n").unwrap().release(base, None).unwrap();
+        assert_eq!((old.version.as_str(), old.url.as_str(), old.sha256.as_deref()), ("2.0.0", "https://example.com/app/App-2.0.0.AppImage", Some("abc123")));
+        // Files elsewhere, by an address of their own, or from the server's root.
+        let elsewhere = "version: \"3.0\"\nfiles:\n  - url: https://cdn.example.org/App%203.0.AppImage?x=1\n";
+        let release = Feed::parse(elsewhere).unwrap().release(base, None).unwrap();
+        assert_eq!((release.url.as_str(), release.file_name.as_str()), ("https://cdn.example.org/App%203.0.AppImage?x=1", "App 3.0.AppImage"));
+        let rooted = Feed::parse("version: 3.0\nfiles:\n  - url: /dl/App.AppImage\n").unwrap().release(base, None).unwrap();
+        assert_eq!(rooted.url, "https://example.com/dl/App.AppImage");
+        // What can't be used says why.
+        assert!(Feed::parse("files:\n  - url: App.AppImage\n").unwrap_err().contains("latest version"));
+        assert!(Feed::parse("version: 1.0\nfiles:\n  - url: App.tar.gz\n").unwrap().release(base, None).unwrap_err().contains("no AppImage"));
+        let bad = "version: 1.0\nfiles:\n  - url: App.AppImage\n    sha512: not-base64\n";
+        assert!(Feed::parse(bad).unwrap().release(base, None).unwrap_err().contains("SHA-512"));
+        let escape = "version: 1.0\nfiles:\n  - url: evil%2F..%2F..%2Fx.AppImage\n";
+        assert!(Feed::parse(escape).unwrap().release(base, None).unwrap_err().contains("unusable name"));
+    }
+
+    #[test]
+    fn feeds_are_told_by_their_address() {
+        assert!(is_feed("https://download.todesktop.com/241130tqe9q3y/latest-linux.yml"));
+        assert!(is_feed("https://example.com/beta-linux-arm64.YAML?token=1"));
+        assert!(!is_feed("http://example.com/latest-linux.yml"), "only over https");
+        assert!(!is_feed("https://github.com/someone/app"));
+        assert!(!is_feed("/home/sam/latest-linux.yml"), "a web address");
+        assert!(!is_feed("https://example.com/App.AppImage"));
+
+        let feed = "https://download.todesktop.com/241130tqe9q3y/latest-linux.yml";
+        assert_eq!(source_address(&format!(" {feed} ")).as_deref(), Some(feed));
+        assert_eq!(source_address("https://github.com/a/b/releases").as_deref(), Some("https://github.com/a/b"));
+        assert_eq!(source_address("http://example.com/latest-linux.yml"), None);
+        assert_eq!(source_title(feed), "download.todesktop.com");
+        assert_eq!(source_title("https://github.com/a/b"), "a/b");
+    }
+
+    #[test]
+    fn a_feeds_sha512_tells_the_same_file() {
+        let feed = Feed::parse(COMFYUI_FEED).unwrap().release("https://example.com/latest-linux.yml", None).unwrap();
+        // Named oddly (a build's ID), but the same file: up to date.
+        let mut app = sample(&[("261201obhz5ydeo", None, None)]);
+        assert_eq!(needs_hashing(&feed, &app), Some(glib::ChecksumType::Sha512), "its SHA-512's worked out first");
+        app.versions[0].sha512 = Some(COMFYUI_SHA512.into());
+        assert_eq!(decide(feed.clone(), &app), Found::UpToDate("261201obhz5ydeo".into()));
+        // Unpacked, its AppImage is gone: its version tells.
+        let mut unpacked = sample(&[("1.2.3", None, None)]);
+        unpacked.versions[0].unpacked = true;
+        assert_eq!(needs_hashing(&feed, &unpacked), None);
+        assert_eq!(decide(feed.clone(), &unpacked), Found::UpToDate("1.2.3".into()));
+        unpacked.versions[0].version_name = "1.2.2".into();
+        assert!(matches!(decide(feed, &unpacked), Found::Newer(_)));
+    }
+
     #[test]
     fn hashing_is_only_needed_when_github_has_a_hash() {
         let app = sample(&[("1.0", None, None)]);
-        assert!(needs_hashing(&release("2.0", Some("aaa"), 5), &app));
-        assert!(!needs_hashing(&release("2.0", None, 5), &app));
-        assert!(!needs_hashing(&release("2.0", Some("aaa"), 5), &sample(&[("1.0", Some("bbb"), None)])));
+        assert_eq!(needs_hashing(&release("2.0", Some("aaa"), 5), &app), Some(glib::ChecksumType::Sha256));
+        assert_eq!(needs_hashing(&release("2.0", None, 5), &app), None);
+        assert_eq!(needs_hashing(&release("2.0", Some("aaa"), 5), &sample(&[("1.0", Some("bbb"), None)])), None);
     }
 }

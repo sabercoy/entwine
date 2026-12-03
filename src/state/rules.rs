@@ -752,9 +752,11 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
     };
     // (Only a type 2 AppImage can be: see `appimage::unpack`.)
     let unpacked = details.unpack && info.kind == Kind::AppImage && !info.file_name.contains('/');
-    // Updates find its release's file by the pattern: the AppImage's name,
-    // which its program's (`AppRun`) isn't.
-    let asset_pattern = match (&details.asset_pattern, unpacked) {
+    // Updates from GitHub find its release's file by the pattern: the
+    // AppImage's name, which its program's (`AppRun`) isn't. (A feed says
+    // which file is its AppImage.)
+    let from_feed = details.source_url.as_deref().is_some_and(crate::releases::is_feed);
+    let asset_pattern = match (&details.asset_pattern, unpacked && !from_feed) {
         (None, true) => Some(info.file_name.replacen(&details.version, "*", 1)),
         (pattern, _) => pattern.clone(),
     };
@@ -770,6 +772,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
             size: info.size,
             added: timestamp_now(),
             sha256: details.sha256.clone(),
+            sha512: None,
             asset_id: None,
             unpacked,
             modified: None,

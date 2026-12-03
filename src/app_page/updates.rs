@@ -47,8 +47,9 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
     let group = adw::PreferencesGroup::builder()
         .title("Updates")
         .description(format!(
-            "Where new versions are published: with a GitHub repository, the latest release can be checked for and \
-             installed. The pattern picks the release's file, with * for the version.{pattern}"
+            "Where new versions are published: with a GitHub repository, or an update feed (a …-linux.yml address), \
+             the latest version can be checked for and installed. The pattern picks the release's file, with * for \
+             the version.{pattern}"
         ))
         .build();
 
@@ -57,11 +58,11 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
         ctx.updates.borrow_mut().states.remove(&name);
         reload();
     }));
-    let source = super::optional_row(ctx, &name, "Source (GitHub repository)", app.source_url.as_deref(), ops::Setting::Source, true, &changed);
+    let source = super::optional_row(ctx, &name, "Source (GitHub repository or update feed)", app.source_url.as_deref(), ops::Setting::Source, true, &changed);
     // Anything else can be saved, but can't be checked for releases.
-    let is_github = |text: &str| text.is_empty() || crate::releases::github_repo(text).is_some();
-    widgets::mark(&source, is_github(app.source_url.as_deref().unwrap_or_default()));
-    source.connect_changed(move |row| widgets::mark(row, is_github(row.text().trim())));
+    let checkable = |text: &str| text.is_empty() || crate::releases::source_address(text).is_some();
+    widgets::mark(&source, checkable(app.source_url.as_deref().unwrap_or_default()));
+    source.connect_changed(move |row| widgets::mark(row, checkable(row.text().trim())));
     group.add(&source);
     group.add(&super::optional_row(ctx, &name, "Release file pattern", app.asset_pattern.as_deref(), ops::Setting::Pattern, false, &changed));
 

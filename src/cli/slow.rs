@@ -178,7 +178,7 @@ pub(super) fn checkable(state: &State, typed: &[String]) -> Result<Vec<String>, 
         let names: Vec<String> =
             state.apps.iter().filter(|app| releases::Source::of(app).is_ok()).map(|app| app.name.clone()).collect();
         if names.is_empty() {
-            return Err("No app in the library can be checked for updates: only apps released on GitHub can".into());
+            return Err("No app in the library can be checked for updates: only apps released on GitHub or through an update feed can".into());
         }
         return Ok(names);
     }

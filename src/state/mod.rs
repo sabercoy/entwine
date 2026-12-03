@@ -469,6 +469,11 @@ pub struct Version {
     /// release's file is this one without downloading it.
     #[serde(default)]
     pub sha256: Option<String>,
+    /// SHA-512 of its file, as lowercase hex: what an updater feed gives
+    /// (see `releases::Feed`), so worked out only for an app updated from
+    /// one, as `sha256` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha512: Option<String>,
     /// The GitHub release file it was downloaded from, if it was. Tells the
     /// same thing for releases GitHub has no SHA-256 for.
     #[serde(default)]

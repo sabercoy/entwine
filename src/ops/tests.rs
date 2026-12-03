@@ -141,6 +141,30 @@ fn planning_an_addition() {
 }
 
 #[test]
+fn a_recipe_from_a_feed_is_known_by_its_sha512() {
+    let (root, script, state) = script_and_library("feed-recipe");
+    let feed = "https://example.com/tool/latest-linux.yml";
+    let mut recipe = crate::recipe::Recipe::parse(&format!(r#"{{ "name": "Tool", "sourceUrl": "{feed}" }}"#)).unwrap();
+    recipe.release = Some(Release {
+        version: "3.0".into(),
+        published: String::new(),
+        page: None,
+        file_name: "tool.sh".into(),
+        url: String::new(),
+        size: 0,
+        asset_id: None,
+        sha512: Some("def".into()),
+        sha256: Some("abc".into()),
+    });
+    let choices = AddChoices { recipe: Some(Rc::new(recipe)), ..Default::default() };
+    let plan = plan_add(&state, std::slice::from_ref(&script), choices).unwrap().plan;
+    assert_eq!(plan.entry.source_url.as_deref(), Some(feed));
+    assert_eq!(plan.entry.asset_pattern, None, "the feed says which file");
+    assert_eq!((plan.version().sha256.as_deref(), plan.version().sha512.as_deref()), (Some("abc"), Some("def")), "known to update checks");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn planning_an_addition_from_a_recipe() {
     let (root, script, state) = script_and_library("recipe");
     let mut recipe = crate::recipe::Recipe::parse(
@@ -155,7 +179,8 @@ fn planning_an_addition_from_a_recipe() {
         file_name: "tool.sh".into(),
         url: String::new(),
         size: 0,
-        asset_id: 7,
+        asset_id: Some(7),
+        sha512: None,
         sha256: Some("abc".into()),
     });
     let recipe = Rc::new(recipe);
@@ -167,6 +192,7 @@ fn planning_an_addition_from_a_recipe() {
     assert_eq!(plan.entry.source_url.as_deref(), Some("https://github.com/someone/tool"));
     assert_eq!((plan.version().sha256.as_deref(), plan.version().asset_id), (Some("abc"), Some(7)), "known to update checks");
     assert_eq!(plan.entry.icon_url, None, "only an icon that was fetched is remembered");
+    assert_eq!(plan.version().sha512, None);
     assert!(plan.entry.desktop_entry, "as the recipe says, though a script starts without one");
 
     let fetched = Rc::new(crate::recipe::Recipe { icon: Some(Ok(vec![1])), ..(*recipe).clone() });
@@ -566,13 +592,61 @@ fn adding_and_updating_from_archives() {
         file_name: "Tool-2.0-linux.tar.gz".into(),
         url: String::new(),
         size: 0,
-        asset_id: 8,
+        asset_id: Some(8),
+        sha512: None,
         sha256: None,
     };
     let updated = wait(install_file(&store, "Tool", &release, crate::update_log::Origin::CommandLine, &next)).unwrap();
     assert_eq!(updated.outcome, Outcome::Active, "{}", updated.done.message);
     assert_eq!(std::fs::read_to_string(core("2.0").join("assets/data")).unwrap(), "two");
     assert!(core("2.0").join("tool").is_file());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_update_from_a_feed_is_checked_by_its_sha512_and_unpacked() {
+    use crate::update_log::Origin;
+    let (root, _, state) = script_and_library("feed-update");
+    let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
+    fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+        glib::MainContext::new().block_on(future)
+    }
+    let appimage = |name: &str| {
+        let path = root.join(name);
+        crate::appimage::write_fake(&path, b"", &[("AppRun", b"#!/bin/sh\n", 0o755)], &[]);
+        path
+    };
+    let first = appimage("App-1.0.AppImage");
+    let feed = "https://example.com/app/latest-linux.yml";
+    let choices = AddChoices { name: Some("App".into()), version: Some("1.0".into()), source_url: Some(feed.into()), unpack: Some(true), ..Default::default() };
+    let AddPlan { info, plan, items, action, .. } = plan_add(&store.state.borrow(), &[first], choices).unwrap();
+    assert_eq!(plan.entry.asset_pattern, None, "a feed says which file is its AppImage");
+    wait(install(&store, &info, plan, &items, action, |_| {})).map(|_| ()).unwrap();
+    assert!(releases::Source::of(store.state.borrow().app("App").unwrap()).is_ok(), "its feed can be checked");
+
+    let download = appimage("App-2.0.AppImage");
+    let sha512 = wait(files::checksum(&download, glib::ChecksumType::Sha512)).unwrap();
+    let release = |sha512: &str| Release {
+        version: "2.0".into(),
+        published: String::new(),
+        page: None,
+        file_name: "App-2.0.AppImage".into(),
+        url: String::new(),
+        size: 1,
+        asset_id: None,
+        sha256: None,
+        sha512: Some(sha512.into()),
+    };
+    // Not the file the feed says: refused.
+    let damaged = wait(install_file(&store, "App", &release(&"0".repeat(128)), Origin::Window, &download));
+    assert!(damaged.err().unwrap().contains("damaged"));
+    // The file it says: in, unpacked as the app's AppImages are, and known by its SHA-512.
+    wait(install_file(&store, "App", &release(&sha512), Origin::Window, &download)).map(|_| ()).unwrap();
+    let state = store.state.borrow();
+    let version = state.app("App").unwrap().active().unwrap();
+    assert_eq!((version.version_name.as_str(), version.unpacked, version.sha512.as_deref()), ("2.0", true, Some(sha512.as_str())));
+    assert_eq!(releases::decide(release(&sha512), state.app("App").unwrap()), Found::UpToDate("2.0".into()));
+    drop(state);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -604,7 +678,8 @@ fn updates_are_logged_and_a_failed_one_is_tried_again() {
         file_name: "tool-2.0.sh".into(),
         url: String::new(),
         size: 20,
-        asset_id: 7,
+        asset_id: Some(7),
+        sha512: None,
         sha256: sha256.map(str::to_string),
     };
     let is_due = |store: &Store| {

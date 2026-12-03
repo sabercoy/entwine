@@ -249,7 +249,7 @@ pub fn ask_for_recipe(ctx: &Ctx, on_recipe: impl Fn(Recipe) + 'static) {
     content.append(
         &gtk::Label::builder()
             .label(
-                "Paste the recipe an app's publisher shares (JSON saying its GitHub repository, “sourceUrl”), or \
+                "Paste the recipe an app's publisher shares (JSON saying where its releases are, “sourceUrl”: a GitHub repository or an update feed), or \
                  open one. Its latest release is downloaded, and the Add to Library form is filled in from it.",
             )
             .wrap(true)

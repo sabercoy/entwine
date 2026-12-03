@@ -95,7 +95,8 @@ enum Command {
         /// folder (e.g. bin/app)
         #[arg(long)]
         program: Option<String>,
-        /// Its GitHub repository, for updates
+        /// Its GitHub repository, or an update feed (a …-linux.yml address),
+        /// for updates
         #[arg(long)]
         source: Option<String>,
         /// Which of a release's files is the app's, with * for the version
@@ -229,7 +230,8 @@ An app's options (entwine set APP SETTING VALUE):
                    $ENTWINE_DATA_FOLDER and $ENTWINE_VERSION_FOLDER are its
                    data folder and its version's folder, e.g.
                    'SAVES=\"$ENTWINE_DATA_FOLDER\" %command%'
-  source           its GitHub repository, for updates (none for none)
+  source           its GitHub repository, or an update feed (an address of
+                   a …-linux.yml file), for updates (none for none)
   pattern          which of a release's files is its, with * for the version (none for none)
   homepage         a link (none for none)
   desktop-entry    yes or no: whether Entwine makes it a desktop entry file, for
@@ -395,7 +397,7 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
                         out.0.print_literal(&recipe.to_json());
                         Ok(None)
                     }
-                    None => Err(format!("“{name}” has no recipe: it isn't released on GitHub, so there'd be nothing to download")),
+                    None => Err(format!("“{name}” has no recipe: its source is neither a GitHub repository nor an update feed, so there'd be nothing to download")),
                 },
                 Ok(app) => {
                     out.out(&show(&state, app.as_deref()));

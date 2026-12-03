@@ -132,7 +132,7 @@ fn plan_with_choices(state: &State, addition: &Addition, choices: AddChoices) ->
     }
     // Any page of a GitHub repository means the repository.
     if let Some(url) = choices.source_url {
-        details.source_url = Some(releases::github_repo(&url).unwrap_or(url));
+        details.source_url = Some(releases::source_address(&url).unwrap_or(url));
     }
     if choices.asset_pattern.is_some() {
         details.asset_pattern = choices.asset_pattern;

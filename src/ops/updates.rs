@@ -1,4 +1,5 @@
-//! Updating apps from their GitHub releases: checking for a newer one,
+//! Updating apps from where they're published (their GitHub releases, or
+//! an updater feed: see `releases`): checking for a newer one,
 //! downloading and installing it, and when a scheduled update is due.
 
 use super::*;
@@ -17,8 +18,8 @@ pub async fn check_update(store: &Store, name: &str, origin: Origin) -> Result<F
     result
 }
 
-/// Look up an app's latest release on GitHub (its details, not its file),
-/// and compare it with what's installed.
+/// Look up an app's latest release (its details, not its file), and
+/// compare it with what's installed.
 async fn look_up(store: &Store, name: &str) -> Result<Found, String> {
     let source = {
         let state = store.state.borrow();
@@ -72,25 +73,35 @@ fn failure_entry(entry: Entry, stage: Stage, why: &str) -> Entry {
     Entry { stage: Some(stage), reason: Some(why.to_string()), ..entry }
 }
 
-/// Work out (and save) the SHA-256 of installed files that don't have one
-/// yet, if comparing them with `release` needs it. Only ever once per
-/// file: added files don't get one until the first check.
+/// Work out (and save) the checksum `release` has (its SHA-256, or a
+/// feed's SHA-512) of installed files that don't have one yet, if comparing
+/// them with it needs it (see `releases::needs_hashing`). Only ever once
+/// per file: added files don't get one until the first check.
 async fn hash_installed(store: &Store, name: &str, release: &Release) {
-    let to_hash: Vec<(String, PathBuf)> = {
+    let sha256 = glib::ChecksumType::Sha256;
+    let (kind, to_hash): (glib::ChecksumType, Vec<(String, PathBuf)>) = {
         let state = store.state.borrow();
-        let Some(app) = state.app(name).filter(|app| releases::needs_hashing(release, app)) else { return };
-        app.versions
+        let Some(app) = state.app(name) else { return };
+        let Some(kind) = releases::needs_hashing(release, app) else { return };
+        let lacks = |v: &state::Version| if kind == sha256 { v.sha256.is_none() } else { v.sha512.is_none() };
+        let files = app
+            .versions
             .iter()
-            .filter(|v| v.sha256.is_none() && !v.missing)
+            // (Unpacked, its file is its AppRun, not the AppImage it was.)
+            .filter(|v| lacks(v) && !v.missing && !v.unpacked)
             .filter_map(|v| Some((v.version_name.clone(), state.version_file(name, v)?)))
-            .collect()
+            .collect();
+        (kind, files)
     };
     for (version, path) in to_hash {
-        match files::sha256(&path).await {
-            Ok(sha256) => {
+        match files::checksum(&path, kind).await {
+            Ok(checksum) => {
                 let mut state = store.state.borrow_mut();
                 if let Some(v) = state.app_mut(name).and_then(|app| app.versions.iter_mut().find(|v| v.version_name == version)) {
-                    v.sha256 = Some(sha256);
+                    match kind == sha256 {
+                        true => v.sha256 = Some(checksum),
+                        false => v.sha512 = Some(checksum),
+                    }
                 }
                 if let Some(problem) = state.save_problem() {
                     eprintln!("{problem}");
@@ -181,14 +192,30 @@ fn finish_install(store: &Store, name: &str, release: &Release, origin: Origin, 
     }
 }
 
+/// Check a download against the checksums published with its release (a
+/// GitHub release's SHA-256, a feed's SHA-512: see `releases::Feed`).
+/// Returns its SHA-256, or why it can't be used.
+pub(super) async fn check_download(release: &Release, path: &Path) -> Result<String, String> {
+    let unreadable = |e: std::io::Error| format!("Couldn't read the download: {e}");
+    let damaged = || "The download was damaged (it doesn't match its published checksum); try again".to_string();
+    let sha256 = files::sha256(path).await.map_err(unreadable)?;
+    if release.sha256.as_ref().is_some_and(|expected| *expected != sha256) {
+        return Err(damaged());
+    }
+    if let Some(expected) = &release.sha512 {
+        let sha512 = files::checksum(path, glib::ChecksumType::Sha512).await.map_err(unreadable)?;
+        if *expected != sha512 {
+            return Err(damaged());
+        }
+    }
+    Ok(sha256)
+}
+
 async fn install_download(store: &Store, name: &str, release: &Release, path: &Path, status: &impl Fn(&str)) -> Result<Updated, Failure> {
     let failed = Failure::at(Stage::Install);
     let replaced = running_version(store, name);
     status("Checking the download…");
-    let sha256 = files::sha256(path).await.map_err(|e| Failure { stage: Stage::Checksum, why: format!("Couldn't read the download: {e}") })?;
-    if release.sha256.as_ref().is_some_and(|expected| *expected != sha256) {
-        return Err(Failure { stage: Stage::Checksum, why: "The download was damaged (it doesn't match GitHub's checksum); try again".into() });
-    }
+    let sha256 = check_download(release, path).await.map_err(Failure::at(Stage::Checksum))?;
     // An archive: unpacked, its files added like a folder's.
     let addition = match crate::archive::format_of(path) {
         Some(_) => Some(addition_for(&[path.to_path_buf()], status).await.map_err(&failed)?),
@@ -240,7 +267,8 @@ async fn install_inspected(
     let mut plan = store.state.borrow().plan_update(&info, name, Some(sha256.clone()), addition.is_none()).ok_or_else(|| failed("The downloaded file isn't a program".into()))?;
     // So later checks know this file without reading it again.
     plan.entry.versions[0].sha256 = Some(sha256);
-    plan.entry.versions[0].asset_id = Some(release.asset_id);
+    plan.entry.versions[0].asset_id = release.asset_id;
+    plan.entry.versions[0].sha512 = release.sha512.clone();
     match &plan.outcome {
         Outcome::DifferentApp { .. } | Outcome::DifferentType { .. } | Outcome::BelongsTo { .. } | Outcome::NameTaken => {
             return Err(failed("The downloaded file seems to be a different app".into()));
