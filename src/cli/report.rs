@@ -107,6 +107,9 @@ pub(super) fn show(state: &State, name: Option<&str>) -> String {
     if let Some(app_id) = &app.app_id {
         lines.push(format!("App ID:           {app_id}"));
     }
+    if let Some(class) = &app.window_class {
+        lines.push(format!("Window class:     {class}"));
+    }
     if let Some(url) = &app.icon_url {
         lines.push(format!("Icon from:        {url}"));
     }

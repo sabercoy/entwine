@@ -86,6 +86,9 @@ pub struct Metadata {
     pub asset_pattern: Option<String>,
     pub homepage_url: Option<String>,
     pub icon: Option<IconData>,
+    /// What its window's called, where its own `.desktop` file may be wrong
+    /// (see `App::window_class`).
+    pub window_class: Option<String>,
 }
 
 /// Raw PNG/SVG bytes. A wrapper so debug output prints the size, not every byte.

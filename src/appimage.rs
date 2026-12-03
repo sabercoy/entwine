@@ -76,13 +76,56 @@ pub fn read_metadata(path: &Path) -> Result<Metadata, Error> {
     fill(&mut meta.version, appstream.version);
     // (An Electron app's own, before its `.desktop` file's: that can be a
     // build's ID, not a version.)
-    fill(&mut meta.version, tree.electron_version());
+    let electron = tree.electron_package();
+    fill(&mut meta.version, electron.as_ref().and_then(|package| package["version"].as_str().map(String::from)));
     fill(&mut meta.version, desktop.version);
     fill(&mut meta.summary, appstream.summary);
     fill(&mut meta.summary, desktop.comment);
 
+    if let Some(package) = &electron {
+        meta.window_class = tree.electron_runtime(package).and_then(|runtime| electron_window_class(package, &runtime));
+    }
+
     meta.icon = tree.find_icon(desktop.icon.as_deref()).map(IconData);
     Ok(meta)
+}
+
+/// What an Electron app's window is called (see `Metadata::window_class`),
+/// as the Electron it's built on (`runtime`) names it, from its
+/// `package.json`. From Electron 41.5.1 and 42: its `desktopName`, else its
+/// product name made into an ID (`Comfy Desktop`: `comfy-desktop`). Before
+/// that, its product name as it is. (Electron 41.0 to 41.5.0 call its window
+/// after its program on Wayland, as its own entry's usually named; on X11
+/// it's still the product name.)
+fn electron_window_class(package: &serde_json::Value, runtime: &str) -> Option<String> {
+    let text = |key: &str| package[key].as_str().map(str::trim).filter(|text| !text.is_empty());
+    let name = text("productName").or(text("name"))?;
+    if crate::version::compare(runtime, "41.5.1")? == std::cmp::Ordering::Less {
+        return Some(name.to_string());
+    }
+    if let Some(desktop) = text("desktopName") {
+        return Some(desktop.trim_end_matches(".desktop").to_string());
+    }
+    let id = electron_id(name);
+    (!id.is_empty()).then_some(id)
+}
+
+/// A name made into an ID, as Electron makes one: letters without their
+/// accents, in lower case, with a `-` for each run of anything else.
+fn electron_id(name: &str) -> String {
+    let plain: String = glib::normalize(name, glib::NormalizeMode::All)
+        .chars()
+        .filter(|c| !matches!(*c as u32, 0x300..=0x36f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f))
+        .collect();
+    let mut id = String::new();
+    for c in plain.to_lowercase().chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            id.push(c);
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    id.trim_end_matches('-').to_string()
 }
 
 /// The `.desktop` file packed at the root of an AppImage, as it is.
@@ -301,11 +344,11 @@ impl<'a, 'b> Tree<'a, 'b> {
         self.nodes.keys().copied().filter(|p| test(p)).min()
     }
 
-    /// An Electron app's version: its `package.json`'s, in
-    /// `resources/app.asar`. An asar archive is an index (JSON), then the
-    /// files: only as much as `package.json` is read, if that's near the
-    /// start (it's read through, not jumped to: the AppImage is compressed).
-    fn electron_version(&self) -> Option<String> {
+    /// An Electron app's `package.json`, in `resources/app.asar`. An asar
+    /// archive is an index (JSON), then the files: only as much as
+    /// `package.json` is read, if that's near the start (it's read through,
+    /// not jumped to: the AppImage is compressed).
+    fn electron_package(&self) -> Option<serde_json::Value> {
         /// How far into the archive `package.json` may be.
         const MAX_READ: u64 = 16 << 20;
         let InnerNode::File(file) = &self.nodes.get(Path::new("/resources/app.asar"))?.inner else { return None };
@@ -327,8 +370,47 @@ impl<'a, 'b> Tree<'a, 'b> {
         std::io::copy(&mut (&mut reader).take(skip), &mut std::io::sink()).ok()?;
         let mut package = vec![0; usize::try_from(size).ok()?];
         reader.read_exact(&mut package).ok()?;
-        let package: serde_json::Value = serde_json::from_slice(&package).ok()?;
-        package["version"].as_str().map(str::to_string)
+        serde_json::from_slice(&package).ok()
+    }
+
+    /// The version of Electron an app's built on, as its program says
+    /// (`Electron/45.3.2`, in its user agent). Its program is what `AppRun`
+    /// starts (`BIN="$APPDIR/…"`), else named like its package. Only its
+    /// start is read: the text is early in it.
+    fn electron_runtime(&self, package: &serde_json::Value) -> Option<String> {
+        /// How far into the program to look.
+        const MAX_READ: u64 = 64 << 20;
+        const MARK: &[u8] = b"Electron/";
+        let from_app_run = self.read_text(Path::new("/AppRun")).and_then(|script| {
+            script.lines().find_map(|line| {
+                let name = line.trim().strip_prefix("BIN=")?.trim_matches(['"', '\'']).strip_prefix("$APPDIR/")?;
+                (!name.is_empty() && !name.contains(['/', '$'])).then(|| name.to_string())
+            })
+        });
+        let name = from_app_run.or_else(|| package["name"].as_str().map(String::from))?;
+        let InnerNode::File(file) = &self.nodes.get(Path::new("/").join(&name).as_path())?.inner else { return None };
+        let mut reader = self.fs.file(file).reader().take(MAX_READ);
+        let mut buffer = Vec::with_capacity(1 << 20);
+        let mut chunk = vec![0; 1 << 20];
+        loop {
+            let read = reader.read(&mut chunk).ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(at) = buffer.windows(MARK.len()).position(|window| window == MARK) {
+                let rest = &buffer[at + MARK.len()..];
+                let length = rest.iter().take_while(|b| b.is_ascii_digit() || **b == b'.').count();
+                // (Read on, if the version's cut off at the chunk's end.)
+                if length < rest.len() {
+                    let version = std::str::from_utf8(&rest[..length]).ok()?.trim_end_matches('.');
+                    return version.contains('.').then(|| version.to_string());
+                }
+            }
+            // Only the end's kept: the mark may start in it.
+            let keep = buffer.len().saturating_sub(MARK.len() + 32);
+            buffer.drain(..keep);
+        }
     }
 
     fn find_text(&self, test: impl Fn(&Path) -> bool) -> Option<String> {
@@ -596,6 +678,64 @@ mod tests {
         assert!(!needs_missing_fuse(&new), "a newer runtime runs anywhere");
         assert_eq!(needs_missing_fuse(&old), !fuse2_here());
         assert!(!loads_libfuse2(Path::new("/nonexistent")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn electrons_window_is_called_as_its_electron_names_it() {
+        // Electron's own examples (spec/desktop-name-spec.ts).
+        for (name, id) in [("Two Words", "two-words"), ("Version 7", "version-7"), ("@org/pkg-name", "org-pkg-name"), ("Décor Naïveté", "decor-naivete"), ("Mixed Punct / And!", "mixed-punct-and"), (" -Trim- ", "trim"), ("日本語japanese", "japanese"), ("!!!", "")] {
+            assert_eq!(electron_id(name), id, "{name}");
+        }
+        let package = serde_json::json!({ "name": "comfyui-desktop-2", "productName": "Comfy Desktop", "version": "1.2.3" });
+        let class = |package: &serde_json::Value, runtime: &str| electron_window_class(package, runtime);
+        assert_eq!(class(&package, "45.3.2").as_deref(), Some("comfy-desktop"));
+        assert_eq!(class(&package, "41.5.1").as_deref(), Some("comfy-desktop"), "since 41.5.1");
+        assert_eq!(class(&package, "41.5.0").as_deref(), Some("Comfy Desktop"), "before, its product name");
+        assert_eq!(class(&package, "33.2.0").as_deref(), Some("Comfy Desktop"));
+        let named = serde_json::json!({ "name": "tool", "desktopName": "org.example.Tool.desktop" });
+        assert_eq!(class(&named, "42.0.0").as_deref(), Some("org.example.Tool"), "as it says, if it says");
+        assert_eq!(class(&serde_json::json!({ "name": "tool" }), "42.0.0").as_deref(), Some("tool"));
+        assert_eq!(class(&serde_json::json!({ "productName": "日本語" }), "42.0.0"), None, "nothing to go by");
+        assert_eq!(class(&package, "not a version"), None);
+    }
+
+    #[test]
+    fn an_electron_appimage_says_what_its_window_is_called() {
+        let dir = std::env::temp_dir().join(format!("entwine-appimage-electron-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // An asar archive: its index (JSON, padded to 4 bytes), then the files.
+        let package = br#"{ "name": "comfyui-desktop-2", "productName": "Comfy Desktop", "version": "1.2.3" }"#;
+        let index = format!(r#"{{"files":{{"main.js":{{"size":3,"offset":"0"}},"package.json":{{"size":{},"offset":"3"}}}}}}"#, package.len());
+        let padded = index.len().div_ceil(4) * 4;
+        let mut asar = Vec::new();
+        for word in [4, padded + 8, padded + 4, index.len()] {
+            asar.extend_from_slice(&(word as u32).to_le_bytes());
+        }
+        asar.extend_from_slice(index.as_bytes());
+        asar.resize(16 + padded, 0);
+        asar.extend_from_slice(b"1;\n");
+        asar.extend_from_slice(package);
+        // Its program, with Electron's version where one chunk read ends.
+        let mut program = vec![0u8; (1 << 20) - 12 - "Chrome/156.0.8078.100 ".len()];
+        program.extend_from_slice(b"Chrome/156.0.8078.100 Electron/45.3.2 Safari");
+        let path = dir.join("comfy.AppImage");
+        let files: &[(&str, &[u8], u16)] = &[
+            ("AppRun", b"#!/bin/bash\nBIN=\"$APPDIR/comfyui-desktop-2\"\nexec \"$BIN\"\n", 0o755),
+            ("comfyui-desktop-2", &program, 0o755),
+            ("comfyui-desktop-2.desktop", b"[Desktop Entry]\nName=Comfy Desktop\nStartupWMClass=Comfy Desktop\nX-AppImage-Version=261201obhz5ydeo\n", 0o644),
+            ("resources/app.asar", &asar, 0o644),
+        ];
+        write_fake(&path, b"", files, &[]);
+        let meta = read_metadata(&path).unwrap();
+        assert_eq!(meta.version.as_deref(), Some("1.2.3"));
+        assert_eq!(meta.app_id.as_deref(), Some("comfyui-desktop-2"), "named as it was");
+        assert_eq!(meta.window_class.as_deref(), Some("comfy-desktop"), "its window's real name, not its entry's");
+
+        // Not an Electron app: nothing's known better than its own entry.
+        let plain = dir.join("plain.AppImage");
+        write_fake(&plain, b"", &[("AppRun", b"", 0o755), ("app.desktop", b"[Desktop Entry]\nName=App\nStartupWMClass=App\n", 0o644)], &[]);
+        assert_eq!(read_metadata(&plain).unwrap().window_class, None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

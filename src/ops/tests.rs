@@ -788,6 +788,19 @@ fn desktop_entries_follow_the_app_and_give_way_to_its_own() {
     set(&mut state, Some("Tool"), Setting::Keywords(crate::state::parse_keywords("build, make;make  compile"))).unwrap();
     assert!(read(&entwines).contains("\nKeywords=build;make;compile;\n"), "{}", read(&entwines));
 
+    // An AppImage's own entry comes along, but not what it says its window's
+    // called, when that's known better.
+    let core = root.join("library/Tool/versions/1.0/core");
+    std::fs::write(core.join("tool.desktop"), "[Desktop Entry]\nName=Tool\nStartupWMClass=Comfy Desktop\nCategories=Graphics;\n").unwrap();
+    state.apps[0].kind = crate::state::AppType::AppImage;
+    assert!(crate::desktop_entry::sync(&state).changed);
+    assert!(read(&entwines).contains("\nStartupWMClass=Comfy Desktop\n") && read(&entwines).contains("Categories=Graphics;"), "{}", read(&entwines));
+    state.apps[0].window_class = Some("comfy-desktop".into());
+    assert!(crate::desktop_entry::sync(&state).changed);
+    assert!(read(&entwines).contains("\nStartupWMClass=comfy-desktop\n") && !read(&entwines).contains("Comfy Desktop"), "{}", read(&entwines));
+    (state.apps[0].kind, state.apps[0].window_class) = (crate::state::AppType::Program, None);
+    std::fs::remove_file(core.join("tool.desktop")).unwrap();
+
     // Renamed: the entry goes with it (its name, and where it runs from).
     rename_app(&mut state, "Tool", "Kit").unwrap();
     let renamed = applications_folder().join("entwine-Kit.desktop");

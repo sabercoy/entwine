@@ -395,6 +395,8 @@ impl State {
 
         // Keep anything we already knew; only fill in gaps.
         app.app_id = app.app_id.take().or(entry.app_id);
+        // (The newest version's: it changes with the Electron it's built on.)
+        app.window_class = entry.window_class.or(app.window_class.take());
         app.source_url = app.source_url.take().or(entry.source_url);
         app.asset_pattern = app.asset_pattern.take().or(entry.asset_pattern);
         app.homepage_url = app.homepage_url.take().or(entry.homepage_url);
@@ -764,6 +766,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         name: folder_name(&details.name),
         kind,
         app_id: details.app_id.clone(),
+        window_class: info.meta.window_class.clone(),
         pinned_version: None,
         executable: details.executable,
         versions: vec![Version {

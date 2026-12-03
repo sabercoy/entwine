@@ -344,6 +344,10 @@ fn build(state: &State, app: &App) -> Result<Option<String>, String> {
     let icon = files::find_icon(&app_folder).or_else(|| files::find_version_icon(&version_folder)).map(|icon| launcher_icon(&app_folder, icon));
     file.set_string(GROUP, "Icon", &icon.map_or_else(|| kind_icon(app).to_string(), |path| path.display().to_string()));
     file.set_boolean(GROUP, "Terminal", app.open_in_terminal);
+    // What its window's called, where its packaged entry has it wrong.
+    if let Some(class) = &app.window_class {
+        file.set_string(GROUP, "StartupWMClass", class);
+    }
     let run_in = match app.run_in {
         RunIn::Home => None,
         RunIn::Data => state.data_folder(&app.name),

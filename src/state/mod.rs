@@ -355,6 +355,12 @@ pub struct App {
     /// reliable way to recognise a new version of an app already in the library.
     #[serde(default)]
     pub app_id: Option<String>,
+    /// What its window's called (its Wayland app ID, or X11 `WM_CLASS`), when
+    /// that's known better than its packaged entry says: an Electron app's,
+    /// worked out from the Electron it's built on. Its launcher entry's
+    /// `StartupWMClass`, so its window is shown as it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_class: Option<String>,
     /// The version to run, whatever newer ones are installed. `None`: run
     /// the newest (see [`App::active`]).
     #[serde(default)]
