@@ -178,7 +178,12 @@ fn fill_app_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
     if let Some(warning) = crate::inspect::processor_warning(processor) {
         hero.append(&crate::add::form::processor_warning_label(&warning));
     }
-    hero.append(&launch_button(ctx, &state, app));
+    // Not for Entwine itself: it's what's running, and a second one only
+    // hands over to it (it's a single instance). Hidden, not disabled, as
+    // it never applies here.
+    if crate::system::own_app(&state).is_none_or(|own| own.name != app.name) {
+        hero.append(&launch_button(ctx, &state, app));
+    }
     let hero_group = adw::PreferencesGroup::new();
     hero_group.add(&hero);
     page.add(&hero_group);
