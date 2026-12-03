@@ -268,7 +268,7 @@ fn show_about(ctx: &Ctx) {
         .application_name(DISPLAY_NAME)
         .application_icon(APP_ID)
         .version(env!("CARGO_PKG_VERSION"))
-        .comments("A library of AppImages, programs and scripts, kept up to date from where they're released: GitHub, update feeds, or zsync files.\n\nEverything it does can also be done from a terminal: entwine --help says how.")
+        .comments("A library of AppImages, programs and scripts, kept up to date from where they're released: GitHub, Codeberg, update feeds, or zsync files.\n\nEverything it does can also be done from a terminal: entwine --help says how.")
         .debug_info(debug_info)
         .build();
     about.present(Some(&ctx.window));

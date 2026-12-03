@@ -33,7 +33,7 @@ pub enum Setting {
     /// unpacks only the versions added from then on: `unpack_versions`
     /// does the rest.
     Unpack(bool),
-    /// Updates from its GitHub releases include pre-releases (see
+    /// Updates from its repository's releases include pre-releases (see
     /// `App::pre_releases`).
     PreReleases(bool),
 }
@@ -157,7 +157,7 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::Executable(on) => app.executable = on,
         Setting::RunIn(run_in) => app.run_in = run_in,
         Setting::LaunchOptions(options) => app.launch_options = options,
-        // Any page of a GitHub repository means the repository.
+        // Any page of a repository means the repository.
         Setting::Source(url) => app.source_url = url.map(|url| releases::source_address(&url).unwrap_or(url)),
         Setting::Pattern(pattern) => app.asset_pattern = pattern,
         Setting::Homepage(url) => app.homepage_url = url,

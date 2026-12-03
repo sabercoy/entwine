@@ -18,7 +18,7 @@
 //! }
 //! ```
 //!
-//! Only `sourceUrl` is needed: a GitHub repository, an updater feed
+//! Only `sourceUrl` is needed: a GitHub or Codeberg repository, an updater feed
 //! (`https://…/latest-linux.yml`, see `releases::Feed`), or a zsync file
 //! (`https://….AppImage.zsync`, see `releases::Zsync`): adding from a recipe
 //! downloads its latest release (and its `iconUrl`'s icon, see `icon_url`),
@@ -49,7 +49,7 @@ pub struct Recipe {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
-    /// Where the app's releases are: its GitHub repository, its updater
+    /// Where the app's releases are: its GitHub or Codeberg repository, its updater
     /// feed, or its zsync file (always there in a recipe that's been read).
     #[serde(default)]
     pub source_url: String,
@@ -109,7 +109,7 @@ impl Recipe {
             return Err("It doesn't say where the app's releases are published (its “sourceUrl”)".into());
         }
         recipe.source_url = source_address(&recipe.source_url).ok_or(
-            "Its “sourceUrl” isn't a GitHub repository, an update feed (https://…-linux.yml) or a zsync file (https://….zsync): only apps released on one can be added from a recipe",
+            "Its “sourceUrl” isn't a GitHub or Codeberg repository, an update feed (https://…-linux.yml) or a zsync file (https://….zsync): only apps released on one can be added from a recipe",
         )?;
         recipe.icon_url = recipe.icon_url.map(|url| url.trim().to_string()).filter(|url| !url.is_empty());
         if let Some(options) = &recipe.launch_options {

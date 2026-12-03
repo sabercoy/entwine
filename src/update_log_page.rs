@@ -163,7 +163,7 @@ fn entry_row(entry: &Entry) -> adw::ActionRow {
             .icon_name("adw-external-link-symbolic")
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
-            .tooltip_text("Open Release on GitHub")
+            .tooltip_text("Open Release Page")
             .build();
         open.connect_clicked(glib::clone!(#[to_owned] url, move |button| {
             let window = button.root().and_downcast::<gtk::Window>();

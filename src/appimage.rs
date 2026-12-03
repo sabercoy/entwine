@@ -25,7 +25,7 @@ use object::{Object, ObjectSection};
 use quick_xml::events::Event;
 
 use crate::inspect::{IconData, Metadata, fill};
-use crate::releases::github_repo;
+use crate::releases::repository;
 
 /// "Any kind of error". Lets `?` pass up I/O, ELF and SquashFS errors alike.
 type Error = Box<dyn std::error::Error>;
@@ -67,7 +67,7 @@ pub fn read_metadata(path: &Path) -> Result<Metadata, Error> {
     // Rust won't let us call methods on it once it's partly moved out.
     fill(&mut meta.homepage_url, appstream.url("homepage"));
     for kind in ["vcs-browser", "bugtracker", "help", "homepage"] {
-        fill(&mut meta.source_url, appstream.url(kind).as_deref().and_then(github_repo));
+        fill(&mut meta.source_url, appstream.url(kind).as_deref().and_then(repository));
     }
     fill(&mut meta.app_id, appstream.id.map(|id| id.trim_end_matches(".desktop").to_string()));
     fill(&mut meta.app_id, desktop_path.and_then(|p| Some(p.file_stem()?.to_string_lossy().into_owned())));

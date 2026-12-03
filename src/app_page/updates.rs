@@ -1,5 +1,5 @@
 //! The Updates group on an app's page: Auto update, and checking for and
-//! installing the latest release (see `releases` for the GitHub side).
+//! installing the latest release (see `releases` for the other side).
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -47,7 +47,7 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
     let group = adw::PreferencesGroup::builder()
         .title("Updates")
         .description(format!(
-            "Where new versions are published: with a GitHub repository, an update feed (a …-linux.yml address) \
+            "Where new versions are published: with a GitHub or Codeberg repository, an update feed (a …-linux.yml address) \
              or a zsync file (a ….zsync address), \
              the latest version can be checked for and installed. The pattern picks the release's file, with * for \
              the version.{pattern}"
@@ -59,7 +59,7 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
         ctx.updates.borrow_mut().states.remove(&name);
         reload();
     }));
-    let source = super::optional_row(ctx, &name, "Source (GitHub, update feed or zsync file)", app.source_url.as_deref(), ops::Setting::Source, true, &changed);
+    let source = super::optional_row(ctx, &name, "Source (repository, update feed or zsync file)", app.source_url.as_deref(), ops::Setting::Source, true, &changed);
     // Anything else can be saved, but can't be checked for releases.
     let checkable = |text: &str| text.is_empty() || crate::releases::source_address(text).is_some();
     widgets::mark(&source, checkable(app.source_url.as_deref().unwrap_or_default()));
@@ -67,12 +67,12 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
     group.add(&source);
     group.add(&super::optional_row(ctx, &name, "Release file pattern", app.asset_pattern.as_deref(), ops::Setting::Pattern, false, &changed));
 
-    // Only GitHub releases can be pre-releases.
+    // Only a repository's releases can be pre-releases.
     let pre_releases = adw::SwitchRow::builder()
         .title("Include pre-releases")
         .subtitle("Betas and test builds too: for an app that only publishes those, or to try what's next")
         .active(app.pre_releases)
-        .visible(app.source_url.as_deref().and_then(releases::github_repo).is_some())
+        .visible(app.source_url.as_deref().and_then(releases::repository).is_some())
         .build();
     pre_releases.connect_active_notify(glib::clone!(
         #[strong] ctx,

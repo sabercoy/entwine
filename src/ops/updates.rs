@@ -1,4 +1,4 @@
-//! Updating apps from where they're published (their GitHub releases, an
+//! Updating apps from where they're published (their repository's releases, an
 //! updater feed, or a zsync file: see `releases`): checking for a newer one,
 //! downloading and installing it, and when a scheduled update is due.
 

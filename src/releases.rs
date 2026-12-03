@@ -1,11 +1,11 @@
 //! Finding and downloading an app's newest version, from where it's
-//! published (its `sourceUrl`): its GitHub releases, an updater feed, or a
-//! zsync file.
+//! published (its `sourceUrl`): its repository's releases (on GitHub,
+//! Codeberg or gitea.com: see `Forge`), an updater feed, or a zsync file.
 //!
-//! - GitHub: only the latest release counts (GitHub's "latest": not a
-//!   draft or a pre-release), or for an app that includes pre-releases
-//!   (see `App::pre_releases`), the newest release with a file for it,
-//!   pre-release or not. Its file is picked by the app's
+//! - A repository: only the latest release counts (the site's "latest":
+//!   not a draft or a pre-release), or for an app that includes
+//!   pre-releases (see `App::pre_releases`), the newest release with a file
+//!   for it, pre-release or not. Its file is picked by the app's
 //!   `assetPattern`, or else by the name of the newest installed file with
 //!   its version swapped for `*`.
 //! - An updater feed: the `latest-linux.yml` (say) that Electron's updater
@@ -21,7 +21,8 @@
 //! Whether that file is new is decided without downloading it: the
 //! release file's checksum (GitHub's SHA-256, the feed's SHA-512, or the
 //! zsync file's SHA-1) is compared with the installed files' (see
-//! [`decide`]), else its version.
+//! [`decide`]), else its version. (Codeberg's and gitea.com's release
+//! files have no checksums: the site's id for the file tells instead.)
 
 use std::cmp::Ordering;
 use std::path::PathBuf;
@@ -42,13 +43,13 @@ pub struct Release {
     pub version: String,
     /// When it was published, e.g. `2026-11-06T00:48:33Z`.
     pub published: String,
-    /// Its page on GitHub, which says what changed.
+    /// Its page on its repository's site, which says what changed.
     pub page: Option<String>,
     pub file_name: String,
     pub url: String,
     pub size: u64,
-    /// GitHub's id for the file: a new upload gets a new one, even under
-    /// the same tag. (A feed's files have none.)
+    /// Its repository's site's id for the file: a new upload gets a new
+    /// one, even under the same tag. (A feed's files have none.)
     pub asset_id: Option<u64>,
     /// SHA-256 of the file, as lowercase hex: GitHub's (only for files
     /// uploaded since it started recording it, in 2025), or an older feed's.
@@ -87,9 +88,9 @@ pub struct Source {
 
 #[derive(Debug, Clone)]
 enum SourceKind {
-    /// GitHub's API address for the repository (`…/repos/owner/repo`),
-    /// and whether pre-releases count.
-    GitHub { repo: String, pre_releases: bool },
+    /// A repository's releases: its site, its API address
+    /// (`…/repos/owner/repo`), and whether pre-releases count.
+    Repository { forge: Forge, api: String, pre_releases: bool },
     /// An updater feed's address (see `Feed`).
     Feed(String),
     /// A zsync file's address (see `Zsync`).
@@ -107,14 +108,14 @@ impl Source {
         }
         // (A feed or a zsync file says which file is its AppImage: no
         // pattern's needed.)
-        let pattern = app.asset_pattern.clone().or_else(|| github_repo(url).map(|_| default_pattern(newest)));
+        let pattern = app.asset_pattern.clone().or_else(|| repository(url).map(|_| default_pattern(newest)));
         Ok(Source::of_url(url, pattern).ok_or(NOT_A_SOURCE)?.with_pre_releases(app.pre_releases))
     }
 
-    /// Pre-releases count too (see `App::pre_releases`): for GitHub, the
-    /// only source that has them.
+    /// Pre-releases count too (see `App::pre_releases`): for a repository,
+    /// the only source that has them.
     pub fn with_pre_releases(mut self, on: bool) -> Source {
-        if let SourceKind::GitHub { pre_releases, .. } = &mut self.kind {
+        if let SourceKind::Repository { pre_releases, .. } = &mut self.kind {
             *pre_releases = on;
         }
         self
@@ -123,9 +124,9 @@ impl Source {
     /// For a source's address (see `source_address`), and the pattern its
     /// app's file has, if it's known. `None`: it isn't one.
     pub fn of_url(url: &str, pattern: Option<String>) -> Option<Source> {
-        if let Some(repo) = github_repo(url) {
-            let repo = repo.replacen("https://github.com/", "https://api.github.com/repos/", 1);
-            return Some(Source { kind: SourceKind::GitHub { repo, pre_releases: false }, pattern });
+        if let Some((forge, owner, repo)) = Forge::of(url) {
+            let api = forge.api(owner, repo);
+            return Some(Source { kind: SourceKind::Repository { forge, api, pre_releases: false }, pattern });
         }
         if is_zsync(url) {
             return Some(Source { kind: SourceKind::Zsync(url.to_string()), pattern });
@@ -136,15 +137,15 @@ impl Source {
 
 /// Why an address isn't a source updates can be checked from.
 pub const NOT_A_SOURCE: &str =
-    "Its source isn't a GitHub repository, an update feed (https://…-linux.yml) or a zsync file (https://….zsync), so it can't be checked";
+    "Its source isn't a GitHub or Codeberg repository, an update feed (https://…-linux.yml) or a zsync file (https://….zsync), so it can't be checked";
 
-/// A source's address as it's kept: a GitHub repository's (any page of it
-/// means it: see `github_repo`), an updater feed's (see `is_feed`), or a
+/// A source's address as it's kept: a repository's (any page of it means
+/// it: see `repository`), an updater feed's (see `is_feed`), or a
 /// zsync file's (see `is_zsync`). `None`: it's none of these, so updates
 /// can't come from it.
 pub fn source_address(url: &str) -> Option<String> {
     let url = url.trim();
-    github_repo(url).or_else(|| (is_feed(url) || is_zsync(url)).then(|| url.to_string()))
+    repository(url).or_else(|| (is_feed(url) || is_zsync(url)).then(|| url.to_string()))
 }
 
 /// Whether a source says which file is the app's, so it needs no release
@@ -170,11 +171,11 @@ pub fn is_feed(url: &str) -> bool {
     path.starts_with("https://") && (path.ends_with(".yml") || path.ends_with(".yaml"))
 }
 
-/// What to call a source in a few words: a GitHub repository's
-/// `owner/repo`, a feed's site (`download.example.com`).
+/// What to call a source in a few words: a repository's `owner/repo`, a
+/// feed's site (`download.example.com`).
 pub fn source_title(url: &str) -> String {
-    if let Some(repo) = github_repo(url) {
-        return repo.trim_start_matches("https://github.com/").to_string();
+    if let Some((_, owner, repo)) = Forge::of(url) {
+        return format!("{owner}/{repo}");
     }
     glib::Uri::parse(url, glib::UriFlags::NONE).ok().and_then(|uri| uri.host()).map(String::from).unwrap_or_else(|| url.to_string())
 }
@@ -186,48 +187,101 @@ pub fn default_pattern(newest: &crate::state::Version) -> String {
     newest.file_name.replacen(&newest.version_name, "*", 1)
 }
 
-/// Any github.com URL inside a repo -> the repo's root URL.
-pub fn github_repo(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://github.com/").or_else(|| url.strip_prefix("http://github.com/"))?;
-    let mut parts = rest.split(['/', '?', '#']).filter(|p| !p.is_empty());
-    let owner = parts.next()?;
-    let repo = parts.next()?.trim_end_matches(".git");
-    Some(format!("https://github.com/{owner}/{repo}"))
+/// Any page of a repository on a site releases are checked on (see
+/// `Forge`) -> the repository's own address
+/// (`https://codeberg.org/owner/app/releases` -> `https://codeberg.org/owner/app`).
+pub fn repository(url: &str) -> Option<String> {
+    let (forge, owner, repo) = Forge::of(url)?;
+    Some(format!("https://{}/{owner}/{repo}", forge.host()))
+}
+
+/// A site that hosts repositories, whose releases an app can be updated
+/// from. Known by its address: Codeberg (which runs Forgejo) and gitea.com
+/// answer as Gitea does, with an API much like GitHub's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forge {
+    GitHub,
+    Codeberg,
+    Gitea,
+}
+
+impl Forge {
+    const ALL: [Forge; 3] = [Forge::GitHub, Forge::Codeberg, Forge::Gitea];
+
+    fn host(self) -> &'static str {
+        match self {
+            Forge::GitHub => "github.com",
+            Forge::Codeberg => "codeberg.org",
+            Forge::Gitea => "gitea.com",
+        }
+    }
+
+    /// What to call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Forge::GitHub => "GitHub",
+            Forge::Codeberg => "Codeberg",
+            Forge::Gitea => "Gitea",
+        }
+    }
+
+    /// The site, owner and repository any page of a repository is on.
+    pub fn of(url: &str) -> Option<(Forge, &str, &str)> {
+        let rest = url.trim().strip_prefix("https://").or_else(|| url.trim().strip_prefix("http://"))?;
+        let rest = rest.strip_prefix("www.").unwrap_or(rest);
+        let forge = Forge::ALL.into_iter().find(|forge| rest.strip_prefix(forge.host()).is_some_and(|after| after.starts_with('/')))?;
+        let mut parts = rest[forge.host().len()..].split(['/', '?', '#']).filter(|p| !p.is_empty());
+        let owner = parts.next()?;
+        let repo = parts.next()?.trim_end_matches(".git");
+        (!repo.is_empty()).then_some((forge, owner, repo))
+    }
+
+    /// Its API's address for a repository.
+    fn api(self, owner: &str, repo: &str) -> String {
+        match self {
+            Forge::GitHub => format!("https://api.github.com/repos/{owner}/{repo}"),
+            Forge::Codeberg | Forge::Gitea => format!("https://{}/api/v1/repos/{owner}/{repo}", self.host()),
+        }
+    }
 }
 
 /// Ask where the app's published for its latest release's file. Downloads
 /// only the release's description (or the feed), not the file.
 pub async fn latest(source: &Source) -> Result<Release, String> {
     match &source.kind {
-        SourceKind::GitHub { repo, pre_releases } => latest_on_github(repo, *pre_releases, source.pattern.as_deref()).await,
+        SourceKind::Repository { forge, api, pre_releases } => latest_in_repository(*forge, api, *pre_releases, source.pattern.as_deref()).await,
         SourceKind::Feed(url) => latest_in_feed(url, source.pattern.as_deref()).await,
         SourceKind::Zsync(url) => latest_from_zsync(url).await,
     }
 }
 
 /// How many of a repository's newest releases are looked through for one
-/// with the app's file, when pre-releases count (GitHub's one page).
+/// with the app's file, when pre-releases count (one page of them).
 const RELEASES_LOOKED_AT: usize = 30;
 
-/// The latest release on GitHub (see `pick`): its "latest", a full
+/// The latest release in a repository (see `pick`): its "latest", a full
 /// release, or with `pre_releases`, the newest with a file for the app.
-async fn latest_on_github(repo: &str, pre_releases: bool, pattern: Option<&str>) -> Result<Release, String> {
-    let api_url = match pre_releases {
-        true => format!("{repo}/releases?per_page={RELEASES_LOOKED_AT}"),
-        false => format!("{repo}/releases/latest"),
+/// (Codeberg and gitea.com answer as GitHub does, but for how many
+/// releases a page has.)
+async fn latest_in_repository(forge: Forge, api: &str, pre_releases: bool, pattern: Option<&str>) -> Result<Release, String> {
+    let api_url = match (pre_releases, forge) {
+        (true, Forge::GitHub) => format!("{api}/releases?per_page={RELEASES_LOOKED_AT}"),
+        (true, _) => format!("{api}/releases?limit={RELEASES_LOOKED_AT}"),
+        (false, _) => format!("{api}/releases/latest"),
     };
-    let body = github_get(&api_url, pre_releases).await?;
-    let answer: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("GitHub's answer couldn't be read: {e}"))?;
+    let body = forge_get(forge, &api_url, pre_releases).await?;
+    let site = forge.name();
+    let answer: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("{site}'s answer couldn't be read: {e}"))?;
     if !pre_releases {
         return pick(&answer, pattern);
     }
-    newest_with_file(answer.as_array().map(Vec::as_slice).unwrap_or_default(), pattern)
+    newest_with_file(forge, answer.as_array().map(Vec::as_slice).unwrap_or_default(), pattern)
 }
 
-/// Of releases, newest first (as GitHub lists them), the first that isn't
-/// a draft and has the app's file (see `pick`). If none has, why the
+/// Of releases, newest first (as the site lists them), the first that
+/// isn't a draft and has the app's file (see `pick`). If none has, why the
 /// newest hasn't.
-fn newest_with_file(releases: &[serde_json::Value], pattern: Option<&str>) -> Result<Release, String> {
+fn newest_with_file(forge: Forge, releases: &[serde_json::Value], pattern: Option<&str>) -> Result<Release, String> {
     let mut first_problem = None;
     for release in releases.iter().filter(|release| release["draft"].as_bool() != Some(true)) {
         match pick(release, pattern) {
@@ -237,25 +291,27 @@ fn newest_with_file(releases: &[serde_json::Value], pattern: Option<&str>) -> Re
             }
         }
     }
-    Err(first_problem.unwrap_or_else(|| "GitHub has no published release for it".into()))
+    Err(first_problem.unwrap_or_else(|| format!("{} has no published release for it", forge.name())))
 }
 
-/// GitHub's answer at `api_url`, or why there isn't one. `listing`: it's
-/// the list of releases, not the latest full one.
-async fn github_get(api_url: &str, listing: bool) -> Result<glib::Bytes, String> {
+/// A repository site's answer at `api_url`, or why there isn't one.
+/// `listing`: it's the list of releases, not the latest full one.
+async fn forge_get(forge: Forge, api_url: &str, listing: bool) -> Result<glib::Bytes, String> {
     let message = soup::Message::new("GET", api_url).map_err(|e| e.to_string())?;
-    if let Some(headers) = message.request_headers() {
+    if let (Forge::GitHub, Some(headers)) = (forge, message.request_headers()) {
         headers.append("Accept", "application/vnd.github+json");
     }
     let body = session().send_and_read_future(&message, glib::Priority::DEFAULT).await.map_err(|e| e.to_string())?;
-    match message.status().into_glib() {
-        200 => Ok(body),
-        404 if listing => Err("GitHub has no such repository".into()),
-        // (GitHub's "latest" is never a pre-release.)
-        404 => Err("GitHub has no full release for it: if it only publishes pre-releases, turn on Include pre-releases".into()),
+    let site = forge.name();
+    match (message.status().into_glib(), forge) {
+        (200, _) => Ok(body),
+        (404, _) if listing => Err(format!("{site} has no such repository")),
+        // (The "latest" is never a pre-release, nor a draft.)
+        (404, _) => Err(format!("{site} has no full release for it: if it only publishes pre-releases, turn on Include pre-releases")),
         // Without signing in, GitHub allows 60 checks an hour.
-        403 | 429 => Err("GitHub's limit on checks was reached; try again in an hour".into()),
-        code => Err(format!("GitHub answered “{code} {}”", message.reason_phrase().unwrap_or_default())),
+        (403 | 429, Forge::GitHub) => Err("GitHub's limit on checks was reached; try again in an hour".into()),
+        (429, _) => Err(format!("{site}'s limit on checks was reached; try again later")),
+        (code, _) => Err(format!("{site} answered “{code} {}”", message.reason_phrase().unwrap_or_default())),
     }
 }
 
@@ -540,7 +596,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The part of `latest` that reads GitHub's answer.
+/// The part of `latest` that reads a repository site's answer (GitHub's,
+/// or Gitea's: the same, without checksums).
 ///
 /// The app's file is the one named like `pattern`. Without one, it's the
 /// release's AppImage: the only one, or of several, the only one for this
@@ -757,9 +814,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn github_urls() {
-        assert_eq!(github_repo("https://github.com/storytold/photocraft/issues").as_deref(), Some("https://github.com/storytold/photocraft"));
-        assert_eq!(github_repo("https://example.com/x/y"), None);
+    fn repository_urls() {
+        assert_eq!(repository("https://github.com/storytold/photocraft/issues").as_deref(), Some("https://github.com/storytold/photocraft"));
+        assert_eq!(repository("https://www.github.com/a/b.git").as_deref(), Some("https://github.com/a/b"));
+        assert_eq!(repository("http://codeberg.org/a/b/releases?q=1").as_deref(), Some("https://codeberg.org/a/b"));
+        assert_eq!(repository("https://gitea.com/a/b/").as_deref(), Some("https://gitea.com/a/b"));
+        assert_eq!(repository("https://example.com/x/y"), None);
+        assert_eq!(repository("https://github.com.example.com/x/y"), None, "only the site itself");
+        assert_eq!(repository("https://codeberg.org/just-an-owner"), None);
+        assert_eq!(source_title("https://codeberg.org/a/b"), "a/b");
+        let api = |url| match Source::of_url(url, None).unwrap().kind {
+            SourceKind::Repository { forge, api, .. } => (forge, api),
+            kind => panic!("{kind:?}"),
+        };
+        assert_eq!(api("https://github.com/a/b"), (Forge::GitHub, "https://api.github.com/repos/a/b".into()));
+        assert_eq!(api("https://codeberg.org/a/b"), (Forge::Codeberg, "https://codeberg.org/api/v1/repos/a/b".into()));
+        assert_eq!(api("https://gitea.com/a/b"), (Forge::Gitea, "https://gitea.com/api/v1/repos/a/b".into()));
+    }
+
+    /// Codeberg's answer (Forgejo's, as Gitea's) has no checksums: its
+    /// file's id tells.
+    #[test]
+    fn a_codeberg_release_is_read_as_githubs_is() {
+        let answer: serde_json::Value = serde_json::from_str(
+            r#"{"id":13788204,"tag_name":"v17.0.2","html_url":"https://codeberg.org/a/b/releases/tag/v17.0.2",
+                "draft":false,"prerelease":false,"published_at":"2026-11-18T19:33:02+01:00",
+                "assets":[{"id":2251269,"name":"App-17.0.2-x86_64.AppImage","size":122786344,
+                           "browser_download_url":"https://codeberg.org/a/b/releases/download/v17.0.2/App-17.0.2-x86_64.AppImage",
+                           "type":"attachment"}]}"#,
+        )
+        .unwrap();
+        let release = pick(&answer, Some("App-*-x86_64.AppImage")).unwrap();
+        assert_eq!((release.version.as_str(), release.asset_id, release.size), ("17.0.2", Some(2251269), 122786344));
+        assert_eq!(release.page.as_deref(), Some("https://codeberg.org/a/b/releases/tag/v17.0.2"));
+        assert_eq!((release.sha256, release.sha512, release.sha1), (None, None, None));
     }
 
     /// An app with these versions: `(name, sha256, asset id)`.
@@ -779,18 +867,18 @@ mod tests {
             release("v2.1-beta1", true, false, "App-2.1-beta1-x86_64.AppImage"),
             release("v2.0", false, false, "App-2.0-x86_64.AppImage"),
         ];
-        let found = newest_with_file(&releases, pattern).unwrap();
+        let found = newest_with_file(Forge::GitHub, &releases, pattern).unwrap();
         assert_eq!((found.version.as_str(), found.file_name.as_str()), ("2.1-beta1", "App-2.1-beta1-x86_64.AppImage"), "not a draft, and with its file");
-        assert!(newest_with_file(&releases[1..2], pattern).unwrap_err().contains("2.1-beta2"), "why the newest has none");
-        assert!(newest_with_file(&[], pattern).unwrap_err().contains("no published release"));
+        assert!(newest_with_file(Forge::GitHub, &releases[1..2], pattern).unwrap_err().contains("2.1-beta2"), "why the newest has none");
+        assert!(newest_with_file(Forge::GitHub, &[], pattern).unwrap_err().contains("no published release"));
 
         // Only GitHub's count: it's the only source with pre-releases.
         let mut app = sample(&[("1.0", None, None)]);
         app.source_url = Some("https://github.com/owner/app".into());
         app.pre_releases = true;
-        assert!(matches!(Source::of(&app).unwrap().kind, SourceKind::GitHub { pre_releases: true, .. }));
+        assert!(matches!(Source::of(&app).unwrap().kind, SourceKind::Repository { pre_releases: true, .. }));
         app.pre_releases = false;
-        assert!(matches!(Source::of(&app).unwrap().kind, SourceKind::GitHub { pre_releases: false, .. }));
+        assert!(matches!(Source::of(&app).unwrap().kind, SourceKind::Repository { pre_releases: false, .. }));
         let feed = Source::of_url("https://example.com/latest-linux.yml", None).unwrap().with_pre_releases(true);
         assert!(matches!(feed.kind, SourceKind::Feed(_)));
     }

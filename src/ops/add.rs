@@ -130,7 +130,7 @@ fn plan_with_choices(state: &State, addition: &Addition, choices: AddChoices) ->
     if let Some(version) = choices.version {
         details.version = state::check_folder_name(&version).map_err(|e| format!("Version: {e}"))?;
     }
-    // Any page of a GitHub repository means the repository.
+    // Any page of a repository means the repository.
     if let Some(url) = choices.source_url {
         details.source_url = Some(releases::source_address(&url).unwrap_or(url));
     }

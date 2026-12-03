@@ -651,7 +651,7 @@ pub(super) fn optional_row(
             let text = row.text().trim().to_string();
             let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), setting((!text.is_empty()).then_some(text)));
             ctx.report(result);
-            // Shown as it was saved (a GitHub page as its repository), or as
+            // Shown as it was saved (a repository's page as the repository), or as
             // it still is, if it couldn't be.
             after();
         }

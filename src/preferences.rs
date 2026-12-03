@@ -125,7 +125,7 @@ fn versions_group(ctx: &Ctx) -> adw::PreferencesGroup {
 fn updates_group(ctx: &Ctx) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Updates")
-        .description("Apps released on GitHub are checked for a newer release, and it's installed, in the background: also while Entwine is closed. Each app can override this on its page, which can also check and install now.")
+        .description("Apps with a source are checked for a newer release, and it's installed, in the background: also while Entwine is closed. Each app can override this on its page, which can also check and install now.")
         .build();
     let current = ctx.store.state.borrow().defaults.auto_update;
     let labels: Vec<&str> = AutoUpdate::ALL.iter().map(|s| s.label()).collect();

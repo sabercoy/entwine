@@ -180,7 +180,7 @@ pub fn show(
         app_id: entry("App ID", details.app_id.as_deref()),
         homepage: entry("Homepage", details.homepage_url.as_deref()),
         keywords: entry("Search keywords, separated by commas, semicolons or spaces", Some(&details.keywords.join(", "))),
-        source: entry("Source (GitHub, update feed or zsync file)", details.source_url.as_deref()),
+        source: entry("Source (repository, update feed or zsync file)", details.source_url.as_deref()),
         pattern: entry("Release file pattern", details.asset_pattern.as_deref()),
         auto_update: override_row(
             "Auto update",
@@ -285,7 +285,7 @@ pub fn show(
     let updates = adw::PreferencesGroup::builder()
         .title("Updates")
         .description(
-            "Where new versions are published. With a GitHub repository, an update feed (a …-linux.yml address) \
+            "Where new versions are published. With a GitHub or Codeberg repository, an update feed (a …-linux.yml address) \
              or a zsync file (a ….zsync address), \
              its page in the Library can check for and install the latest version. The pattern picks the release's \
              file, with * for the version.",
@@ -482,7 +482,7 @@ impl Form {
             name: name?,
             version: version?,
             app_id: optional(&self.app_id),
-            // Any page of a GitHub repository means the repository, so a
+            // Any page of a repository means the repository, so a
             // pasted link to its Releases page works too.
             source_url: optional(&self.source).map(|url| source_address(&url).unwrap_or(url)),
             asset_pattern: optional(&self.pattern),

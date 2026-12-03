@@ -95,8 +95,8 @@ enum Command {
         /// folder (e.g. bin/app)
         #[arg(long)]
         program: Option<String>,
-        /// Its GitHub repository, or an update feed (a …-linux.yml address),
-        /// for updates
+        /// Its GitHub or Codeberg repository, an update feed (a …-linux.yml
+        /// address) or a zsync file (a ….zsync address), for updates
         #[arg(long)]
         source: Option<String>,
         /// Which of a release's files is the app's, with * for the version
@@ -230,9 +230,9 @@ An app's options (entwine set APP SETTING VALUE):
                    $ENTWINE_DATA_FOLDER and $ENTWINE_VERSION_FOLDER are its
                    data folder and its version's folder, e.g.
                    'SAVES=\"$ENTWINE_DATA_FOLDER\" %command%'
-  source           its GitHub repository, an update feed (an address of a
-                   …-linux.yml file) or a zsync file (an address of a
-                   ….zsync file), for updates (none for none)
+  source           its GitHub or Codeberg repository, an update feed (an
+                   address of a …-linux.yml file) or a zsync file (an
+                   address of a ….zsync file), for updates (none for none)
   pattern          which of a release's files is its, with * for the version (none for none)
   homepage         a link (none for none)
   desktop-entry    yes or no: whether Entwine makes it a desktop entry file, for
@@ -245,7 +245,7 @@ An app's options (entwine set APP SETTING VALUE):
   unpack           yes or no, for an AppImage: whether its versions are unpacked
                    into their folders and run from there, without FUSE (yes
                    unpacks the versions it has, too)
-  pre-releases     yes or no, for an app released on GitHub: whether its
+  pre-releases     yes or no, for an app released in a repository: whether its
                    updates include pre-releases";
 
 /// The arguments to hand on (see `prepare`), and whether they're a
@@ -400,7 +400,7 @@ pub fn run(app: &gio::Application, cmdline: &gio::ApplicationCommandLine, shared
                         out.0.print_literal(&recipe.to_json());
                         Ok(None)
                     }
-                    None => Err(format!("“{name}” has no recipe: its source isn't a GitHub repository, an update feed or a zsync file, so there'd be nothing to download")),
+                    None => Err(format!("“{name}” has no recipe: its source isn't a GitHub or Codeberg repository, an update feed or a zsync file, so there'd be nothing to download")),
                 },
                 Ok(app) => {
                     out.out(&show(&state, app.as_deref()));

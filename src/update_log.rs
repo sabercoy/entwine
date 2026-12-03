@@ -107,7 +107,7 @@ pub struct Entry {
     pub file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    /// The release's page on GitHub.
+    /// The release's page on its repository's site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_url: Option<String>,
     /// Installed, but this version still runs (it's pinned, or newer).
