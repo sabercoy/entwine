@@ -89,6 +89,9 @@ pub struct Metadata {
     /// What its window's called, where its own `.desktop` file may be wrong
     /// (see `App::window_class`).
     pub window_class: Option<String>,
+    /// Its own update information asks for pre-releases too (see
+    /// `App::pre_releases`).
+    pub pre_releases: bool,
 }
 
 /// Raw PNG/SVG bytes. A wrapper so debug output prints the size, not every byte.

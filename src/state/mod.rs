@@ -423,6 +423,12 @@ pub struct App {
     /// version that can't is unpacked even with it off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unpack: bool,
+    /// Updates from its GitHub releases include pre-releases (see
+    /// `releases::Source`): for an app that only publishes them, or to get
+    /// its betas. Starts on for an AppImage whose own update information
+    /// asks for them (`latest-pre`, `latest-all`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_releases: bool,
     /// The last attempt to install an update failed: a scheduled update
     /// tries again at its next run, however recently it was checked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

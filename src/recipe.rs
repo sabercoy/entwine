@@ -80,6 +80,9 @@ pub struct Recipe {
     /// only if it can't run as it is on the computer it's added on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpack: Option<bool>,
+    /// Whether its updates include pre-releases (see `App::pre_releases`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_releases: Option<bool>,
     /// The release downloaded for it (not part of a recipe), with the
     /// SHA-256 of what was downloaded.
     #[serde(skip)]
@@ -169,6 +172,7 @@ impl Recipe {
             desktop_entry: (app.desktop_entry && app.kind != crate::state::AppType::AppImage).then_some(true),
             // (Only on: off, it's unpacked anyway where it can't run as it is.)
             unpack: app.unpack.then_some(true),
+            pre_releases: app.pre_releases.then_some(true),
             release: None,
             icon: None,
         })
@@ -227,6 +231,9 @@ impl Recipe {
         }
         // (Off, it's still unpacked where it can't run as it is.)
         details.unpack |= self.unpack == Some(true);
+        if let Some(on) = self.pre_releases {
+            details.pre_releases = on;
+        }
     }
 
     /// What the form should point out before it's added, as (setting,
@@ -238,6 +245,10 @@ impl Recipe {
         }
         if let Some(run_in) = self.run_in.filter(|run_in| *run_in != RunIn::Home) {
             review.push(("Run in", run_in.label().to_string()));
+        }
+        // (What's installed: betas and test builds too.)
+        if self.pre_releases == Some(true) {
+            review.push(("Updates", "Include pre-releases".to_string()));
         }
         review
     }
@@ -319,6 +330,16 @@ mod tests {
         let mut details = Details::default();
         Recipe::of(&unpacked).unwrap().apply(&mut details);
         assert!(details.unpack, "and is when it's added");
+
+        // Pre-releases: carried along, and pointed out before it's added.
+        assert_eq!(recipe.pre_releases, None);
+        let betas = App { pre_releases: true, ..app.clone() };
+        let recipe = Recipe::parse(&Recipe::of(&betas).unwrap().to_json()).unwrap();
+        assert_eq!(recipe.pre_releases, Some(true));
+        assert!(recipe.to_review().contains(&("Updates", "Include pre-releases".to_string())));
+        let mut details = Details::default();
+        recipe.apply(&mut details);
+        assert!(details.pre_releases);
 
         // One updated from a feed: the feed says which file, so no pattern's
         // made up (its version's an unpacked AppImage's folder, besides).

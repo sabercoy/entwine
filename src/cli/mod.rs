@@ -244,7 +244,9 @@ An app's options (entwine set APP SETTING VALUE):
                    \"photo, editor\" (none for none)
   unpack           yes or no, for an AppImage: whether its versions are unpacked
                    into their folders and run from there, without FUSE (yes
-                   unpacks the versions it has, too)";
+                   unpacks the versions it has, too)
+  pre-releases     yes or no, for an app released on GitHub: whether its
+                   updates include pre-releases";
 
 /// The arguments to hand on (see `prepare`), and whether they're a
 /// command, rather than just opening the window.
@@ -549,6 +551,7 @@ fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setti
         "terminal" => Setting::Terminal(yes_no()?),
         "keywords" => Setting::Keywords(none_or().map(|words| crate::state::parse_keywords(&words)).unwrap_or_default()),
         "unpack" => Setting::Unpack(yes_no()?),
+        "pre-releases" => Setting::PreReleases(yes_no()?),
         _ => return Err(format!("There's no setting “{setting}” (see entwine set --help)")),
     })
 }
@@ -579,7 +582,8 @@ fn change(state: &mut State, command: Command, renamed: &mut Option<(String, Str
                 _ => unreachable!("clap takes 2 or 3"),
             };
             const LIBRARY_ONLY: [&str; 3] = ["when-added", "make-executable", "layout"];
-            const APP_ONLY: [&str; 10] = ["executable", "run-in", "launch-options", "source", "pattern", "homepage", "desktop-entry", "terminal", "keywords", "unpack"];
+            const APP_ONLY: [&str; 11] =
+                ["executable", "run-in", "launch-options", "source", "pattern", "homepage", "desktop-entry", "terminal", "keywords", "unpack", "pre-releases"];
             if app.is_some() && LIBRARY_ONLY.contains(&setting.as_str()) {
                 return Err(format!("“{setting}” is the library's setting, for every app: leave out the app"));
             }

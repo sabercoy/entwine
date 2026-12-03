@@ -104,6 +104,9 @@ pub(super) fn show(state: &State, name: Option<&str>) -> String {
     if app.kind == crate::state::AppType::AppImage {
         lines.push(format!("unpack:           {}", if app.unpack { "yes" } else { "no" }));
     }
+    if app.source_url.as_deref().and_then(crate::releases::github_repo).is_some() {
+        lines.push(format!("pre-releases:     {}", if app.pre_releases { "yes" } else { "no" }));
+    }
     if let Some(app_id) = &app.app_id {
         lines.push(format!("App ID:           {app_id}"));
     }

@@ -3,7 +3,9 @@
 //! zsync file.
 //!
 //! - GitHub: only the latest release counts (GitHub's "latest": not a
-//!   draft or a pre-release). Its file is picked by the app's
+//!   draft or a pre-release), or for an app that includes pre-releases
+//!   (see `App::pre_releases`), the newest release with a file for it,
+//!   pre-release or not. Its file is picked by the app's
 //!   `assetPattern`, or else by the name of the newest installed file with
 //!   its version swapped for `*`.
 //! - An updater feed: the `latest-linux.yml` (say) that Electron's updater
@@ -85,8 +87,9 @@ pub struct Source {
 
 #[derive(Debug, Clone)]
 enum SourceKind {
-    /// GitHub's API address for the repository's latest release.
-    GitHub(String),
+    /// GitHub's API address for the repository (`…/repos/owner/repo`),
+    /// and whether pre-releases count.
+    GitHub { repo: String, pre_releases: bool },
     /// An updater feed's address (see `Feed`).
     Feed(String),
     /// A zsync file's address (see `Zsync`).
@@ -105,15 +108,24 @@ impl Source {
         // (A feed or a zsync file says which file is its AppImage: no
         // pattern's needed.)
         let pattern = app.asset_pattern.clone().or_else(|| github_repo(url).map(|_| default_pattern(newest)));
-        Source::of_url(url, pattern).ok_or(NOT_A_SOURCE)
+        Ok(Source::of_url(url, pattern).ok_or(NOT_A_SOURCE)?.with_pre_releases(app.pre_releases))
+    }
+
+    /// Pre-releases count too (see `App::pre_releases`): for GitHub, the
+    /// only source that has them.
+    pub fn with_pre_releases(mut self, on: bool) -> Source {
+        if let SourceKind::GitHub { pre_releases, .. } = &mut self.kind {
+            *pre_releases = on;
+        }
+        self
     }
 
     /// For a source's address (see `source_address`), and the pattern its
     /// app's file has, if it's known. `None`: it isn't one.
     pub fn of_url(url: &str, pattern: Option<String>) -> Option<Source> {
         if let Some(repo) = github_repo(url) {
-            let api_url = repo.replacen("https://github.com/", "https://api.github.com/repos/", 1) + "/releases/latest";
-            return Some(Source { kind: SourceKind::GitHub(api_url), pattern });
+            let repo = repo.replacen("https://github.com/", "https://api.github.com/repos/", 1);
+            return Some(Source { kind: SourceKind::GitHub { repo, pre_releases: false }, pattern });
         }
         if is_zsync(url) {
             return Some(Source { kind: SourceKind::Zsync(url.to_string()), pattern });
@@ -187,27 +199,64 @@ pub fn github_repo(url: &str) -> Option<String> {
 /// only the release's description (or the feed), not the file.
 pub async fn latest(source: &Source) -> Result<Release, String> {
     match &source.kind {
-        SourceKind::GitHub(api_url) => latest_on_github(api_url, source.pattern.as_deref()).await,
+        SourceKind::GitHub { repo, pre_releases } => latest_on_github(repo, *pre_releases, source.pattern.as_deref()).await,
         SourceKind::Feed(url) => latest_in_feed(url, source.pattern.as_deref()).await,
         SourceKind::Zsync(url) => latest_from_zsync(url).await,
     }
 }
 
-async fn latest_on_github(api_url: &str, pattern: Option<&str>) -> Result<Release, String> {
+/// How many of a repository's newest releases are looked through for one
+/// with the app's file, when pre-releases count (GitHub's one page).
+const RELEASES_LOOKED_AT: usize = 30;
+
+/// The latest release on GitHub (see `pick`): its "latest", a full
+/// release, or with `pre_releases`, the newest with a file for the app.
+async fn latest_on_github(repo: &str, pre_releases: bool, pattern: Option<&str>) -> Result<Release, String> {
+    let api_url = match pre_releases {
+        true => format!("{repo}/releases?per_page={RELEASES_LOOKED_AT}"),
+        false => format!("{repo}/releases/latest"),
+    };
+    let body = github_get(&api_url, pre_releases).await?;
+    let answer: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("GitHub's answer couldn't be read: {e}"))?;
+    if !pre_releases {
+        return pick(&answer, pattern);
+    }
+    newest_with_file(answer.as_array().map(Vec::as_slice).unwrap_or_default(), pattern)
+}
+
+/// Of releases, newest first (as GitHub lists them), the first that isn't
+/// a draft and has the app's file (see `pick`). If none has, why the
+/// newest hasn't.
+fn newest_with_file(releases: &[serde_json::Value], pattern: Option<&str>) -> Result<Release, String> {
+    let mut first_problem = None;
+    for release in releases.iter().filter(|release| release["draft"].as_bool() != Some(true)) {
+        match pick(release, pattern) {
+            Ok(found) => return Ok(found),
+            Err(why) => {
+                first_problem.get_or_insert(why);
+            }
+        }
+    }
+    Err(first_problem.unwrap_or_else(|| "GitHub has no published release for it".into()))
+}
+
+/// GitHub's answer at `api_url`, or why there isn't one. `listing`: it's
+/// the list of releases, not the latest full one.
+async fn github_get(api_url: &str, listing: bool) -> Result<glib::Bytes, String> {
     let message = soup::Message::new("GET", api_url).map_err(|e| e.to_string())?;
     if let Some(headers) = message.request_headers() {
         headers.append("Accept", "application/vnd.github+json");
     }
     let body = session().send_and_read_future(&message, glib::Priority::DEFAULT).await.map_err(|e| e.to_string())?;
     match message.status().into_glib() {
-        200 => {}
-        404 => return Err("GitHub has no published release for it".into()),
+        200 => Ok(body),
+        404 if listing => Err("GitHub has no such repository".into()),
+        // (GitHub's "latest" is never a pre-release.)
+        404 => Err("GitHub has no full release for it: if it only publishes pre-releases, turn on Include pre-releases".into()),
         // Without signing in, GitHub allows 60 checks an hour.
-        403 | 429 => return Err("GitHub's limit on checks was reached; try again in an hour".into()),
-        code => return Err(format!("GitHub answered “{code} {}”", message.reason_phrase().unwrap_or_default())),
+        403 | 429 => Err("GitHub's limit on checks was reached; try again in an hour".into()),
+        code => Err(format!("GitHub answered “{code} {}”", message.reason_phrase().unwrap_or_default())),
     }
-    let release: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("GitHub's answer couldn't be read: {e}"))?;
-    pick(&release, pattern)
 }
 
 /// The most a feed is read: feeds are small, and anything bigger is
@@ -714,6 +763,38 @@ mod tests {
     }
 
     /// An app with these versions: `(name, sha256, asset id)`.
+    #[test]
+    fn with_pre_releases_the_newest_release_with_a_file_counts() {
+        let release = |tag: &str, pre: bool, draft: bool, file: &str| {
+            serde_json::json!({
+                "tag_name": tag, "prerelease": pre, "draft": draft, "published_at": "2026-12-01T00:00:00Z",
+                "assets": [{ "id": 1, "name": file, "browser_download_url": format!("https://example.org/{file}"), "size": 10 }],
+            })
+        };
+        let pattern = Some("App-*-x86_64.AppImage");
+        // Newest first, as GitHub lists them.
+        let releases = [
+            release("v3.0-draft", false, true, "App-3.0-x86_64.AppImage"),
+            release("v2.1-beta2", true, false, "App-2.1-beta2-aarch64.AppImage"),
+            release("v2.1-beta1", true, false, "App-2.1-beta1-x86_64.AppImage"),
+            release("v2.0", false, false, "App-2.0-x86_64.AppImage"),
+        ];
+        let found = newest_with_file(&releases, pattern).unwrap();
+        assert_eq!((found.version.as_str(), found.file_name.as_str()), ("2.1-beta1", "App-2.1-beta1-x86_64.AppImage"), "not a draft, and with its file");
+        assert!(newest_with_file(&releases[1..2], pattern).unwrap_err().contains("2.1-beta2"), "why the newest has none");
+        assert!(newest_with_file(&[], pattern).unwrap_err().contains("no published release"));
+
+        // Only GitHub's count: it's the only source with pre-releases.
+        let mut app = sample(&[("1.0", None, None)]);
+        app.source_url = Some("https://github.com/owner/app".into());
+        app.pre_releases = true;
+        assert!(matches!(Source::of(&app).unwrap().kind, SourceKind::GitHub { pre_releases: true, .. }));
+        app.pre_releases = false;
+        assert!(matches!(Source::of(&app).unwrap().kind, SourceKind::GitHub { pre_releases: false, .. }));
+        let feed = Source::of_url("https://example.com/latest-linux.yml", None).unwrap().with_pre_releases(true);
+        assert!(matches!(feed.kind, SourceKind::Feed(_)));
+    }
+
     fn sample(versions: &[(&str, Option<&str>, Option<u64>)]) -> App {
         serde_json::from_value(serde_json::json!({
             "name": "App",

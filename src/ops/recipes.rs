@@ -21,7 +21,9 @@ pub fn added_from(state: &State, recipe: &Recipe) -> Option<String> {
 /// release (and what was downloaded's SHA-256) and the icon (or why it
 /// couldn't be fetched) kept in `recipe`.
 pub async fn fetch_recipe(recipe: &mut Recipe, status: impl Fn(&str)) -> Result<PathBuf, String> {
-    let source = releases::Source::of_url(&recipe.source_url, recipe.asset_pattern.clone()).ok_or(releases::NOT_A_SOURCE)?;
+    let source = releases::Source::of_url(&recipe.source_url, recipe.asset_pattern.clone())
+        .ok_or(releases::NOT_A_SOURCE)?
+        .with_pre_releases(recipe.pre_releases == Some(true));
     let release = releases::latest(&source).await?;
     status(&format!("Downloading {}…", release.file_name));
     let progress = |fraction: f64| status(&format!("Downloading {}… {:.0}%", release.file_name, fraction * 100.0));

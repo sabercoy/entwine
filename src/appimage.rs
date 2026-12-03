@@ -237,9 +237,11 @@ fn update_info(file: &File) -> Result<Option<String>, Error> {
 fn apply_update_info(meta: &mut Metadata, info: &str) {
     let parts: Vec<&str> = info.split('|').collect();
     match parts.as_slice() {
-        [method, owner, repo, _tag, pattern] if method.starts_with("gh-releases") => {
+        [method, owner, repo, tag, pattern] if method.starts_with("gh-releases") => {
             meta.source_url = Some(format!("https://github.com/{owner}/{repo}"));
             meta.asset_pattern = Some(pattern.trim_end_matches(".zsync").to_string());
+            // `latest` is the latest full release; these take pre-releases too.
+            meta.pre_releases = matches!(*tag, "latest-pre" | "latest-all");
         }
         ["zsync", url] => meta.source_url = Some(url.to_string()),
         _ => {}
@@ -679,6 +681,19 @@ mod tests {
         assert_eq!(needs_missing_fuse(&old), !fuse2_here());
         assert!(!loads_libfuse2(Path::new("/nonexistent")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_information_can_ask_for_pre_releases() {
+        let read = |info: &str| {
+            let mut meta = Metadata::default();
+            apply_update_info(&mut meta, info);
+            meta
+        };
+        let latest = read("gh-releases-zsync|probono|AppImages|latest|Subsurface-*x86_64.AppImage.zsync");
+        assert_eq!((latest.source_url.as_deref(), latest.pre_releases), (Some("https://github.com/probono/AppImages"), false));
+        assert!(read("gh-releases-zsync|owner|app|latest-pre|App-*.AppImage.zsync").pre_releases);
+        assert!(read("gh-releases-zsync|owner|app|latest-all|App-*.AppImage.zsync").pre_releases);
     }
 
     #[test]

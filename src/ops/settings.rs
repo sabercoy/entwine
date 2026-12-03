@@ -33,6 +33,9 @@ pub enum Setting {
     /// unpacks only the versions added from then on: `unpack_versions`
     /// does the rest.
     Unpack(bool),
+    /// Updates from its GitHub releases include pre-releases (see
+    /// `App::pre_releases`).
+    PreReleases(bool),
 }
 
 impl Setting {
@@ -55,6 +58,7 @@ impl Setting {
             Setting::Terminal(_) => "whether it opens in a terminal",
             Setting::Keywords(_) => "search keywords",
             Setting::Unpack(_) => "whether its AppImages are unpacked",
+            Setting::PreReleases(_) => "whether its updates include pre-releases",
         }
     }
 
@@ -122,6 +126,10 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::Unpack(false) => {
             format!("New versions of “{name}” stay AppImages now, unless they can't run here as they are; those unpacked stay unpacked")
         }
+        Setting::PreReleases(true) => format!("Updates of “{name}” include pre-releases now"),
+        Setting::PreReleases(false) => {
+            format!("Updates of “{name}” are full releases only now (a pre-release it has stays, until a newer full release replaces it)")
+        }
         Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     });
     // Checked before anything changes.
@@ -157,6 +165,7 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::Terminal(on) => app.open_in_terminal = on,
         Setting::Keywords(words) => app.keywords = crate::state::merge_keywords([words]),
         Setting::Unpack(on) => app.unpack = on,
+        Setting::PreReleases(on) => app.pre_releases = on,
         Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     }
     let auto_update = matches!(setting_kind, SettingKind::AutoUpdate);

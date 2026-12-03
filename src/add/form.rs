@@ -502,6 +502,8 @@ impl Form {
             desktop_entry: None,
             // (Hidden, and off, for anything else.)
             unpack: self.unpack.is_visible() && self.unpack.is_active(),
+            // Set by `evaluate`, from the job.
+            pre_releases: false,
         })
     }
 
@@ -524,6 +526,8 @@ impl Form {
         details.sha256 = job.addition.archive.as_ref().map(|archive| archive.sha256.clone());
         // (Not in the form: the recipe's, if it says.)
         details.desktop_entry = job.recipe.as_ref().and_then(|recipe| recipe.desktop_entry);
+        // (Nor this: the recipe's, else what the file's update information asks.)
+        details.pre_releases = job.recipe.as_ref().and_then(|recipe| recipe.pre_releases).unwrap_or(job.info().meta.pre_releases);
         let own = job.location.borrow();
         if let (Some(own), Some(overrides)) = (own.as_ref(), details.overrides.as_mut()) {
             overrides.library_location = Some(own.path.clone());

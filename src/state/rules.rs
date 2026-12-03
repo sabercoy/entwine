@@ -170,6 +170,9 @@ pub struct Details {
     /// AppImage added on its own: one that comes with other files, or in a
     /// folder, is added as it is.
     pub unpack: bool,
+    /// Its updates include pre-releases, for a new app (see
+    /// `App::pre_releases`).
+    pub pre_releases: bool,
 }
 
 impl Details {
@@ -196,6 +199,7 @@ impl Details {
             sha256: None,
             desktop_entry: None,
             unpack: info.needs_missing_fuse,
+            pre_releases: info.meta.pre_releases,
         }
     }
 }
@@ -816,6 +820,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         last_checked: None,
         retry_update: false,
         older_file: None,
+        pre_releases: details.pre_releases,
         // (Programs without a window, a server say, would be in the app
         // launcher for nothing: see `Inspection::windowed`.)
         desktop_entry: details.desktop_entry.unwrap_or(kind == AppType::AppImage || info.windowed),

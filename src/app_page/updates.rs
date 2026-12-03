@@ -67,6 +67,26 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
     group.add(&source);
     group.add(&super::optional_row(ctx, &name, "Release file pattern", app.asset_pattern.as_deref(), ops::Setting::Pattern, false, &changed));
 
+    // Only GitHub releases can be pre-releases.
+    let pre_releases = adw::SwitchRow::builder()
+        .title("Include pre-releases")
+        .subtitle("Betas and test builds too: for an app that only publishes those, or to try what's next")
+        .active(app.pre_releases)
+        .visible(app.source_url.as_deref().and_then(releases::github_repo).is_some())
+        .build();
+    pre_releases.connect_active_notify(glib::clone!(
+        #[strong] ctx,
+        #[strong] name,
+        #[strong] changed,
+        move |row| {
+            let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), ops::Setting::PreReleases(row.is_active()));
+            if ctx.report(result) {
+                changed();
+            }
+        }
+    ));
+    group.add(&pre_releases);
+
     // The first choice ("Default") means "use the global setting".
     let auto = override_row(
         "Auto update",
