@@ -344,6 +344,10 @@ pub async fn install(store: &Store, info: &Inspection, mut plan: Plan, items: &[
         outcome => format!("Not added: {}", refused(outcome, &name, &version, None).unwrap_or_default()),
     });
     done.problems.append(&mut problems);
+    // Added, though it's for another processor: said, as it likely won't run.
+    if added && let Some(warning) = crate::inspect::processor_warning(info.processor) {
+        done.problems.push(format!("“{name}” {version}: {warning}"));
+    }
     // Versions the version limit removed go to the Trash, not straight to deletion.
     let mut trashed = Vec::new();
     for folder in &committed.retired {

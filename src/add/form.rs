@@ -651,12 +651,24 @@ fn hero(ctx: &Ctx, job: &Job, chosen: &Rc<RefCell<Option<Vec<u8>>>>, recipe_icon
             .build(),
     );
     hero.append(&gtk::Label::builder().label(&facts).css_classes(["dim-label"]).build());
+    if let Some(warning) = crate::inspect::processor_warning(info.processor) {
+        hero.append(&processor_warning_label(&warning));
+    }
     if let Some(summary) = &info.meta.summary {
         hero.append(&gtk::Label::builder().label(summary).wrap(true).justify(gtk::Justification::Center).build());
     }
     let group = adw::PreferencesGroup::new();
     group.add(&hero);
     group
+}
+
+/// A warning that a program is for another processor (see
+/// `inspect::processor_warning`), under its name: here and on its page.
+pub fn processor_warning_label(warning: &str) -> gtk::Box {
+    let line = gtk::Box::builder().spacing(6).halign(gtk::Align::Center).css_classes(["warning"]).build();
+    line.append(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+    line.append(&gtk::Label::builder().label(warning).wrap(true).justify(gtk::Justification::Center).build());
+    line
 }
 
 /// The icon the app will have: the one fetched for its recipe

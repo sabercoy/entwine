@@ -173,6 +173,11 @@ fn fill_app_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
     hero.append(&icon_editor(ctx, &state, app, &reload));
     hero.append(&gtk::Label::builder().label(name).css_classes(["title-1"]).wrap(true).build());
     hero.append(&gtk::Label::builder().label(summary(app)).css_classes(["dim-label"]).wrap(true).build());
+    // Its active version is for another processor: it likely won't run.
+    let processor = app.active().and_then(|version| state.version_file(name, version)).and_then(|file| crate::inspect::processor_of(&file));
+    if let Some(warning) = crate::inspect::processor_warning(processor) {
+        hero.append(&crate::add::form::processor_warning_label(&warning));
+    }
     hero.append(&launch_button(ctx, &state, app));
     let hero_group = adw::PreferencesGroup::new();
     hero_group.add(&hero);

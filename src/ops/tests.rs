@@ -746,6 +746,41 @@ fn an_update_from_a_zsync_file_is_known_by_its_sha1_and_versioned_by_its_file() 
 }
 
 #[test]
+fn a_program_for_another_processor_is_added_with_a_warning() {
+    let (root, _, state) = script_and_library("processor");
+    let store = Store { state: Rc::new(RefCell::new(state)), ..Default::default() };
+    // A fake AppImage whose runtime says it's for `machine` (its ELF
+    // header's `e_machine`, little-endian, at 18).
+    let appimage = |name: &str, machine: u16| {
+        let path = root.join(name);
+        crate::appimage::write_fake(&path, b"", &[("AppRun", b"#!/bin/sh\n", 0o755)], &[]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let (this, other) = match std::env::consts::ARCH {
+        "aarch64" => (0xb7, 0x3e),
+        _ => (0x3e, 0xb7),
+    };
+    let add = |path: &Path, name: &str| {
+        let choices = AddChoices { name: Some(name.into()), ..Default::default() };
+        let AddPlan { info, plan, items, action, .. } = plan_add(&store.state.borrow(), &[path.to_path_buf()], choices).unwrap();
+        glib::MainContext::new().block_on(install(&store, &info, plan, &items, action, |_| {})).unwrap().done
+    };
+    let ours = add(&appimage("Ours.AppImage", this), "Ours");
+    assert!(ours.problems.is_empty(), "{:?}", ours.problems);
+    let theirs = add(&appimage("Theirs.AppImage", other), "Theirs");
+    assert_eq!(theirs.problems.len(), 1, "added, with a warning");
+    assert!(theirs.problems[0].starts_with("“Theirs”") && theirs.problems[0].contains("likely won't run here"), "{:?}", theirs.problems);
+    let state = store.state.borrow();
+    let file = state.version_file("Theirs", state.app("Theirs").unwrap().active().unwrap()).unwrap();
+    assert!(crate::inspect::processor_warning(crate::inspect::processor_of(&file)).is_some(), "its page says so too");
+    drop(state);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn updates_are_logged_and_a_failed_one_is_tried_again() {
     use crate::update_log::{self, Kind, Origin, Stage};
     let (root, script, state) = script_and_library("update-log");

@@ -114,7 +114,69 @@ pub struct Inspection {
     /// For AppImages: it can't run here as it is, only unpacked (see
     /// `appimage::needs_missing_fuse`).
     pub needs_missing_fuse: bool,
+    /// For programs (and AppImages, by their runtime): the processor it's
+    /// built for, as Rust names them (`x86_64`, `aarch64`...; see
+    /// `processor`), if it says one Entwine knows.
+    pub processor: Option<&'static str>,
     pub meta: Metadata,
+}
+
+/// The processor a program is built for, from its ELF header (`e_machine`,
+/// with its 32- or 64-bit class), named as Rust names processors
+/// (`std::env::consts::ARCH`). `None`: not a program, or one for a
+/// processor Entwine doesn't know.
+fn processor(header: &[u8]) -> Option<&'static str> {
+    if !header.starts_with(b"\x7fELF") || header.len() < 20 {
+        return None;
+    }
+    let bits64 = header[4] == 2;
+    let machine = match header[5] {
+        1 => u16::from_le_bytes([header[18], header[19]]),
+        2 => u16::from_be_bytes([header[18], header[19]]),
+        _ => return None,
+    };
+    Some(match (machine, bits64) {
+        (0x3e, true) => "x86_64",
+        (0x03, false) => "x86",
+        (0xb7, true) => "aarch64",
+        (0x28, false) => "arm",
+        (0xf3, true) => "riscv64",
+        (0x15, true) => "powerpc64",
+        (0x16, true) => "s390x",
+        (0x102, true) => "loongarch64",
+        _ => return None,
+    })
+}
+
+/// The processor the program at `path` is built for (see `processor`).
+pub fn processor_of(path: &Path) -> Option<&'static str> {
+    processor(&read_header(path).ok()?)
+}
+
+/// A processor (as `processor` names it), as people know it.
+pub fn processor_label(processor: &str) -> String {
+    match processor {
+        "x86_64" => "64-bit PC (x86-64)".into(),
+        "x86" => "32-bit PC (x86)".into(),
+        "aarch64" => "64-bit ARM (aarch64)".into(),
+        "arm" => "32-bit ARM".into(),
+        "riscv64" => "RISC-V (riscv64)".into(),
+        "powerpc64" => "POWER (ppc64)".into(),
+        "s390x" => "IBM Z (s390x)".into(),
+        "loongarch64" => "LoongArch (loongarch64)".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Why a program for `processor` likely won't run here, if it's not this
+/// computer's: said where it's added, on its page, and when it won't start.
+pub fn processor_warning(processor: Option<&str>) -> Option<String> {
+    let processor = processor.filter(|processor| *processor != std::env::consts::ARCH)?;
+    Some(format!(
+        "It's built for a {} computer, and this one is a {}: it likely won't run here",
+        processor_label(processor),
+        processor_label(std::env::consts::ARCH)
+    ))
 }
 
 /// Libraries only a program with a window uses (the start of their file
@@ -182,6 +244,7 @@ pub fn inspect_as(path: &Path, folder: Option<&str>) -> io::Result<Inspection> {
         interpreter: if kind == Kind::Script { interpreter(&header) } else { None },
         windowed: kind == Kind::Elf && uses_window(path),
         needs_missing_fuse: kind == Kind::AppImage && appimage::needs_missing_fuse(path),
+        processor: processor(&header),
         meta,
     })
 }
@@ -272,6 +335,38 @@ pub fn fill(slot: &mut Option<String>, value: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_programs_processor_is_in_its_header() {
+        // An ELF header's start: class (32/64-bit), byte order, then its
+        // `e_machine` at 18.
+        let elf = |bits64: bool, big: bool, machine: u16| {
+            let mut header = vec![0u8; 64];
+            header[..4].copy_from_slice(b"\x7fELF");
+            header[4] = if bits64 { 2 } else { 1 };
+            header[5] = if big { 2 } else { 1 };
+            let bytes = if big { machine.to_be_bytes() } else { machine.to_le_bytes() };
+            header[18..20].copy_from_slice(&bytes);
+            header
+        };
+        assert_eq!(processor(&elf(true, false, 0x3e)), Some("x86_64"));
+        assert_eq!(processor(&elf(true, false, 0xb7)), Some("aarch64"));
+        assert_eq!(processor(&elf(false, false, 0x28)), Some("arm"));
+        assert_eq!(processor(&elf(false, false, 0x03)), Some("x86"));
+        assert_eq!(processor(&elf(true, true, 0x16)), Some("s390x"), "big-endian");
+        assert_eq!(processor(&elf(true, false, 0x9999)), None, "one Entwine doesn't know");
+        assert_eq!(processor(b"#!/bin/sh\n"), None, "not a program");
+        assert_eq!(processor(&[0x7f, b'E', b'L', b'F']), None, "cut short");
+
+        // This computer's: nothing to say. Another's: why it won't run.
+        let this = std::env::consts::ARCH;
+        let other = if this == "aarch64" { "x86_64" } else { "aarch64" };
+        assert_eq!(processor_warning(Some(this)), None);
+        assert_eq!(processor_warning(None), None);
+        let warning = processor_warning(Some(other)).unwrap();
+        assert!(warning.contains(&processor_label(other)) && warning.contains(&processor_label(this)) && warning.contains("won't run"), "{warning}");
+        assert_eq!(processor_label("aarch64"), "64-bit ARM (aarch64)");
+    }
 
     #[test]
     fn programs_with_a_window_are_told_apart() {

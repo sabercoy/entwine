@@ -35,15 +35,18 @@ pub fn launch(store: &Store, name: &str, args: &[String], quit_early: impl Fn(St
         let (command, folder) = launch_command(&state, app, args)?;
         // If it quits straight away, the likeliest reason: an AppImage that
         // can't mount itself here, or, for an app that came with other
-        // files, that it looks for them where it's started.
+        // files, that it looks for them where it's started. (Or before
+        // anything, that it's for another processor.)
+        let other_processor = app.active().and_then(|version| state.version_file(name, version)).and_then(|file| crate::inspect::processor_of(&file));
         let hint = match app.active() {
+            _ if let Some(warning) = crate::inspect::processor_warning(other_processor) => Some(format!(" · {warning}")),
             Some(version) if app.kind == AppType::AppImage && !version.unpacked && needs_missing_fuse(&state, name, version) => {
-                Some(" · It needs FUSE 2 (libfuse.so.2) to run as an AppImage, which this computer doesn't have: turn on Unpack on its page to run it without FUSE")
+                Some(" · It needs FUSE 2 (libfuse.so.2) to run as an AppImage, which this computer doesn't have: turn on Unpack on its page to run it without FUSE".to_string())
             }
             Some(version) if app.run_in != RunIn::Version => state
                 .core_folder(name, &version.version_name)
                 .is_some_and(|core| came_with_files(&core, &version.file_name))
-                .then_some(" · Try Run in: Version's folder, as it may need the files added with it"),
+                .then_some(" · Try Run in: Version's folder, as it may need the files added with it".to_string()),
             _ => None,
         };
         // (`launch_command` has checked these are there.)
