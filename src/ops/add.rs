@@ -52,16 +52,19 @@ pub async fn addition_for(paths: &[PathBuf], status: impl Fn(&str)) -> Result<Ad
         _ => return Addition::new(paths),
     };
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    status(&format!("Checking {name}…"));
+    let checking = |fraction: f64| status(&format!("Checking {name}… {:.0}%", fraction * 100.0));
+    let sha256 = files::checksums(&archive, &[glib::ChecksumType::Sha256], &checking).await.map_err(|e| format!("Couldn't read {name}: {e}"))?.remove(0);
     status(&format!("Unpacking {name}…"));
-    let sha256 = files::sha256(&archive).await.map_err(|e| format!("Couldn't read {name}: {e}"))?;
     static UNPACKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = UNPACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let scratch = releases::downloads().join(format!("unpacked-{}-{n}", std::process::id()));
     // Named like the archive: its name and version are guessed from that.
     let folder = scratch.join(crate::archive::stem(&name));
     let (from, into) = (archive.clone(), folder.clone());
-    let unpacked = gio::spawn_blocking(move || crate::archive::unpack(&from, &into)).await;
-    if let Err(why) = unpacked.unwrap_or_else(|_| Err(format!("Couldn't unpack {name}"))) {
+    let progress = |fraction: f64| status(&format!("Unpacking {name}… {:.0}%", fraction * 100.0));
+    let unpacked = files::with_progress(move |said| crate::archive::unpack(&from, &into, said), &progress).await;
+    if let Err(why) = unpacked.unwrap_or_else(|| Err(format!("Couldn't unpack {name}"))) {
         let _ = std::fs::remove_dir_all(&scratch);
         return Err(why);
     }

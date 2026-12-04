@@ -12,23 +12,10 @@ use super::*;
 pub(super) async fn unpack_into(appimage: &Path, core: &Path, program: Option<&Path>, progress: &impl Fn(f64)) -> Result<Vec<String>, String> {
     let scratch = core.join(format!(".unpacking{}", files::PARTIAL));
     files::remove_any(&scratch); // left over from a crash
-    // Unpacked on a worker thread, saying how far it's got as it goes.
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (from, into, written) = (appimage.to_path_buf(), scratch.clone(), done.clone());
-    let unpacking = gio::spawn_blocking(move || {
-        crate::appimage::unpack(&from, &into, |bytes, total| {
-            let permille = bytes.saturating_mul(1000).checked_div(total).unwrap_or(1000);
-            written.store(permille, std::sync::atomic::Ordering::Relaxed);
-        })
-    });
-    let mut unpacking = std::pin::pin!(unpacking);
-    let unpacked = loop {
-        let tick = std::pin::pin!(glib::timeout_future(std::time::Duration::from_millis(250)));
-        match futures_util::future::select(unpacking.as_mut(), tick).await {
-            futures_util::future::Either::Left((result, _)) => break result.unwrap_or_else(|_| Err(format!("Couldn't unpack {}", appimage.display()))),
-            futures_util::future::Either::Right(_) => progress(done.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0),
-        }
-    };
+    let (from, into) = (appimage.to_path_buf(), scratch.clone());
+    let unpacked = files::with_progress(move |said| crate::appimage::unpack(&from, &into, said), progress)
+        .await
+        .unwrap_or_else(|| Err(format!("Couldn't unpack {}", appimage.display())));
     let placed = match unpacked {
         Ok(()) => match std::fs::read_dir(&scratch) {
             Ok(entries) => {

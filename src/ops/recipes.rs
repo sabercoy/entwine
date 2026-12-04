@@ -28,7 +28,9 @@ pub async fn fetch_recipe(recipe: &mut Recipe, status: impl Fn(&str)) -> Result<
     status(&format!("Downloading {}…", release.file_name));
     let progress = |fraction: f64| status(&format!("Downloading {}… {:.0}%", release.file_name, fraction * 100.0));
     let path = releases::download(&release, progress).await?;
-    let sha256 = match check_download(&release, &path).await {
+    status(&format!("Checking {}…", release.file_name));
+    let progress = |fraction: f64| status(&format!("Checking {}… {:.0}%", release.file_name, fraction * 100.0));
+    let sha256 = match check_download(&release, &path, &progress).await {
         Ok(sha256) => sha256,
         Err(why) => {
             let _ = std::fs::remove_file(&path);

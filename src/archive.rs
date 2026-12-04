@@ -84,12 +84,15 @@ pub fn stem(name: &str) -> &str {
 /// archive with nothing in it but another archive (as GitHub Actions
 /// builds often are) has that one unpacked instead; and when everything
 /// is in one folder, that folder's contents are what's in `into`.
+/// `progress` hears how much of the archive has been read, of how much:
+/// all there is to go by, as what's in a compressed one is only known
+/// once it's read. (For an archive in an archive, it's then that one's.)
 /// Blocks until it's done (see `gio::spawn_blocking`).
-pub fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
+pub fn unpack(archive: &Path, into: &Path, progress: impl Fn(u64, u64)) -> Result<(), String> {
     let shown = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let failed = |e: String| format!("Couldn't unpack {shown}: {e}");
     fs::create_dir_all(into).map_err(|e| failed(e.to_string()))?;
-    unpack_one(archive, into).map_err(failed)?;
+    unpack_one(archive, into, &progress).map_err(failed)?;
     // What macOS adds to archives made there: never part of the app.
     let _ = fs::remove_dir_all(into.join("__MACOSX"));
     let lone = only_entry(into).filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_file()) && format_of(path).is_some());
@@ -97,7 +100,7 @@ pub fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
         let inner_name = inner.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let aside = into.with_file_name(format!(".{}.{inner_name}", into.file_name().unwrap_or_default().to_string_lossy()));
         fs::rename(&inner, &aside).map_err(|e| failed(e.to_string()))?;
-        let result = unpack_one(&aside, into).map_err(|e| format!("Couldn't unpack {inner_name}, in {shown}: {e}"));
+        let result = unpack_one(&aside, into, &progress).map_err(|e| format!("Couldn't unpack {inner_name}, in {shown}: {e}"));
         let _ = fs::remove_file(&aside);
         result?;
     }
@@ -126,9 +129,11 @@ fn hoist(folder: &Path, into: &Path) -> io::Result<()> {
     fs::remove_dir(&aside)
 }
 
-fn unpack_one(archive: &Path, into: &Path) -> Result<(), String> {
+fn unpack_one(archive: &Path, into: &Path, progress: &dyn Fn(u64, u64)) -> Result<(), String> {
     let format = format_of(archive).ok_or("it isn't an archive that can be unpacked")?;
-    let file = BufReader::new(File::open(archive).map_err(|e| e.to_string())?);
+    let file = File::open(archive).map_err(|e| e.to_string())?;
+    let total = file.metadata().map_err(|e| e.to_string())?.len();
+    let file = BufReader::new(Counted { inner: file, read: 0, total, progress });
     let mut out = Out::new(into);
     let decoder_failed = |e: io::Error| e.to_string();
     match format {
@@ -183,6 +188,31 @@ fn unpack_tar(reader: impl Read, out: &mut Out) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// An archive file being read, saying how much of it has been (as
+/// `unpack` says). (A zip's index, at its end, is read first, and again
+/// after: so it's never said to be more than all of it.)
+struct Counted<'a> {
+    inner: File,
+    read: u64,
+    total: u64,
+    progress: &'a dyn Fn(u64, u64),
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        (self.progress)(self.read.min(self.total), self.total);
+        Ok(n)
+    }
+}
+
+impl io::Seek for Counted<'_> {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(to)
+    }
 }
 
 /// Where an archive (or an AppImage: see `appimage::unpack`) is being
@@ -375,7 +405,12 @@ mod tests {
         let entries = [("App-1.0/", "", 0o755), ("App-1.0/app", "#!/bin/sh\n", 0o4755), ("App-1.0/data/notes", "hi", 0o444), ("App-1.0/run", "->app", 0o777)];
         tar_gz(&archive, &entries);
         let into = folder.join("out");
-        unpack(&archive, &into).unwrap();
+        let said = std::cell::RefCell::new(Vec::new());
+        unpack(&archive, &into, |read, total| said.borrow_mut().push((read, total))).unwrap();
+        let said = said.into_inner();
+        let size = fs::metadata(&archive).unwrap().len();
+        assert!(said.windows(2).all(|pair| pair[0].0 <= pair[1].0), "it only goes forward: {said:?}");
+        assert_eq!(said.last(), Some(&(size, size)), "all of it, in the end");
         let mode = |name: &str| fs::metadata(into.join(name)).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode("app"), 0o755, "runnable, but not set-user-ID");
         assert_eq!(mode("data/notes"), 0o644, "writable by its owner");
@@ -392,7 +427,7 @@ mod tests {
         let outer = folder.join("App-Linux.zip");
         zip_of(&outer, &[("App.tar.gz", &fs::read(&inner).unwrap())]);
         let into = folder.join("out");
-        unpack(&outer, &into).unwrap();
+        unpack(&outer, &into, |_, _| {}).unwrap();
         assert!(into.join("app").is_file() && into.join("assets/a").is_file());
         assert!(!into.join("App.tar.gz").exists());
         fs::remove_dir_all(&folder).unwrap();
@@ -413,7 +448,7 @@ mod tests {
         {
             let archive = folder.join(format!("bad{i}.tar.gz"));
             tar_gz(&archive, entries);
-            assert!(unpack(&archive, &into.join(i.to_string())).is_err(), "{entries:?}");
+            assert!(unpack(&archive, &into.join(i.to_string()), |_, _| {}).is_err(), "{entries:?}");
         }
         assert!(!folder.join("escaped").exists() && !into.join("escaped").exists());
         fs::remove_dir_all(&folder).unwrap();

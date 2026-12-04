@@ -317,30 +317,67 @@ async fn copy_with_progress(source: &Path, destination: &Path, progress: impl Fn
     Ok(())
 }
 
-/// A file's SHA-256, as lowercase hex (see `checksum`).
-pub async fn sha256(path: &Path) -> io::Result<String> {
-    checksum(path, glib::ChecksumType::Sha256).await
+/// A file's checksum of this kind, as lowercase hex (see `checksums`).
+pub async fn checksum(path: &Path, kind: glib::ChecksumType) -> io::Result<String> {
+    Ok(checksums(path, &[kind], &|_| {}).await?.remove(0))
 }
 
-/// A file's checksum of this kind, as lowercase hex. Reads the whole file,
-/// on a worker thread so the window keeps responding (a big AppImage takes
-/// seconds).
-pub async fn checksum(path: &Path, kind: glib::ChecksumType) -> io::Result<String> {
-    let path = path.to_path_buf();
-    let hashing = gio::spawn_blocking(move || {
-        let mut file = std::fs::File::open(&path)?;
-        let mut checksum = glib::Checksum::new(kind).ok_or_else(|| io::Error::other("GLib can't work that checksum out"))?;
-        let mut buffer = vec![0; 1 << 20];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
+/// A file's checksums of these kinds, as lowercase hex, in the same order.
+/// Reads the whole file once, on a worker thread so the window keeps
+/// responding (a big AppImage takes seconds). `progress` hears how much
+/// of it has been read (0.0 to 1.0).
+pub async fn checksums(path: &Path, kinds: &[glib::ChecksumType], progress: &impl Fn(f64)) -> io::Result<Vec<String>> {
+    let (path, kinds) = (path.to_path_buf(), kinds.to_vec());
+    let hashing = with_progress(
+        move |said| {
+            let mut file = std::fs::File::open(&path)?;
+            let total = file.metadata()?.len();
+            let mut checksums = kinds
+                .iter()
+                .map(|kind| glib::Checksum::new(*kind).ok_or_else(|| io::Error::other("GLib can't work that checksum out")))
+                .collect::<io::Result<Vec<_>>>()?;
+            let mut buffer = vec![0; 1 << 20];
+            let mut done = 0;
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                for checksum in &mut checksums {
+                    checksum.update(&buffer[..read]);
+                }
+                done += read as u64;
+                said(done, total);
             }
-            checksum.update(&buffer[..read]);
-        }
-        Ok(checksum.string().unwrap_or_default())
+            Ok(checksums.into_iter().map(|checksum| checksum.string().unwrap_or_default().to_string()).collect())
+        },
+        progress,
+    );
+    hashing.await.unwrap_or_else(|| Err(io::Error::other("hashing the file failed")))
+}
+
+/// Run `work` on a worker thread (unpacking, or hashing, say), telling
+/// `progress` how far it's got (0.0 to 1.0) every quarter of a second,
+/// from what `work` says as it goes (so much done, of so much). `None`:
+/// it panicked.
+pub async fn with_progress<T: Send + 'static>(work: impl FnOnce(&dyn Fn(u64, u64)) -> T + Send + 'static, progress: &impl Fn(f64)) -> Option<T> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let done = std::sync::Arc::new(AtomicU64::new(0));
+    let said = done.clone();
+    let working = gio::spawn_blocking(move || {
+        work(&|so_far, total| {
+            let permille = so_far.saturating_mul(1000).checked_div(total).unwrap_or(1000);
+            said.store(permille, Ordering::Relaxed);
+        })
     });
-    hashing.await.unwrap_or_else(|_| Err(io::Error::other("hashing the file failed")))
+    let mut working = std::pin::pin!(working);
+    loop {
+        let tick = std::pin::pin!(glib::timeout_future(std::time::Duration::from_millis(250)));
+        match select(working.as_mut(), tick).await {
+            Either::Left((result, _)) => return result.ok(),
+            Either::Right(_) => progress(done.load(Ordering::Relaxed) as f64 / 1000.0),
+        }
+    }
 }
 
 /// Turn a file's executable bits on (`+x` wherever it has `+r`, e.g.
@@ -564,6 +601,18 @@ mod tests {
         assert!(dir.join("Tool/bin/tool").exists(), "and never touches the originals");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn checksums_come_from_one_read() {
+        let path = std::env::temp_dir().join(format!("entwine-checksums-{}", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        let heard = std::cell::Cell::new(0.0);
+        let found = glib::MainContext::new().block_on(checksums(&path, &[glib::ChecksumType::Sha256, glib::ChecksumType::Sha1], &|f| heard.set(f))).unwrap();
+        assert_eq!(found, ["ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "a9993e364706816aba3e25717850c26c9cd0d89d"]);
+        assert_eq!(glib::MainContext::new().block_on(checksum(&path, glib::ChecksumType::Sha1)).unwrap(), found[1]);
+        assert!((0.0..=1.0).contains(&heard.get()));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -201,29 +201,28 @@ fn finish_install(store: &Store, name: &str, release: &Release, origin: Origin, 
 /// Check a download against the checksums published with its release (a
 /// GitHub release's SHA-256, a feed's SHA-512: see `releases::Feed`, a
 /// zsync file's SHA-1: see `releases::Zsync`).
-/// Returns its SHA-256, or why it can't be used.
-pub(super) async fn check_download(release: &Release, path: &Path) -> Result<String, String> {
-    let unreadable = |e: std::io::Error| format!("Couldn't read the download: {e}");
-    let damaged = || "The download was damaged (it doesn't match its published checksum); try again".to_string();
-    let sha256 = files::sha256(path).await.map_err(unreadable)?;
-    if release.sha256.as_ref().is_some_and(|expected| *expected != sha256) {
-        return Err(damaged());
+/// Returns its SHA-256, or why it can't be used. (All of them from one
+/// read of it: `progress` hears how far that's got, 0.0 to 1.0.)
+pub(super) async fn check_download(release: &Release, path: &Path, progress: &impl Fn(f64)) -> Result<String, String> {
+    use glib::ChecksumType::{Sha1, Sha256, Sha512};
+    let published = [(Some(&release.sha256), Sha256), (Some(&release.sha512), Sha512), (Some(&release.sha1), Sha1)];
+    // Its SHA-256 always (it's recorded), and the others it has.
+    let wanted: Vec<_> = published.iter().filter(|(expected, kind)| *kind == Sha256 || expected.is_some_and(Option::is_some)).collect();
+    let kinds: Vec<_> = wanted.iter().map(|(_, kind)| *kind).collect();
+    let found = files::checksums(path, &kinds, progress).await.map_err(|e| format!("Couldn't read the download: {e}"))?;
+    let damaged = wanted.iter().zip(&found).any(|((expected, _), found)| expected.and_then(Option::as_ref).is_some_and(|expected| expected != found));
+    if damaged {
+        return Err("The download was damaged (it doesn't match its published checksum); try again".into());
     }
-    for (expected, kind) in [(&release.sha512, glib::ChecksumType::Sha512), (&release.sha1, glib::ChecksumType::Sha1)] {
-        if let Some(expected) = expected
-            && *expected != files::checksum(path, kind).await.map_err(unreadable)?
-        {
-            return Err(damaged());
-        }
-    }
-    Ok(sha256)
+    Ok(found[0].clone())
 }
 
 async fn install_download(store: &Store, name: &str, release: &Release, path: &Path, status: &impl Fn(&str)) -> Result<Updated, Failure> {
     let failed = Failure::at(Stage::Install);
     let replaced = running_version(store, name);
     status("Checking the download…");
-    let sha256 = check_download(release, path).await.map_err(Failure::at(Stage::Checksum))?;
+    let progress = |fraction: f64| status(&format!("Checking the download… {:.0}%", fraction * 100.0));
+    let sha256 = check_download(release, path, &progress).await.map_err(Failure::at(Stage::Checksum))?;
     // An archive: unpacked, its files added like a folder's.
     let addition = match crate::archive::format_of(path) {
         Some(_) => Some(addition_for(&[path.to_path_buf()], status).await.map_err(&failed)?),
