@@ -127,9 +127,21 @@ fn planning_an_addition() {
     assert_eq!(plan.plan.entry.name, "Tool");
     let to: Vec<PathBuf> = plan.items.iter().map(|item| item.to.clone()).collect();
     assert_eq!(to, [plan.plan.core_folder().join("tool.sh"), plan.plan.core_folder().join("storage")]);
-    assert_eq!(plan.plan.entry.run_in, RunIn::Version, "where it may look for what came with it");
+    assert_eq!(plan.plan.entry.run_in, RunIn::Home, "nothing says it looks for them where it's started");
     let alone = plan_add(&state, std::slice::from_ref(&script), AddChoices::default()).unwrap();
     assert_eq!(alone.plan.entry.run_in, RunIn::Home);
+    // A script that uses what came with it by a relative path: in its
+    // version's folder; not one that goes to its own folder first.
+    for (text, run_in) in [
+        ("#!/bin/sh\nexec ./storage/server\n", RunIn::Version),
+        ("#!/bin/sh\nls storage/db\n", RunIn::Version),
+        ("#!/bin/sh\ncd \"$(dirname \"$0\")\"\nexec ./storage/server\n", RunIn::Home),
+        ("#!/bin/sh\nexec /opt/storage/server\n", RunIn::Home),
+    ] {
+        std::fs::write(&script, text).unwrap();
+        assert_eq!(plan_add(&state, &both, choices()).unwrap().plan.entry.run_in, run_in, "{text}");
+    }
+    std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
 
     let wrong = AddChoices { program: Some("nope".into()), ..Default::default() };
     assert!(plan_add(&state, &both, wrong).err().unwrap().contains("there's: tool.sh"));
@@ -584,7 +596,7 @@ fn adding_and_updating_from_archives() {
     assert_eq!((plan.entry.name.as_str(), plan.version().version_name.as_str()), ("Tool", "1.0"), "named like the archive");
     assert_eq!(plan.version().file_name, "tool");
     assert_eq!(plan.entry.asset_pattern.as_deref(), Some("Tool-*-linux.tar.gz"), "its releases' files are named like it");
-    assert_eq!(plan.entry.run_in, RunIn::Version, "it came with files");
+    assert_eq!(plan.entry.run_in, RunIn::Home, "it came with files, but nothing says it looks for them where it's started");
     assert!(plan.version().sha256.is_some(), "the archive's, so its release is known");
     let installed = wait(install(&store, &info, plan, &items, addition.moves_files(action), |_| {})).unwrap();
     assert_eq!(installed.outcome, Outcome::NewApp, "{}", installed.done.message);

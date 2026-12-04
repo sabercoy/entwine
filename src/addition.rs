@@ -199,11 +199,41 @@ impl Addition {
     }
 
     /// Whether other files come with the program (several things, or a
-    /// folder with the program in it). It may look for them in the folder
-    /// it's started in, so a new app is suggested to run in its version's
-    /// folder.
+    /// folder with the program in it).
     pub fn brings_files(&self) -> bool {
         self.entries.len() > 1 || self.entries.iter().any(|entry| entry.folder)
+    }
+
+    /// Whether `program` (as a path within the version) clearly looks for
+    /// the files that come with it in the folder it's started in, so a new
+    /// app should run in its version's folder: its libraries are found
+    /// there (see `inspect::finds_libraries_where_started`), or it's a
+    /// script that uses them by a relative path without going to its own
+    /// folder first. Most programs can't be told either way, and find their
+    /// files by where they are: they run in the home folder, as the
+    /// desktop starts apps. (One that can't find its files quits straight
+    /// away, and Entwine then suggests its version's folder: see
+    /// `ops::launch`.)
+    pub fn needs_its_folder(&self, program: &str) -> bool {
+        if !self.brings_files() {
+            return false;
+        }
+        let Some(path) = self.path_of(program) else { return false };
+        if inspect::finds_libraries_where_started(&path) {
+            return true;
+        }
+        let others: Vec<&str> = self.entries.iter().filter(|entry| !self.holds(entry, program)).map(|entry| entry.name.as_str()).collect();
+        script_uses_where_started(&path, &others)
+    }
+
+    /// Where `program` (as a path within the version) is now.
+    fn path_of(&self, program: &str) -> Option<PathBuf> {
+        if self.folder {
+            return Some(self.paths[0].join(program));
+        }
+        let entry = self.entries.iter().find(|entry| self.holds(entry, program))?;
+        let within = program.strip_prefix(&entry.name)?.trim_start_matches('/');
+        Some(if within.is_empty() { entry.from.clone() } else { entry.from.join(within) })
     }
 
     /// Whether its program may be unpacked (see `Details::unpack`): it's an
@@ -339,6 +369,33 @@ fn folder_entries(folder: &Path) -> io::Result<Vec<Entry>> {
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
+}
+
+/// Whether a script at `path` uses any of `others` (what's beside it in
+/// its version) by a relative path (`./data`, `data/levels`), without first
+/// going to its own folder or working out where it is (`cd "$(dirname
+/// "$0")"`, `$APPDIR`, `$HERE`). Not a script, or none of that: `false`.
+fn script_uses_where_started(path: &Path, others: &[&str]) -> bool {
+    const MOST: u64 = 256 << 10;
+    let mut text = String::new();
+    let read = fs::File::open(path).and_then(|file| io::Read::read_to_string(&mut io::Read::take(file, MOST), &mut text));
+    if read.is_err() || !text.starts_with("#!") {
+        return false;
+    }
+    let finds_itself = ["dirname", "$0%/*", "${0%/*}", "BASH_SOURCE", "readlink -f", "realpath", "$APPDIR", "${APPDIR", "$HERE", "${HERE"];
+    if finds_itself.iter().any(|sign| text.contains(sign)) {
+        return false;
+    }
+    let boundary = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || "_-.$/".contains(c)));
+    others.iter().any(|name| {
+        [format!("./{name}"), format!("{name}/")].iter().any(|used| {
+            text.match_indices(used.as_str()).any(|(at, _)| {
+                let before = text[..at].chars().next_back();
+                // (`./name` starts a path on its own; `name/` must, too.)
+                used.starts_with("./") || boundary(before)
+            })
+        })
+    })
 }
 
 #[cfg(test)]

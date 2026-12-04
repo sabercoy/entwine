@@ -156,6 +156,39 @@ pub fn processor_of(path: &Path) -> Option<&'static str> {
     processor(&read_header(path).ok()?)
 }
 
+/// Whether the program at `path` finds its libraries in the folder it's
+/// started in: its RUNPATH (or RPATH) has a relative folder (`lib`,
+/// `./lib`), rather than one by its own place (`$ORIGIN/lib`) or a full
+/// path. Only its headers are read.
+pub fn finds_libraries_where_started(path: &Path) -> bool {
+    use object::read::elf::{Dyn, FileHeader, SectionTable};
+    fn relative<E: FileHeader<Endian = object::Endianness>>(data: object::read::ReadCache<&File>) -> Option<bool> {
+        let header = E::parse(&data).ok()?;
+        let endian = header.endian().ok()?;
+        let sections: SectionTable<E, _> = header.sections(endian, &data).ok()?;
+        let (entries, link) = sections.dynamic(endian, &data).ok()??;
+        let strings = sections.strings(endian, &data, link).ok()?;
+        let mut paths = Vec::new();
+        for entry in entries {
+            let tag = entry.tag(endian);
+            if tag == object::elf::DT_RUNPATH || tag == object::elf::DT_RPATH {
+                paths.push(String::from_utf8_lossy(entry.string(endian, strings).ok()?).into_owned());
+            }
+        }
+        Some(paths.iter().flat_map(|path| path.split(':')).any(|folder| {
+            !folder.is_empty() && !folder.starts_with('/') && !folder.starts_with("$ORIGIN") && !folder.starts_with("${ORIGIN}")
+        }))
+    }
+    let Ok(file) = File::open(path) else { return false };
+    let data = object::read::ReadCache::new(&file);
+    match object::FileKind::parse(&data) {
+        Ok(object::FileKind::Elf64) => relative::<object::elf::FileHeader64<object::Endianness>>(data),
+        Ok(object::FileKind::Elf32) => relative::<object::elf::FileHeader32<object::Endianness>>(data),
+        _ => None,
+    }
+    .unwrap_or(false)
+}
+
 /// A processor (as `processor` names it), as people know it.
 pub fn processor_label(processor: &str) -> String {
     match processor {

@@ -108,7 +108,7 @@ fn plan_with_choices(state: &State, addition: &Addition, choices: AddChoices) ->
     }
 
     let mut details = state.details(&info, &choices.target);
-    if choices.target == Target::NewApp && addition.brings_files() {
+    if choices.target == Target::NewApp && addition.needs_its_folder(&program) {
         details.run_in = Some(RunIn::Version);
     }
     if let Some(recipe) = &choices.recipe {

@@ -139,14 +139,14 @@ pub fn show(
     let state = ctx.store.state.borrow();
     let mut details = state.details(&info, &target);
     // (As `ops::plan_add` does; a recipe's own choice comes first.)
-    if target == Target::NewApp && addition.brings_files() {
+    if target == Target::NewApp && addition.needs_its_folder(&info.file_name) {
         details.run_in = Some(RunIn::Version);
     }
     if let Some(recipe) = &recipe {
         recipe.apply(&mut details);
     }
     let can_unpack = info.kind == Kind::AppImage && addition.can_unpack();
-    let run_in_suggested = target == Target::NewApp && addition.brings_files() && details.run_in == Some(RunIn::Version);
+    let run_in_suggested = target == Target::NewApp && addition.needs_its_folder(&info.file_name) && details.run_in == Some(RunIn::Version);
     let job = Rc::new(Job {
         addition: addition.clone(),
         info: RefCell::new(info.clone()),
@@ -445,8 +445,9 @@ const FILE_ROW: &str = "entwine-file";
 
 /// "In the Folder" (for a folder) or "Files": everything going into the
 /// version, the program among it. Hidden if the program is all there is.
-/// `run_in_suggested`: Run in starts as the version's folder because other
-/// files come with the program (see `Addition::brings_files`), so it says why.
+/// `run_in_suggested`: Run in starts as the version's folder because the
+/// program looks for its files there (see `Addition::needs_its_folder`), so
+/// it says why.
 fn files_group(form: &Form, addition: &Addition, run_in_suggested: bool) -> adw::PreferencesGroup {
     let (title, mut description) = if addition.folder {
         let title = if addition.archive.is_some() { "In the Archive" } else { "In the Folder" };
@@ -455,7 +456,7 @@ fn files_group(form: &Form, addition: &Addition, run_in_suggested: bool) -> adw:
         ("Files", "The program, and everything added with it, go into the version together: each version has its own.".to_string())
     };
     if run_in_suggested {
-        description += " Run in is set to Version's folder, below, as it may look for them in the folder it's started in.";
+        description += " Run in is set to Version's folder, below: its program looks for them in the folder it's started in.";
     }
     if addition.appimages > 1 {
         description += " Several of them are AppImages, each usually an app of its own: to add them as separate apps, \
