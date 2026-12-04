@@ -1,10 +1,11 @@
 //! Read the metadata packed inside a type 2 AppImage, without running it.
 //!
-//! A type 2 AppImage is a small ELF "runtime" program with a SquashFS
-//! filesystem image appended right after it. We look at:
+//! A type 2 AppImage is a small ELF "runtime" program with a filesystem
+//! image appended right after it: SquashFS, or with newer runtimes, DwarFS
+//! (see `Image`). We look at:
 //! - the runtime's `.upd_info` ELF section: the update source, e.g.
 //!   `gh-releases-zsync|owner|repo|latest|App-*-x86_64.AppImage.zsync`
-//! - inside the SquashFS:
+//! - inside the image:
 //!   - the `.desktop` file at the root (name, version, icon name)
 //!   - AppStream metainfo in `usr/share/metainfo/` (id, name, version, URLs)
 //!   - `resources/app-update.yml`, which Electron apps use for auto-updates:
@@ -12,13 +13,17 @@
 //!   - `resources/app.asar`'s `package.json`: an Electron app's version
 //!   - the icon (`.DirIcon`, or the one the .desktop file names)
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 
-use backhand::{FilesystemReader, InnerNode, Node, SquashfsFileReader};
+use backhand::{FilesystemReader, InnerNode, SquashfsFileReader};
+use dwarfs::archive::IsInode;
+use dwarfs::AsChunks;
+use dwarfs::positioned_io::Slice;
 use gtk::glib;
 use object::read::ReadCache;
 use object::{Object, ObjectSection};
@@ -27,7 +32,8 @@ use quick_xml::events::Event;
 use crate::inspect::{IconData, Metadata, fill};
 use crate::releases::repository;
 
-/// "Any kind of error". Lets `?` pass up I/O, ELF and SquashFS errors alike.
+/// "Any kind of error". Lets `?` pass up I/O, ELF, SquashFS and DwarFS
+/// errors alike.
 type Error = Box<dyn std::error::Error>;
 
 const MAX_TEXT: u64 = 1024 * 1024;
@@ -44,9 +50,8 @@ pub fn read_metadata(path: &Path) -> Result<Metadata, Error> {
         apply_update_info(&mut meta, &info);
     }
 
-    let offset = squashfs_offset(&file)?;
-    let fs = FilesystemReader::from_reader_with_offset(BufReader::new(file), offset)?;
-    let tree = Tree::new(&fs);
+    let image = Image::open(file)?;
+    let tree = Tree::new(&image);
 
     if let Some(text) = tree.find_text(|p| p.starts_with("/resources") && p.ends_with("app-update.yml")) {
         apply_electron_update(&mut meta, &text);
@@ -130,10 +135,8 @@ fn electron_id(name: &str) -> String {
 
 /// The `.desktop` file packed at the root of an AppImage, as it is.
 pub fn read_desktop_entry(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let offset = squashfs_offset(&file).ok()?;
-    let fs = FilesystemReader::from_reader_with_offset(BufReader::new(file), offset).ok()?;
-    let tree = Tree::new(&fs);
+    let image = Image::open(File::open(path).ok()?).ok()?;
+    let tree = Tree::new(&image);
     let desktop = tree.find(|p| p.parent() == Some(Path::new("/")) && p.extension().is_some_and(|e| e == "desktop"))?;
     tree.read_text(desktop)
 }
@@ -156,7 +159,7 @@ const LIBFUSE2: &[u8] = b"libfuse.so.2";
 /// Whether an AppImage's runtime loads FUSE 2's library: it names it.
 fn loads_libfuse2(path: &Path) -> bool {
     let Ok(file) = File::open(path) else { return false };
-    let Ok(offset) = squashfs_offset(&file) else { return false };
+    let Ok((offset, _)) = image_offset(&file) else { return false };
     // (A runtime is a few hundred KB; more is something else.)
     let mut runtime = Vec::new();
     if file.take(offset.min(8 << 20)).read_to_end(&mut runtime).is_err() {
@@ -196,21 +199,21 @@ pub fn unpack(path: &Path, into: &Path, progress: impl Fn(u64, u64)) -> Result<(
     let shown = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let failed = |e: String| format!("Couldn't unpack {shown}: {e}");
     let file = File::open(path).map_err(|e| failed(e.to_string()))?;
-    let offset = squashfs_offset(&file).map_err(|e| failed(e.to_string()))?;
-    let fs = FilesystemReader::from_reader_with_offset(BufReader::new(file), offset).map_err(|e| failed(e.to_string()))?;
+    let image = Image::open(file).map_err(|e| failed(e.to_string()))?;
+    let tree = Tree::new(&image);
     std::fs::create_dir_all(into).map_err(|e| failed(e.to_string()))?;
-    let total: u64 = fs.files().map(|node| if let InnerNode::File(file) = &node.inner { file.file_len() as u64 } else { 0 }).sum();
+    let total: u64 = tree.nodes.values().map(|node| if let Kind::File(file) = node.kind { tree.size(file) } else { 0 }).sum();
     let mut out = crate::archive::Out::new(into);
-    for node in fs.files() {
+    // (In order of their paths: each folder before what's in it.)
+    for (path, node) in &tree.nodes {
         // (Its paths start at its root, `/`.)
-        let name = node.fullpath.strip_prefix("/").unwrap_or(&node.fullpath);
-        let mode = u32::from(node.header.permissions);
-        match &node.inner {
-            InnerNode::Dir(_) => out.dir(name, mode),
-            InnerNode::File(file) => out.file(name, mode, &mut fs.file(file).reader()),
-            InnerNode::Symlink(link) => out.symlink(name, &link.link),
+        let name = path.strip_prefix("/").unwrap_or(path);
+        match &node.kind {
+            Kind::Dir => out.dir(name, node.mode),
+            Kind::File(file) => out.file(name, node.mode, &mut tree.reader(*file)),
+            Kind::Symlink(target) => out.symlink(name, target),
             // Devices, pipes and the like: never part of an app.
-            _ => Ok(()),
+            Kind::Other => Ok(()),
         }
         .map_err(failed)?;
         progress(out.written(), total);
@@ -304,10 +307,18 @@ fn with_path(host: String, path: Option<&str>) -> String {
     }
 }
 
-/// The SquashFS image starts where the runtime ELF ends: just after its
-/// section header table. Read that from the ELF header and check the
-/// SquashFS magic bytes ("hsqs") are really there.
-fn squashfs_offset(file: &File) -> Result<u64, Error> {
+/// How an AppImage's files are packed, after its runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    SquashFs,
+    /// What newer runtimes (`uruntime`) can pack them with instead.
+    DwarFs,
+}
+
+/// The image starts where the runtime ELF ends: just after its section
+/// header table. Read that from the ELF header, and which image it is
+/// from its magic bytes ("hsqs", or "DWARFS").
+fn image_offset(file: &File) -> Result<(u64, Format), Error> {
     let mut h = [0u8; 64];
     file.read_exact_at(&mut h, 0)?;
     let little_endian = h[5] == 1;
@@ -321,29 +332,138 @@ fn squashfs_offset(file: &File) -> Result<u64, Error> {
         1 => uint(0x20, 4) + uint(0x2E, 2) * uint(0x30, 2), // 32-bit ELF
         _ => return Err("unknown ELF class".into()),
     };
-    let mut magic = [0u8; 4];
+    let mut magic = [0u8; 6];
     file.read_exact_at(&mut magic, offset)?;
-    if &magic != b"hsqs" {
-        return Err("no SquashFS image after the AppImage runtime".into());
+    match &magic {
+        [b'h', b's', b'q', b's', ..] => Ok((offset, Format::SquashFs)),
+        b"DWARFS" => Ok((offset, Format::DwarFs)),
+        _ => Err("no SquashFS or DwarFS image after the AppImage runtime".into()),
     }
-    Ok(offset)
 }
 
-/// The SquashFS contents, indexed by path (paths start with `/`).
-struct Tree<'a, 'b> {
-    fs: &'a FilesystemReader<'b>,
-    nodes: HashMap<&'a Path, &'a Node<SquashfsFileReader>>,
+/// What's packed in an AppImage, opened to be read.
+enum Image {
+    Squash(FilesystemReader<'static>),
+    Dwarf(Box<Dwarf>),
 }
 
-impl<'a, 'b> Tree<'a, 'b> {
-    fn new(fs: &'a FilesystemReader<'b>) -> Self {
-        let nodes = fs.files().map(|node| (node.fullpath.as_path(), node)).collect();
-        Tree { fs, nodes }
+/// A DwarFS image: its index (all its paths), and its files' contents,
+/// which are read through a cache of its blocks (hence `RefCell`).
+struct Dwarf {
+    index: dwarfs::ArchiveIndex,
+    archive: RefCell<dwarfs::Archive<Slice<File>>>,
+}
+
+impl Image {
+    fn open(file: File) -> Result<Image, Error> {
+        Ok(match image_offset(&file)? {
+            (offset, Format::SquashFs) => Image::Squash(FilesystemReader::from_reader_with_offset(BufReader::new(file), offset)?),
+            (offset, Format::DwarFs) => {
+                let (index, archive) = dwarfs::Archive::new(Slice::new_to_end(file, offset)?)?;
+                Image::Dwarf(Box::new(Dwarf { index, archive: RefCell::new(archive) }))
+            }
+        })
+    }
+}
+
+/// An entry in an image: its permissions, and what it is.
+struct Node<'a> {
+    mode: u32,
+    kind: Kind<'a>,
+}
+
+enum Kind<'a> {
+    Dir,
+    File(Content<'a>),
+    /// Where it points, as it says.
+    Symlink(PathBuf),
+    /// Devices, pipes and the like.
+    Other,
+}
+
+/// A file's contents, to be read from its image.
+#[derive(Clone, Copy)]
+enum Content<'a> {
+    Squash(&'a SquashfsFileReader),
+    Dwarf(dwarfs::File<'a>),
+}
+
+/// What's in an image, indexed by path (paths start with `/`), in order of
+/// their paths.
+struct Tree<'a> {
+    image: &'a Image,
+    nodes: BTreeMap<PathBuf, Node<'a>>,
+}
+
+impl<'a> Tree<'a> {
+    fn new(image: &'a Image) -> Self {
+        let mut nodes = BTreeMap::new();
+        match image {
+            Image::Squash(fs) => {
+                for node in fs.files() {
+                    let kind = match &node.inner {
+                        InnerNode::Dir(_) => Kind::Dir,
+                        InnerNode::File(file) => Kind::File(Content::Squash(file)),
+                        InnerNode::Symlink(link) => Kind::Symlink(link.link.clone()),
+                        _ => Kind::Other,
+                    };
+                    nodes.insert(node.fullpath.clone(), Node { mode: u32::from(node.header.permissions), kind });
+                }
+            }
+            Image::Dwarf(dwarf) => {
+                let root = dwarf.index.root();
+                nodes.insert(PathBuf::from("/"), Node { mode: dwarf_mode(root.metadata()), kind: Kind::Dir });
+                let mut folders = vec![(PathBuf::from("/"), root)];
+                while let Some((at, folder)) = folders.pop() {
+                    for entry in folder.entries() {
+                        let path = at.join(entry.name());
+                        let inode = entry.inode();
+                        let kind = match inode.classify() {
+                            dwarfs::InodeKind::Directory(dir) => {
+                                folders.push((path.clone(), dir));
+                                Kind::Dir
+                            }
+                            dwarfs::InodeKind::File(file) => Kind::File(Content::Dwarf(file)),
+                            dwarfs::InodeKind::Symlink(link) => Kind::Symlink(PathBuf::from(link.target())),
+                            _ => Kind::Other,
+                        };
+                        nodes.insert(path, Node { mode: dwarf_mode(inode.metadata()), kind });
+                    }
+                }
+            }
+        }
+        Tree { image, nodes }
     }
 
     /// First path (alphabetically, so results are repeatable) matching `test`.
-    fn find(&self, test: impl Fn(&Path) -> bool) -> Option<&'a Path> {
-        self.nodes.keys().copied().filter(|p| test(p)).min()
+    fn find(&self, test: impl Fn(&Path) -> bool) -> Option<&Path> {
+        self.nodes.keys().map(PathBuf::as_path).find(|p| test(p))
+    }
+
+    /// The file at `path` (not followed through a link).
+    fn file(&self, path: &Path) -> Option<Content<'a>> {
+        match self.nodes.get(path)?.kind {
+            Kind::File(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// A file's contents, read as they're needed.
+    fn reader(&self, file: Content<'a>) -> Box<dyn Read + 'a> {
+        match (file, self.image) {
+            (Content::Squash(file), Image::Squash(fs)) => Box::new(fs.file(file).reader()),
+            (Content::Dwarf(file), Image::Dwarf(dwarf)) => Box::new(DwarfReader { archive: &dwarf.archive, chunks: file.as_chunks(), chunk: None, at: 0 }),
+            // (A file's always from its tree's own image.)
+            _ => Box::new(std::io::empty()),
+        }
+    }
+
+    /// How big a file is.
+    fn size(&self, file: Content<'a>) -> u64 {
+        match file {
+            Content::Squash(file) => file.file_len() as u64,
+            Content::Dwarf(file) => file.as_chunks().total_size(),
+        }
     }
 
     /// An Electron app's `package.json`, in `resources/app.asar`. An asar
@@ -353,8 +473,8 @@ impl<'a, 'b> Tree<'a, 'b> {
     fn electron_package(&self) -> Option<serde_json::Value> {
         /// How far into the archive `package.json` may be.
         const MAX_READ: u64 = 16 << 20;
-        let InnerNode::File(file) = &self.nodes.get(Path::new("/resources/app.asar"))?.inner else { return None };
-        let mut reader = self.fs.file(file).reader().take(MAX_READ);
+        let file = self.file(Path::new("/resources/app.asar"))?;
+        let mut reader = self.reader(file).take(MAX_READ);
         // Its header: 4 bytes, the size of what follows it up to the
         // files, 4 more, and the index's length.
         let mut header = [0u8; 16];
@@ -390,8 +510,8 @@ impl<'a, 'b> Tree<'a, 'b> {
             })
         });
         let name = from_app_run.or_else(|| package["name"].as_str().map(String::from))?;
-        let InnerNode::File(file) = &self.nodes.get(Path::new("/").join(&name).as_path())?.inner else { return None };
-        let mut reader = self.fs.file(file).reader().take(MAX_READ);
+        let file = self.file(&Path::new("/").join(&name))?;
+        let mut reader = self.reader(file).take(MAX_READ);
         let mut buffer = Vec::with_capacity(1 << 20);
         let mut chunk = vec![0; 1 << 20];
         loop {
@@ -427,13 +547,13 @@ impl<'a, 'b> Tree<'a, 'b> {
     fn read(&self, path: &Path, limit: u64) -> Option<Vec<u8>> {
         let mut path = path.to_path_buf();
         for _ in 0..8 {
-            match &self.nodes.get(path.as_path())?.inner {
-                InnerNode::File(file) => {
+            match &self.nodes.get(path.as_path())?.kind {
+                Kind::File(file) => {
                     let mut bytes = Vec::new();
-                    self.fs.file(file).reader().take(limit).read_to_end(&mut bytes).ok()?;
+                    self.reader(*file).take(limit).read_to_end(&mut bytes).ok()?;
                     return Some(bytes);
                 }
-                InnerNode::Symlink(link) => path = resolve_link(&path, &link.link),
+                Kind::Symlink(target) => path = resolve_link(&path, target),
                 _ => return None,
             }
         }
@@ -451,6 +571,49 @@ impl<'a, 'b> Tree<'a, 'b> {
             }
         }
         candidates.iter().find_map(|p| self.read(p, MAX_ICON))
+    }
+}
+
+/// A DwarFS entry's permissions (and setuid and the like, as SquashFS's
+/// are).
+fn dwarf_mode(meta: dwarfs::InodeMetadata) -> u32 {
+    meta.file_type_mode().mode_bits()
+}
+
+/// A DwarFS file's contents, read a chunk at a time: a file is a list of
+/// chunks (shared between files with the same parts), each in one of the
+/// image's compressed blocks, which the archive keeps a cache of.
+struct DwarfReader<'a> {
+    archive: &'a RefCell<dwarfs::Archive<Slice<File>>>,
+    chunks: dwarfs::archive::ChunkIter<'a>,
+    /// The chunk being read, and how far into it.
+    chunk: Option<dwarfs::archive::Chunk<'a>>,
+    at: usize,
+}
+
+impl Read for DwarfReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let chunk = match self.chunk {
+                Some(chunk) => chunk,
+                None => {
+                    let Some(next) = self.chunks.next() else { return Ok(0) };
+                    self.at = 0;
+                    *self.chunk.insert(next)
+                }
+            };
+            let mut archive = self.archive.borrow_mut();
+            let bytes = chunk.read_cached(&mut archive)?;
+            let rest = &bytes[self.at.min(bytes.len())..];
+            if rest.is_empty() {
+                self.chunk = None;
+                continue;
+            }
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            self.at += n;
+            return Ok(n);
+        }
     }
 }
 
@@ -600,16 +763,30 @@ pub fn write_fake(path: &Path, runtime: &[u8], files: &[(&str, &[u8], u16)], lin
     }
     let mut image = std::io::Cursor::new(Vec::new());
     fs.write(&mut image).unwrap();
+    write_with_runtime(path, runtime, image.get_ref());
+}
+
+/// Write an AppImage for tests: an ELF header, `runtime` after it, then
+/// `image`.
+#[cfg(test)]
+fn write_with_runtime(path: &Path, runtime: &[u8], image: &[u8]) {
     // 64-bit, little-endian, "AI" type 2; no section headers, so the
-    // SquashFS image starts where they would (`squashfs_offset`).
+    // image starts where they would (`image_offset`).
     let mut header = vec![0u8; 64];
     header[..11].copy_from_slice(b"\x7fELF\x02\x01\x01\0AI\x02");
     header[0x28..0x30].copy_from_slice(&(64 + runtime.len() as u64).to_le_bytes());
     header[0x34] = 64; // the header's size
     header[0x3A] = 64; // a section header's
-    let bytes = [header.as_slice(), runtime, image.get_ref()].concat();
+    let bytes = [header.as_slice(), runtime, image].concat();
     std::fs::write(path, bytes).unwrap();
 }
+
+/// A small DwarFS image, made by `dwarfs-enc` (as `mkdwarfs` would):
+/// `AppRun` (755), `org.example.Dwarf.desktop`, `dwarf.png` and
+/// `.DirIcon` linking to it, `usr/bin/dwarf` (755), and AppStream
+/// metainfo for `org.example.Dwarf` 3.1.4, from `codeberg.org/example/dwarf`.
+#[cfg(test)]
+const DWARFS_IMAGE: &[u8] = include_bytes!("../data/test-dwarfs.img");
 
 #[cfg(test)]
 mod tests {
@@ -665,6 +842,38 @@ mod tests {
         let escaping = dir.join("Escaping.AppImage");
         write_fake(&escaping, b"", &[("AppRun", b"", 0o755)], &[("passwd", "../../../etc/passwd")]);
         assert!(unpack(&escaping, &dir.join("escaping"), |_, _| {}).unwrap_err().contains("points outside"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dwarfs_appimage_is_read_and_unpacked_as_a_squashfs_one_is() {
+        let dir = std::env::temp_dir().join(format!("entwine-appimage-dwarfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Dwarf-3.1.4-x86_64.AppImage");
+        write_with_runtime(&path, b"uruntime", DWARFS_IMAGE);
+        assert_eq!(image_offset(&File::open(&path).unwrap()).unwrap(), (72, Format::DwarFs));
+
+        let meta = read_metadata(&path).unwrap();
+        assert_eq!(meta.name.as_deref(), Some("Dwarf Demo"));
+        assert_eq!(meta.app_id.as_deref(), Some("org.example.Dwarf"));
+        assert_eq!(meta.version.as_deref(), Some("3.1.4"));
+        assert_eq!(meta.summary.as_deref(), Some("Packed with DwarFS"));
+        assert_eq!(meta.source_url.as_deref(), Some("https://codeberg.org/example/dwarf"));
+        assert_eq!(meta.icon.map(|icon| icon.0), Some(b"\x89PNG\r\n\x1a\nnot really".to_vec()), "through .DirIcon's link");
+        assert!(read_desktop_entry(&path).unwrap().contains("Name=Dwarf Demo"));
+
+        let into = dir.join("unpacked");
+        let seen = std::cell::Cell::new((0, 0));
+        unpack(&path, &into, |done, total| seen.set((done, total))).unwrap();
+        assert_eq!(std::fs::read(into.join("usr/bin/dwarf")).unwrap(), b"\x7fELF pretend program");
+        assert!(std::fs::read_to_string(into.join(APP_RUN)).unwrap().contains("usr/bin/dwarf"));
+        for program in [APP_RUN, "usr/bin/dwarf"] {
+            assert_eq!(std::fs::metadata(into.join(program)).unwrap().permissions().mode() & 0o777, 0o755, "{program} can run");
+        }
+        assert_eq!(std::fs::read_link(into.join(".DirIcon")).unwrap(), Path::new("dwarf.png"));
+        let (done, total) = seen.get();
+        assert!(done == total && total > 0, "every byte of it");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
