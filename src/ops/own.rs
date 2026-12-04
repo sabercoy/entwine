@@ -116,14 +116,21 @@ pub async fn install_self(store: &Store, folder: Option<PathBuf>, status: impl F
         ..Default::default()
     };
     let addition = Addition::new(std::slice::from_ref(&program))?;
-    let AddPlan { addition: _, mut info, plan, items, action } = plan_addition(&store.state.borrow(), addition, choices)?;
-    // (Its version's own icon, as an AppImage's is.)
-    info.meta.icon = Some(inspect::IconData(ICON.to_vec()));
+    let AddPlan { addition: _, info, plan, items, action } = plan_addition(&store.state.borrow(), addition, choices)?;
     let Installed { outcome, mut done, .. } = install(store, &info, plan, &items, action, status).await?;
     if !matches!(outcome, Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. }) {
         return Err(done.message);
     }
     let state = store.state.borrow();
+    // Its icon, for the app rather than this version (as a chosen one is):
+    // a program has none of its own, so the versions it updates to from
+    // its releases have none, and they show this one.
+    if matches!(outcome, Outcome::NewApp)
+        && let Some(folder) = state.app_folder(crate::DISPLAY_NAME)
+        && let Err(e) = files::save_icon(&folder, ICON)
+    {
+        done.problems.push(format!("Couldn't save Entwine's icon: {e}"));
+    }
     // Updating in the background, if it's to update itself (or was set up).
     let timer = SOURCE_URL.is_some() || crate::schedule::status(&state).set_up;
     done.problems.extend(follow_own_program(&state, timer));

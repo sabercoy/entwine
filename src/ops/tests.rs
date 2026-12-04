@@ -429,7 +429,10 @@ fn entwine_installs_itself_in_its_library() {
     assert!(releases::Source::of(app).is_ok());
     let version_folder = state.version_folder("Entwine", VERSION).unwrap();
     assert!(version_folder.join("core").join(std::env::current_exe().unwrap().file_name().unwrap()).is_file());
-    assert_eq!(std::fs::read(files::find_version_icon(&version_folder).unwrap()).unwrap(), ICON, "its icon, built in");
+    // Its icon, built in: the app's, so its updates (programs, with no icon
+    // of their own) show it too.
+    assert_eq!(std::fs::read(files::find_icon(&state.app_folder("Entwine").unwrap()).unwrap()).unwrap(), ICON);
+    assert_eq!(files::find_version_icon(&version_folder), None);
     // Its launcher entry is named for its app ID: what its window is matched to.
     let entry = std::fs::read_to_string(crate::desktop_entry::applications_folder().join("dev.sabercoy.Entwine.desktop")).unwrap();
     assert!(entry.contains("Name=Entwine"), "{entry}");
