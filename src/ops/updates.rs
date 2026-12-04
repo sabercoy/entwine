@@ -354,7 +354,11 @@ pub fn due(state: &State, app: &state::App) -> Due {
         // (Most apps without a source were never meant to have updates.)
         Err(_) if app.source_url.is_none() => return Due::No,
         Err(why) => return Due::Skip(why.to_string()),
-        Ok(_) => {}
+        Ok(source) => {
+            if let Some(wait) = releases::github_wait(&source) {
+                return Due::Skip(wait);
+            }
+        }
     }
     state.update_blocked(app).map_or(Due::Yes, Due::Skip)
 }

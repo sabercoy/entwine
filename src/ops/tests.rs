@@ -529,6 +529,14 @@ fn due_by_auto_update() {
     state.app_mut("Foo").unwrap().overrides.auto_update = None;
     state.app_mut("Foo").unwrap().last_checked = Some(ago(24));
     assert!(due(&state, "Foo"), "a day ago");
+    // Not while GitHub's limit on checks holds, for an app released there.
+    let limit = state::file_path().with_file_name("github-limit");
+    std::fs::create_dir_all(limit.parent().unwrap()).unwrap();
+    std::fs::write(&limit, (glib::real_time() / 1_000_000 + 600).to_string()).unwrap();
+    assert!(matches!(super::due(&state, state.app("Foo").unwrap()), Due::Skip(why) if why.contains("GitHub's limit")));
+    state.app_mut("Foo").unwrap().source_url = Some("https://codeberg.org/owner/foo".into());
+    assert!(due(&state, "Foo"), "Codeberg's another site");
+    std::fs::remove_file(&limit).unwrap();
     state.defaults.auto_update = AutoUpdate::Off;
     assert!(!due(&state, "Foo"), "Auto update off");
 }

@@ -313,7 +313,15 @@ pub(super) async fn scheduled_update(store: &ops::Store, out: &Out) -> glib::Exi
         }
     }
     let mut status = glib::ExitCode::SUCCESS;
+    let mut told_of_limit = false;
     for name in names {
+        // GitHub's limit, reached while updating the others: the rest
+        // released there wait for it, rather than each being refused.
+        let wait = store.state.borrow().app(&name).and_then(|app| releases::Source::of(app).ok()).and_then(|source| releases::github_wait(&source));
+        if let Some(wait) = wait {
+            ops::log_skipped(&name, &wait);
+            continue;
+        }
         match ops::update(store, &name, Origin::Background, |_| {}).await {
             Ok((done, Some(version))) => {
                 // Said already, unless a pinned version still runs.
@@ -326,8 +334,14 @@ pub(super) async fn scheduled_update(store: &ops::Store, out: &Out) -> glib::Exi
             Ok((_, None)) => {}
             Err(why) => {
                 out.err(&format!("{name}: {why}"));
+                let limited = releases::github_limited().is_some();
+                // GitHub's limit: said once, for all the apps it holds up.
+                if limited && !told_of_limit {
+                    told_of_limit = true;
+                    crate::system::notify("Some updates are waiting for GitHub", &why).await;
+                }
                 // Once, not every hour it goes on failing the same way.
-                if update_log::is_new_failure(&name, Origin::Background) {
+                else if !limited && update_log::is_new_failure(&name, Origin::Background) {
                     crate::system::notify(&format!("Couldn't update “{name}”"), &why).await;
                 }
                 status = glib::ExitCode::FAILURE;

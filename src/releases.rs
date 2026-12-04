@@ -25,7 +25,7 @@
 //! files have no checksums: the site's id for the file tells instead.)
 
 use std::cmp::Ordering;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use glib::translate::IntoGlib;
 use gtk::prelude::*;
@@ -296,22 +296,115 @@ fn newest_with_file(forge: Forge, releases: &[serde_json::Value], pattern: Optio
 
 /// A repository site's answer at `api_url`, or why there isn't one.
 /// `listing`: it's the list of releases, not the latest full one.
+/// (GitHub's limit reached: not asked till it resets. See `github_limited`.)
 async fn forge_get(forge: Forge, api_url: &str, listing: bool) -> Result<glib::Bytes, String> {
+    if let (Forge::GitHub, Some(reset)) = (forge, github_limited()) {
+        return Err(github_limit_message(reset));
+    }
     let message = soup::Message::new("GET", api_url).map_err(|e| e.to_string())?;
     if let (Forge::GitHub, Some(headers)) = (forge, message.request_headers()) {
         headers.append("Accept", "application/vnd.github+json");
     }
     let body = session().send_and_read_future(&message, glib::Priority::DEFAULT).await.map_err(|e| e.to_string())?;
     let site = forge.name();
-    match (message.status().into_glib(), forge) {
+    let status = message.status().into_glib();
+    if forge == Forge::GitHub {
+        let headers = message.response_headers();
+        let header = |name: &str| headers.as_ref().and_then(|headers| headers.one(name)).map(|value| value.to_string());
+        let says_limit = String::from_utf8_lossy(&body).to_ascii_lowercase().contains("rate limit");
+        let limit = GitHubAnswer {
+            status,
+            remaining: header("x-ratelimit-remaining"),
+            reset: header("x-ratelimit-reset"),
+            retry_after: header("retry-after"),
+            says_limit,
+        };
+        if let Some(reset) = limit.limited_until(unix_now()) {
+            let path = github_limit_path();
+            let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")));
+            let _ = std::fs::write(&path, reset.to_string());
+            return Err(github_limit_message(reset));
+        }
+    }
+    match (status, forge) {
         (200, _) => Ok(body),
         (404, _) if listing => Err(format!("{site} has no such repository")),
         // (The "latest" is never a pre-release, nor a draft.)
         (404, _) => Err(format!("{site} has no full release for it: if it only publishes pre-releases, turn on Include pre-releases")),
-        // Without signing in, GitHub allows 60 checks an hour.
-        (403 | 429, Forge::GitHub) => Err("GitHub's limit on checks was reached; try again in an hour".into()),
         (429, _) => Err(format!("{site}'s limit on checks was reached; try again later")),
         (code, _) => Err(format!("{site} answered “{code} {}”", message.reason_phrase().unwrap_or_default())),
+    }
+}
+
+/// Where it's kept when GitHub's limit on checks resets, once it's been
+/// reached (Unix time): beside the library's file, so the timer, the
+/// window and the command line all wait for it, rather than each being
+/// refused in turn. (Without signing in, GitHub allows 60 checks an hour
+/// from one address: shared with anything else checking from it.)
+fn github_limit_path() -> PathBuf {
+    crate::state::file_path().with_file_name("github-limit")
+}
+
+/// If GitHub's limit on checks is reached: when it resets (Unix time).
+pub fn github_limited() -> Option<i64> {
+    let reset: i64 = std::fs::read_to_string(github_limit_path()).ok()?.trim().parse().ok()?;
+    (reset > unix_now()).then_some(reset)
+}
+
+/// Why a source can't be checked yet, if it's on GitHub and GitHub's limit
+/// is reached (see `github_limited`).
+pub fn github_wait(source: &Source) -> Option<String> {
+    matches!(source.kind, SourceKind::Repository { forge: Forge::GitHub, .. }).then(github_limited).flatten().map(github_limit_message)
+}
+
+fn github_limit_message(reset: i64) -> String {
+    let at = glib::DateTime::from_unix_local(reset).ok().and_then(|time| time.format("%H:%M").ok());
+    match at {
+        Some(at) => format!("GitHub's limit on checks is reached until {at}: apps released there are checked again then"),
+        None => "GitHub's limit on checks is reached: apps released there are checked again later".into(),
+    }
+}
+
+fn unix_now() -> i64 {
+    glib::real_time() / 1_000_000
+}
+
+/// What says, in an answer from GitHub, whether its limit's been reached.
+#[derive(Debug, Default)]
+struct GitHubAnswer {
+    status: i32,
+    /// `x-ratelimit-remaining`: how many checks are left this hour.
+    remaining: Option<String>,
+    /// `x-ratelimit-reset`: when the hour's up (Unix time).
+    reset: Option<String>,
+    /// `retry-after`: how many seconds to wait (for its limit on checks
+    /// close together).
+    retry_after: Option<String>,
+    /// Its message says it's a rate limit.
+    says_limit: bool,
+}
+
+impl GitHubAnswer {
+    /// If it was refused for GitHub's limit: when to ask again. (A 403
+    /// can also be a refusal for something else: only one that says none
+    /// are left, or to wait, or that it's a limit, counts.)
+    fn limited_until(&self, now: i64) -> Option<i64> {
+        let number = |value: &Option<String>| value.as_deref().and_then(|value| value.trim().parse::<i64>().ok());
+        let none_left = number(&self.remaining) == Some(0);
+        let limited = self.status == 429 || (self.status == 403 && (none_left || self.retry_after.is_some() || self.says_limit));
+        if !limited {
+            return None;
+        }
+        if let Some(seconds) = number(&self.retry_after) {
+            return Some(now + seconds.max(1));
+        }
+        match (none_left, number(&self.reset)) {
+            // (At least a minute: this computer's clock may be ahead.)
+            (true, Some(reset)) => Some(reset.max(now + 60)),
+            // GitHub's advice for a limit with no time given: a minute.
+            (false, _) if self.says_limit => Some(now + 60),
+            _ => Some(now + 60 * 60),
+        }
     }
 }
 
@@ -812,6 +905,40 @@ pub(crate) fn session() -> soup::Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn githubs_limit_is_told_from_its_answer() {
+        let now = 1_000_000;
+        let answer = |status, remaining: Option<&str>, reset: Option<&str>, retry_after: Option<&str>, says_limit| GitHubAnswer {
+            status,
+            remaining: remaining.map(String::from),
+            reset: reset.map(String::from),
+            retry_after: retry_after.map(String::from),
+            says_limit,
+        };
+        assert_eq!(answer(200, Some("59"), Some("1001000"), None, false).limited_until(now), None);
+        assert_eq!(answer(403, Some("0"), Some("1001000"), None, true).limited_until(now), Some(1_001_000), "till it resets");
+        assert_eq!(answer(403, Some("0"), Some("999000"), None, false).limited_until(now), Some(now + 60), "a clock ahead of GitHub's");
+        assert_eq!(answer(403, Some("12"), None, Some("30"), true).limited_until(now), Some(now + 30), "checks too close together");
+        assert_eq!(answer(403, None, None, None, true).limited_until(now), Some(now + 60));
+        assert_eq!(answer(429, None, None, None, false).limited_until(now), Some(now + 3600));
+        assert_eq!(answer(403, Some("40"), Some("1001000"), None, false).limited_until(now), None, "refused for something else");
+    }
+
+    #[test]
+    fn githubs_limit_holds_off_only_github() {
+        let path = github_limit_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let github = Source::of_url("https://github.com/a/b", None).unwrap();
+        let codeberg = Source::of_url("https://codeberg.org/a/b", None).unwrap();
+        assert_eq!(github_wait(&github), None);
+        std::fs::write(&path, (unix_now() + 600).to_string()).unwrap();
+        assert!(github_wait(&github).unwrap().contains("GitHub's limit on checks is reached until"));
+        assert_eq!(github_wait(&codeberg), None);
+        std::fs::write(&path, (unix_now() - 1).to_string()).unwrap();
+        assert_eq!(github_wait(&github), None, "once it's reset");
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn repository_urls() {
