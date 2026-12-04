@@ -385,19 +385,15 @@ pub(crate) fn grid_icon_size(state: &State) -> i32 {
     state.grid_icon_size.clamp(GRID_ICON_SIZES[0], MAX_GRID_ICON_SIZE) as i32
 }
 
-/// The icon the user chose (saved in the app's folder), else the one saved
-/// with the active version, else with the newest version that has one,
-/// else a generic icon for the app's type.
+/// The icon the active version shows (see `files::icon_file`), else the
+/// newest version that has one, else the one chosen for every version
+/// (for an app with no versions left), else a generic icon for the app's
+/// type.
 pub(crate) fn app_icon(state: &State, app: &App, size: i32) -> gtk::Image {
     let active_first = app.active().into_iter().chain(app.versions.iter().rev()).map(|v| &v.version_name);
-    let version_icons = active_first
-        .filter_map(|version| state.version_folder(&app.name, version))
-        .filter_map(|folder| files::find_version_icon(&folder));
-    let texture = state
-        .app_folder(&app.name)
-        .and_then(|folder| files::find_icon(&folder))
-        .into_iter()
-        .chain(version_icons)
+    let texture = active_first
+        .filter_map(|version| files::icon_file(state, app, version))
+        .chain(state.app_folder(&app.name).and_then(|folder| files::find_icon(&folder)))
         .find_map(|path| load_icon(&path));
     let image = match texture {
         Some(texture) => gtk::Image::from_paintable(Some(&texture)),
@@ -422,7 +418,7 @@ thread_local! {
 /// it's bigger (see there for why). Icons Entwine saved are already that
 /// small; this is for ones put in the library folder by hand. SVGs are drawn
 /// at that size, so they stay sharp zoomed in.
-fn load_icon(path: &Path) -> Option<gdk::Texture> {
+pub(crate) fn load_icon(path: &Path) -> Option<gdk::Texture> {
     let max = ICON_PIXELS as i32;
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let cached = ICONS.with_borrow(|icons| icons.get(path).filter(|(when, _)| *when == modified).map(|(_, t)| t.clone()));

@@ -172,8 +172,12 @@ fn plan_with_choices(state: &State, addition: &Addition, choices: AddChoices) ->
     addition.stamp(&mut plan);
     if let Some(recipe) = &choices.recipe {
         recipe.stamp(&mut plan);
-        // Remembered, so the icon can be fetched again if it's lost.
-        if matches!(recipe.icon, Some(Ok(_))) {
+        // A file among its own, where its release has it; else the image
+        // fetched for it, remembered so it can be fetched again if it's lost.
+        let path = recipe.icon_path.clone().filter(|path| addition.image_files().iter().any(|(found, _)| found == path));
+        if path.is_some() {
+            plan.entry.icon_path = path;
+        } else if matches!(recipe.icon, Some(Ok(_))) {
             plan.entry.icon_url = recipe.icon_url.clone();
         }
     }
@@ -331,6 +335,16 @@ pub async fn install(store: &Store, info: &Inspection, mut plan: Plan, items: &[
         && let Err(e) = files::save_version_icon(&version_folder, &icon.0)
     {
         problems.push(format!("Couldn't save the icon of “{name}” {version}: {e}"));
+    }
+    // Its icon is one of its files: said if this version hasn't got it.
+    if added {
+        let state = store.state.borrow();
+        let missing = state.app(&name).and_then(|app| app.icon_path.clone()).filter(|path| {
+            state.core_folder(&name, &version).and_then(|core| files::file_within(&core, path)).is_none()
+        });
+        if let Some(path) = missing {
+            problems.push(format!("Its icon, {path}, isn't among the files of {version}: it shows its own icon, or a generic one"));
+        }
     }
 
     let mut done = Done::new(match &committed.outcome {

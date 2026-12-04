@@ -889,9 +889,64 @@ fn an_icon_from_its_url_is_restored_until_another_is_chosen() {
     assert!(results[0].as_ref().unwrap_err().starts_with("Couldn't restore the icon of “Tool”"), "{results:?}");
 
     // The user chose another: no longer restored from there.
-    assert_eq!(forget_icon_url(&mut state, "Tool"), None);
+    set(&mut state, Some("Tool"), Setting::Icon(IconChoice::Own)).unwrap();
     assert_eq!(state.app("Tool").unwrap().icon_url, None);
     assert!(lost_icons(&state).iter().all(|lost| lost.app != "Tool"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_apps_icon_is_its_own_an_image_or_one_of_its_files() {
+    let root = std::env::temp_dir().join(format!("entwine-ops-icon-choice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut state = library(&[("Tool", &["1.0", "2.0"])]);
+    state.defaults.library_location = root.join("library");
+    let svg = |colour: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" fill="{colour}"/>"#).into_bytes();
+    // 1.0 has its icon; 2.0 has another at the same path; neither has an own one.
+    for (version, colour) in [("1.0", "red"), ("2.0", "blue")] {
+        let core = state.core_folder("Tool", version).unwrap();
+        std::fs::create_dir_all(core.join("share")).unwrap();
+        std::fs::write(core.join("share/tool.svg"), svg(colour)).unwrap();
+    }
+    std::fs::create_dir_all(state.app_folder("Tool").unwrap()).unwrap();
+    let icon = |state: &State, version: &str| files::icon_file(state, state.app("Tool").unwrap(), version);
+    assert_eq!(icon(&state, "2.0"), None, "its own: it has none");
+
+    // One of its files: each version shows its own.
+    set(&mut state, Some("Tool"), Setting::Icon(IconChoice::FromFiles("share/tool.svg".into()))).unwrap();
+    assert_eq!(state.app("Tool").unwrap().icon_path.as_deref(), Some("share/tool.svg"));
+    for (version, colour) in [("1.0", "red"), ("2.0", "blue")] {
+        assert_eq!(std::fs::read(icon(&state, version).unwrap()).unwrap(), svg(colour), "{version}'s own file");
+    }
+    assert!(set(&mut state, Some("Tool"), Setting::Icon(IconChoice::FromFiles("share/none.svg".into()))).unwrap_err().contains("There's no share/none.svg"));
+    assert!(set(&mut state, Some("Tool"), Setting::Icon(IconChoice::FromFiles("../../etc/passwd".into()))).unwrap_err().contains("isn't a path within"));
+
+    // An image, the same in every version: instead of its files.
+    let image = svg("green");
+    set(&mut state, Some("Tool"), Setting::Icon(IconChoice::Image { bytes: image.clone(), url: Some("https://example.com/i.svg".into()) })).unwrap();
+    let app = state.app("Tool").unwrap();
+    assert_eq!((app.icon_path.as_deref(), app.icon_url.as_deref()), (None, Some("https://example.com/i.svg")));
+    for version in ["1.0", "2.0"] {
+        assert_eq!(std::fs::read(icon(&state, version).unwrap()).unwrap(), image);
+    }
+    assert!(set(&mut state, Some("Tool"), Setting::Icon(IconChoice::Image { bytes: b"not an image".to_vec(), url: None })).is_err());
+
+    // One of its files again: the image goes.
+    set(&mut state, Some("Tool"), Setting::Icon(IconChoice::FromFiles("share/tool.svg".into()))).unwrap();
+    assert_eq!(files::find_icon(&state.app_folder("Tool").unwrap()), None);
+    assert_eq!(state.app("Tool").unwrap().icon_url, None);
+    // A version without the file: its own, else none.
+    std::fs::remove_file(state.core_folder("Tool", "2.0").unwrap().join("share/tool.svg")).unwrap();
+    assert_eq!(icon(&state, "2.0"), None);
+    // Nor through a link out of its folder.
+    std::os::unix::fs::symlink(root.join("elsewhere.svg"), state.core_folder("Tool", "2.0").unwrap().join("share/tool.svg")).unwrap();
+    std::fs::write(root.join("elsewhere.svg"), svg("black")).unwrap();
+    assert_eq!(icon(&state, "2.0"), None, "not through a link that leads out");
+
+    // Its own again.
+    set(&mut state, Some("Tool"), Setting::Icon(IconChoice::Own)).unwrap();
+    assert_eq!(state.app("Tool").unwrap().icon_path, None);
+    assert_eq!(icon(&state, "1.0"), None);
     std::fs::remove_dir_all(&root).unwrap();
 }
 

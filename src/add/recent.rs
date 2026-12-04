@@ -21,7 +21,7 @@ use crate::inspect::Inspection;
 use crate::recipe::Recipe;
 use crate::state::{AddAction, Outcome, Plan, Target};
 use crate::widgets::file_icon;
-use crate::{Ctx, files, ops};
+use crate::{Ctx, ops};
 
 /// Dropped programs waiting for their Add to Library form (or for the
 /// error saying why they can't be added). These are shown one at a time,
@@ -415,9 +415,11 @@ fn show_next(ctx: &Ctx) {
                     #[strong] on_done,
                     #[strong] recipe,
                     async move {
-                        let form::Chosen { mut plan, info, action, icon, icon_url, items } = chosen;
-                        // Remembered, so the icon can be fetched again if it's lost.
-                        plan.entry.icon_url = icon_url;
+                        let form::Chosen { mut plan, info, action, icon, icon_url_to_retry, items } = chosen;
+                        // (Tried again later: see `ops::restore_icons`.)
+                        if icon_url_to_retry.is_some() {
+                            plan.entry.icon_url = icon_url_to_retry;
+                        }
                         addition.stamp(&mut plan);
                         if let Some(recipe) = &recipe {
                             recipe.stamp(&mut plan);
@@ -433,10 +435,11 @@ fn show_next(ctx: &Ctx) {
                             Some(Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. }) => addition.tidy_up(action),
                             _ => addition.discard(),
                         }
-                        if let Some(Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. }) = outcome
-                            && let Some(icon) = icon
+                        // (A new app has its own icon already.)
+                        if let Some(Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. }) = &outcome
+                            && !(icon == ops::IconChoice::Own && outcome == Some(Outcome::NewApp))
                         {
-                            save_chosen_icon(&ctx, &name, &icon);
+                            set_icon(&ctx, &name, icon);
                         }
                         if outcome == Some(Outcome::NewApp) {
                             show_in_library(&ctx);
@@ -473,21 +476,18 @@ fn show_in_library(ctx: &Ctx) {
     }
 }
 
-/// Save the icon chosen in the form as the app's own (in its folder, the
-/// same as choosing one on its page), now that the app is in the library.
-fn save_chosen_icon(ctx: &Ctx, name: &str, icon: &[u8]) {
-    let folder = ctx.store.state.borrow().app_folder(name);
-    let Some(folder) = folder else { return };
-    match files::save_icon(&folder, icon) {
-        Ok(()) => {
-            // Its desktop entry shows it too.
-            for problem in crate::desktop_entry::sync(&ctx.store.state.borrow()).problems {
+/// Give the app the icon chosen in the form (the same as choosing it on
+/// its page), now that it's in the library: saying only what went wrong.
+fn set_icon(ctx: &Ctx, name: &str, icon: ops::IconChoice) {
+    match ops::set(&mut ctx.store.state.borrow_mut(), Some(name), ops::Setting::Icon(icon)) {
+        Ok(done) => {
+            for problem in done.problems {
                 ctx.toast(&problem);
             }
-            ctx.library.refresh(ctx);
         }
-        Err(e) => ctx.toast(&format!("Couldn't save the icon of “{name}”: {e}")),
+        Err(why) => ctx.toast(&format!("Couldn't give “{name}” the icon chosen: {why}")),
     }
+    ctx.library.refresh(ctx);
 }
 
 /// Add an "Add…" button to the row of a file whose form was closed, to

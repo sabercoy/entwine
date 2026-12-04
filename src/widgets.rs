@@ -110,50 +110,125 @@ pub fn show_icon(image: &gtk::Image, bytes: Option<&[u8]>, fallback: &str) {
     }
 }
 
-/// A big icon with a pencil button on its corner, for choosing a different
-/// one. The button runs the `icon.choose` action; once an icon has been
-/// chosen (`set_custom`), it opens a menu that can also run `icon.reset`,
-/// to go back to the app's own. The caller adds the `icon` action group.
-// `glib::Downgrade`: a weak version (`IconEditorWeak`), for the button's
-// own handlers to refer to it without keeping it alive forever.
-#[derive(Clone, glib::Downgrade)]
-pub struct IconEditor {
-    pub overlay: gtk::Overlay,
-    /// The opaque disc the button sits on.
-    cutout: gtk::Box,
+/// What an app's icon is, to say on its Icon row (see `IconRow`).
+pub enum IconSetting<'a> {
+    /// Its own: `has_own`, else there's none, so a generic one.
+    Own { has_own: bool },
+    /// An image chosen for every version, from `url` if it came from one.
+    Image { url: Option<&'a str> },
+    /// A file among each version's own; `missing` in this version, if it is.
+    FromFiles { path: &'a str, missing: Option<&'a str> },
 }
 
-impl IconEditor {
-    pub fn new(icon: &impl IsA<gtk::Widget>, custom: bool) -> Self {
-        let overlay = gtk::Overlay::builder().child(icon).halign(gtk::Align::Center).build();
-        let cutout = gtk::Box::builder()
-            .css_classes(["cutout-button"])
-            .halign(gtk::Align::End)
-            .valign(gtk::Align::End)
+impl IconSetting<'_> {
+    pub fn subtitle(&self) -> String {
+        match self {
+            IconSetting::Own { has_own: true } => "Its own".into(),
+            IconSetting::Own { has_own: false } => "A generic icon".into(),
+            IconSetting::Image { url: Some(url) } => format!("A copy of the image from {url}: the same in every version"),
+            IconSetting::Image { url: None } => "A copy of the image chosen: the same in every version".into(),
+            IconSetting::FromFiles { path, missing: None } => format!("{path}, from its files: each version shows its own"),
+            IconSetting::FromFiles { path, missing: Some(version) } => format!("{path}, from its files: version {version} hasn't got it"),
+        }
+    }
+}
+
+/// An app's Icon row: a thumbnail of its icon, what it is (see
+/// `IconSetting`), and a menu to change it. The menu runs `icon.choose`
+/// (an image, for every version: see `choose_icon_image`), `icon.files`
+/// (one of its files: see `choose_image_file`) and `icon.own` (back to
+/// its own): the caller adds the `icon` action group to `row`.
+// `glib::Downgrade`: a weak version (`IconRowWeak`), for its own menu's
+// handlers to refer to it without keeping it alive forever.
+#[derive(Clone, glib::Downgrade)]
+pub struct IconRow {
+    pub row: adw::ActionRow,
+    thumbnail: gtk::Image,
+    menu: gtk::MenuButton,
+}
+
+impl IconRow {
+    pub fn new() -> Self {
+        let row = adw::ActionRow::builder().title("Icon").use_markup(false).build(); // paths may contain "&" or "<"
+        let thumbnail = gtk::Image::builder().pixel_size(32).build();
+        row.add_prefix(&thumbnail);
+        let menu = gtk::MenuButton::builder()
+            .icon_name("document-edit-symbolic")
+            .valign(gtk::Align::Center)
+            .tooltip_text("Change Icon")
+            .css_classes(["flat"])
             .build();
-        overlay.add_overlay(&cutout);
-        let editor = IconEditor { overlay, cutout };
-        editor.set_custom(custom);
-        editor
+        row.add_suffix(&menu);
+        row.set_activatable_widget(Some(&menu));
+        IconRow { row, thumbnail, menu }
     }
 
-    /// A plain button while there's nothing to reset; a menu once there is.
-    pub fn set_custom(&self, custom: bool) {
-        let edit: gtk::Widget = if custom {
-            let menu = gio::Menu::new();
-            menu.append(Some("_Choose Image…"), Some("icon.choose"));
-            menu.append(Some("_Use App's Own Icon"), Some("icon.reset"));
-            gtk::MenuButton::builder().icon_name("document-edit-symbolic").menu_model(&menu).build().upcast()
-        } else {
-            gtk::Button::builder().icon_name("document-edit-symbolic").action_name("icon.choose").build().upcast()
-        };
-        edit.add_css_class("circular");
-        edit.set_tooltip_text(Some("Change Icon"));
-        while let Some(old) = self.cutout.first_child() {
-            self.cutout.remove(&old);
+    /// Show the icon (`texture`, else the theme's `fallback`), say what it
+    /// is, and offer what it can change to: one of its files (`files`: it
+    /// has image files), or its own (`own`: it isn't already).
+    pub fn show(&self, texture: Option<&gdk::Texture>, fallback: &str, setting: &IconSetting, files: bool, own: bool) {
+        match texture {
+            Some(texture) => self.thumbnail.set_paintable(Some(texture)),
+            None => self.thumbnail.set_icon_name(Some(fallback)),
         }
-        self.cutout.append(&edit);
+        self.row.set_subtitle(&setting.subtitle());
+        if matches!(setting, IconSetting::FromFiles { missing: Some(_), .. }) {
+            self.row.add_css_class("warning");
+        } else {
+            self.row.remove_css_class("warning");
+        }
+        let menu = gio::Menu::new();
+        menu.append(Some("_Choose an Image for Every Version…"), Some("icon.choose"));
+        if files {
+            menu.append(Some("_Use a File From Each Version…"), Some("icon.files"));
+        }
+        if own {
+            menu.append(Some("Use Its _Own Icon"), Some("icon.own"));
+        }
+        self.menu.set_menu_model(Some(&menu));
     }
+}
+
+/// The most image files listed to choose from (see `choose_image_file`).
+const MOST_IMAGES_LISTED: usize = 300;
+
+/// Ask which of an app's image files is its icon (see `App::icon_path`):
+/// `images` are each one's path within its version, and where it is now.
+/// `on_chosen` hears the path of the one chosen.
+pub fn choose_image_file(ctx: &Ctx, images: Vec<(String, std::path::PathBuf)>, on_chosen: impl Fn(String) + 'static) {
+    let dialog = adw::Dialog::builder().title("Use a File From Each Version").content_width(480).content_height(560).build();
+    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).valign(gtk::Align::Start).build();
+    let on_chosen = Rc::new(on_chosen);
+    for (path, file) in images.into_iter().take(MOST_IMAGES_LISTED) {
+        let row = adw::ActionRow::builder().title(&path).use_markup(false).activatable(true).build();
+        let image = gtk::Image::from_file(&file);
+        image.set_pixel_size(32);
+        row.add_prefix(&image);
+        row.connect_activated(glib::clone!(
+            #[strong] on_chosen,
+            #[weak] dialog,
+            move |_| {
+                on_chosen(path.clone());
+                dialog.close();
+            }
+        ));
+        list.append(&row);
+    }
+    let content = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).build();
+    content.append(
+        &gtk::Label::builder()
+            .label("Each version shows its own file at this path: if an update changes it, its icon changes too.")
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    content.append(&list);
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    view.set_content(Some(&gtk::ScrolledWindow::builder().child(&content).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build()));
+    dialog.set_child(Some(&view));
+    dialog.present(Some(&ctx.window));
 }
 
 /// Ask for an image to use as an app's icon. Returns it ready to save with
@@ -165,7 +240,7 @@ pub async fn choose_icon_image(ctx: &Ctx) -> Option<Vec<u8>> {
     images.add_mime_type("image/*");
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&images);
-    let chooser = gtk::FileDialog::builder().title("Choose Icon").filters(&filters).default_filter(&images).build();
+    let chooser = gtk::FileDialog::builder().title("Choose an Image for Every Version").filters(&filters).default_filter(&images).build();
     // Cancelling the chooser counts as an error: nothing to do then.
     let file = chooser.open_future(Some(&ctx.window)).await.ok()?;
     let bytes = match file.load_bytes_future().await {

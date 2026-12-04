@@ -1,5 +1,6 @@
 //! An app's icon from its `iconUrl` (see `App::icon_url`): fetched again
-//! when its file is gone, and forgotten once the user chooses another.
+//! when its file is gone. (Forgotten once another's chosen: see
+//! `Setting::Icon`.)
 
 use super::*;
 
@@ -42,13 +43,4 @@ pub async fn restore_icons(lost: Vec<LostIcon>) -> Vec<Result<String, String>> {
         });
     }
     results
-}
-
-/// Forget where an app's icon came from, now that the user has chosen
-/// another or gone back to its own: it's no longer restored from there.
-/// Returns why that couldn't be saved, if it couldn't.
-pub fn forget_icon_url(state: &mut State, name: &str) -> Option<String> {
-    let app = state.app_mut(name)?;
-    app.icon_url.take()?;
-    state.save_problem()
 }

@@ -387,6 +387,12 @@ pub struct App {
     /// chooses another icon, or goes back to the app's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_url: Option<String>,
+    /// Its icon is a file among each version's own (in its `core` folder):
+    /// this one, as a path within it (`share/icons/app.svg`). Each version
+    /// shows its own, so it changes as the app's does. Instead of an icon
+    /// chosen for every version (see `files::icon_file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
     /// The folder it's started in, where it finds (and makes) files given
     /// without a full path.
     #[serde(default)]

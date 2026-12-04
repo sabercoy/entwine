@@ -116,6 +116,9 @@ pub(super) fn show(state: &State, name: Option<&str>) -> String {
     if let Some(url) = &app.icon_url {
         lines.push(format!("Icon from:        {url}"));
     }
+    if let Some(path) = &app.icon_path {
+        lines.push(format!("icon-path:        {path} (each version's own)"));
+    }
     if let Err(why) = ops::launch_command(state, app, &[]) {
         lines.push(format!("Can't launch:     {why}"));
     }

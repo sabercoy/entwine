@@ -11,7 +11,9 @@ use gtk::{gdk, gio, glib};
 
 use crate::library::{app_icon, grid_icon_size, summary};
 use crate::state::{App, AppType, Outcome, RunIn, State, Target};
-use crate::widgets::{self, IconEditor, choose_icon_image};
+use std::path::PathBuf;
+
+use crate::widgets::{self, IconRow, IconSetting, choose_icon_image};
 use crate::add::recent;
 use crate::{Ctx, files, ops, system};
 
@@ -170,7 +172,7 @@ fn fill_app_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
 
     // Big icon and name at the top.
     let hero = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
-    hero.append(&icon_editor(ctx, &state, app, &reload));
+    hero.append(&app_icon(&state, app, grid_icon_size(&state)));
     hero.append(&gtk::Label::builder().label(name).css_classes(["title-1"]).wrap(true).build());
     hero.append(&gtk::Label::builder().label(summary(app)).css_classes(["dim-label"]).wrap(true).build());
     // Its active version is for another processor: it likely won't run.
@@ -187,7 +189,7 @@ fn fill_app_page(ctx: &Ctx, name: &str, toolbar: &adw::ToolbarView) {
     let hero_group = adw::PreferencesGroup::new();
     hero_group.add(&hero);
     page.add(&hero_group);
-    page.add(&general_group(ctx, app, toolbar));
+    page.add(&general_group(ctx, app, toolbar, &reload));
 
     // Each override of a Preferences setting is in the group of the same
     // name there: Version limit in Versions, Auto update in Updates.
@@ -274,72 +276,61 @@ pub(super) fn replace_page(toolbar: &adw::ToolbarView, page: &adw::PreferencesPa
     handler.set(Some(id));
 }
 
-/// The app's big icon, with a pencil button on its corner for choosing a
-/// different one. Once one is chosen, the button opens a menu that can
-/// also go back to the app's own icon.
-fn icon_editor(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn Fn()>) -> gtk::Overlay {
-    // The same size as in the Library's grid.
-    let icon = app_icon(state, app, grid_icon_size(state));
-    let Some(app_folder) = state.app_folder(&app.name) else {
-        return gtk::Overlay::builder().child(&icon).halign(gtk::Align::Center).build();
-    };
-    let editor = IconEditor::new(&icon, files::find_icon(&app_folder).is_some());
-    // An icon from the app's `iconUrl` is no longer fetched again from
-    // there, once the user has chosen another or gone back to its own.
-    // (And its desktop entry shows the new icon.)
-    let forget_url = glib::clone!(#[strong] ctx, #[to_owned(rename_to = name)] app.name, move || {
-        let mut state = ctx.store.state.borrow_mut();
-        let problems = ops::forget_icon_url(&mut state, &name).into_iter().chain(crate::desktop_entry::sync(&state).problems);
-        for problem in problems {
-            ctx.toast(&problem);
+/// The app's icon (see `widgets::IconRow`): what it shows, and a menu to
+/// choose an image for every version, use one of its files (those of its
+/// active version, listed), or go back to its own.
+fn icon_row(ctx: &Ctx, app: &App, reload: &Rc<dyn Fn()>) -> adw::ActionRow {
+    let state = ctx.store.state.borrow();
+    let name = app.name.clone();
+    let active = app.active().map(|version| version.version_name.clone());
+    let core = active.as_ref().and_then(|version| state.core_folder(&name, version));
+    let images: Vec<(String, PathBuf)> = core
+        .as_ref()
+        .map(|core| files::image_files(core).into_iter().map(|path| (path.clone(), core.join(&path))).collect())
+        .unwrap_or_default();
+    let chosen = state.app_folder(&name).and_then(|folder| files::find_icon(&folder)).is_some();
+    let has_own = active.as_ref().and_then(|version| state.version_folder(&name, version)).and_then(|folder| files::find_version_icon(&folder)).is_some();
+    let setting = match (&app.icon_path, chosen) {
+        (Some(path), _) => {
+            let there = core.as_ref().and_then(|core| files::file_within(core, path)).is_some();
+            IconSetting::FromFiles { path, missing: active.as_deref().filter(|_| !there) }
         }
-    });
+        (None, true) => IconSetting::Image { url: app.icon_url.as_deref() },
+        (None, false) => IconSetting::Own { has_own },
+    };
+    let texture = active.as_ref().and_then(|version| files::icon_file(&state, app, version)).and_then(|path| crate::library::load_icon(&path));
+    let fallback = if app.kind == AppType::Script { "text-x-script" } else { "application-x-executable" };
+    let row = IconRow::new();
+    row.show(texture.as_ref(), fallback, &setting, !images.is_empty(), !matches!(setting, IconSetting::Own { .. }));
+    drop(state);
 
+    // Each change shown on the page, in the Library and in its desktop entry.
+    let set = Rc::new(glib::clone!(#[strong] ctx, #[strong] reload, #[strong] name, move |choice: ops::IconChoice| {
+        let result = ops::set(&mut ctx.store.state.borrow_mut(), Some(&name), ops::Setting::Icon(choice));
+        ctx.report(result);
+        reload();
+    }));
     let actions = gio::SimpleActionGroup::new();
     let choose = gio::SimpleAction::new("choose", None);
-    choose.connect_activate(glib::clone!(
-        #[strong] ctx,
-        #[strong] reload,
-        #[strong] app_folder,
-        #[strong] forget_url,
-        move |_, _| {
-            glib::spawn_future_local(glib::clone!(
-                #[strong] ctx,
-                #[strong] reload,
-                #[strong] app_folder,
-                #[strong] forget_url,
-                async move {
-                    let Some(image) = choose_icon_image(&ctx).await else { return };
-                    match files::save_icon(&app_folder, &image) {
-                        Ok(()) => {
-                            forget_url();
-                            reload();
-                        }
-                        Err(e) => ctx.toast(&format!("Couldn't save the icon: {e}")),
-                    }
-                }
-            ));
-        }
-    ));
-    actions.add_action(&choose);
-    let reset = gio::SimpleAction::new("reset", None);
-    reset.connect_activate(glib::clone!(
-        #[strong] ctx,
-        #[strong] reload,
-        #[strong] app_folder,
-        move |_, _| {
-            match files::remove_icon(&app_folder) {
-                Ok(()) => {
-                    forget_url();
-                    reload();
-                }
-                Err(e) => ctx.toast(&format!("Couldn't remove the icon: {e}")),
+    choose.connect_activate(glib::clone!(#[strong] ctx, #[strong] set, move |_, _| {
+        glib::spawn_future_local(glib::clone!(#[strong] ctx, #[strong] set, async move {
+            if let Some(bytes) = choose_icon_image(&ctx).await {
+                set(ops::IconChoice::Image { bytes, url: None });
             }
-        }
-    ));
-    actions.add_action(&reset);
-    editor.overlay.insert_action_group("icon", Some(&actions));
-    editor.overlay
+        }));
+    }));
+    actions.add_action(&choose);
+    let from_files = gio::SimpleAction::new("files", None);
+    from_files.connect_activate(glib::clone!(#[strong] ctx, #[strong] set, move |_, _| {
+        let set = set.clone();
+        widgets::choose_image_file(&ctx, images.clone(), move |path| set(ops::IconChoice::FromFiles(path)));
+    }));
+    actions.add_action(&from_files);
+    let own = gio::SimpleAction::new("own", None);
+    own.connect_activate(glib::clone!(#[strong] set, move |_, _| set(ops::IconChoice::Own)));
+    actions.add_action(&own);
+    row.row.insert_action_group("icon", Some(&actions));
+    row.row
 }
 
 /// "Launch": runs the active version. Disabled, with the reason as its
@@ -370,7 +361,7 @@ fn launch_button(ctx: &Ctx, state: &State, app: &App) -> gtk::Button {
 
 /// The app's name, where it's kept, its homepage and how it runs: things
 /// about the app itself, with no counterpart in Preferences.
-fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::PreferencesGroup {
+fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView, reload: &Rc<dyn Fn()>) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder().title("General").build();
     let name = app.name.clone();
 
@@ -395,6 +386,7 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView) -> adw::Prefe
         }
     ));
     group.add(&name_row);
+    group.add(&icon_row(ctx, app, reload));
     group.add(&location_row(ctx, app, toolbar));
     let rebuild: Rc<dyn Fn()> = Rc::new(glib::clone!(#[strong] ctx, #[strong] name, #[weak] toolbar, move || rebuild_later(&ctx, &name, &toolbar)));
     group.add(&optional_row(ctx, &name, "Homepage", app.homepage_url.as_deref(), ops::Setting::Homepage, true, &rebuild));

@@ -25,8 +25,9 @@ use crate::state::{
     Details, AddAction, Outcome, Overrides, Plan, RunIn, Target, AutoUpdate, VersionLimit, check_folder_name,
 };
 use crate::widgets::{
-    IconEditor, choose_icon_image, combo_row, override_row, show_icon, shown_version_limit, version_limit_rows,
+    IconRow, IconSetting, choose_icon_image, combo_row, override_row, show_icon, shown_version_limit, version_limit_rows,
 };
+use crate::ops::IconChoice;
 use crate::{Ctx, files, ops, widgets};
 
 /// The choices of the "When added" drop-down, in order.
@@ -71,10 +72,11 @@ pub struct Chosen {
     /// The program, inspected.
     pub info: Rc<Inspection>,
     pub action: AddAction,
-    /// The icon chosen for the app, if one was.
-    pub icon: Option<Vec<u8>>,
-    /// Where it came from, if that's the recipe's `iconUrl` (see `App::icon_url`).
-    pub icon_url: Option<String>,
+    /// The app's icon, as chosen (see `ops::IconChoice`).
+    pub icon: IconChoice,
+    /// The recipe's `iconUrl`, when it couldn't be fetched and no other
+    /// icon was chosen: remembered, so it's tried again (see `App::icon_url`).
+    pub icon_url_to_retry: Option<String>,
     /// Everything to copy or move: the program, and what comes along.
     pub items: Vec<Item>,
 }
@@ -233,13 +235,14 @@ pub fn show(
     drop(state);
     form.add.add_css_class("suggested-action");
 
-    // The icon chosen for the app, if one has been: shared by the icon's
-    // buttons and "Add to Library".
-    let chosen_icon: Rc<RefCell<Option<Vec<u8>>>> = Rc::default();
-    // Whether the app's icon is still the recipe's (see `icon_editor`).
-    let recipe_icon = Rc::new(Cell::new(true));
+    // The app's icon, as chosen here: shared by its row, the big one at
+    // the top, and "Add to Library".
+    let icon_choice = Rc::new(RefCell::new(initial_icon(ctx, &job)));
+    // Whether another icon's been chosen in the form.
+    let icon_changed = Rc::new(Cell::new(false));
+    let preview = gtk::Image::builder().pixel_size(grid_icon_size(&ctx.store.state.borrow())).halign(gtk::Align::Center).build();
     let page = adw::PreferencesPage::new();
-    page.add(&hero(ctx, &job, &chosen_icon, &recipe_icon));
+    page.add(&hero(&job, &preview));
     if let Some(recipe) = &job.recipe {
         page.add(&recipe_group(recipe));
         // Downloaded into the cache: always moved from there, never copied.
@@ -268,6 +271,7 @@ pub fn show(
     // A new version goes into its app, whatever its name.
     form.name.set_sensitive(job.target == Target::NewApp);
     app.add(&form.name);
+    app.add(&icon_row(ctx, &job, &icon_choice, &icon_changed, &preview));
     app.add(&form.version);
     // Only AppImages have one; it's how new versions are recognised. Hidden
     // rather than left out, so it stays alive (see `Form`).
@@ -413,9 +417,13 @@ pub fn show(
             let (Some(plan), _, true) = form.evaluate(&ctx, &job) else { return };
             let items = job.addition.items(&plan.core_folder());
             added.set(true);
-            let icon = chosen_icon.borrow().clone();
-            let icon_url = job.recipe.as_ref().and_then(|recipe| recipe.icon_url.clone()).filter(|_| recipe_icon.get());
-            on_add(Chosen { plan, info: job.info(), action: form.add_action(), icon, icon_url, items });
+            let icon = icon_choice.borrow().clone();
+            let icon_url_to_retry = job
+                .recipe
+                .as_ref()
+                .filter(|recipe| matches!(recipe.icon, Some(Err(_))) && !icon_changed.get())
+                .and_then(|recipe| recipe.icon_url.clone());
+            on_add(Chosen { plan, info: job.info(), action: form.add_action(), icon, icon_url_to_retry, items });
             form.dialog.close();
         }
     ));
@@ -617,9 +625,9 @@ impl Form {
     }
 }
 
-/// The app's icon (with a button to choose a different one), the dropped
-/// file or folder's name, and what kind of program it is.
-fn hero(ctx: &Ctx, job: &Job, chosen: &Rc<RefCell<Option<Vec<u8>>>>, recipe_icon: &Rc<Cell<bool>>) -> adw::PreferencesGroup {
+/// The app's icon (`preview`: see `icon_row`), the dropped file or
+/// folder's name, and what kind of program it is.
+fn hero(job: &Job, preview: &gtk::Image) -> adw::PreferencesGroup {
     let info = job.info();
     let mut facts = info.kind.label().to_string();
     if let Some(interpreter) = &info.interpreter {
@@ -643,8 +651,7 @@ fn hero(ctx: &Ctx, job: &Job, chosen: &Rc<RefCell<Option<Vec<u8>>>>, recipe_icon
     };
 
     let hero = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
-    let from_recipe = job.recipe.as_ref().and_then(|recipe| recipe.icon.clone()).and_then(Result::ok);
-    hero.append(&icon_editor(ctx, &info, &job.target, chosen, from_recipe, recipe_icon));
+    hero.append(preview);
     hero.append(
         &gtk::Label::builder()
             .label(title)
@@ -675,80 +682,99 @@ pub fn processor_warning_label(warning: &str) -> gtk::Box {
     line
 }
 
-/// The icon the app will have: the one fetched for its recipe
-/// (`from_recipe`), else its own (see `default_icon`). With a pencil
-/// button for choosing another, or going back to its own. A chosen one
-/// (or the recipe's) goes in `chosen`, and is saved once the app is added.
-/// `recipe_icon` hears when it's no longer the recipe's.
-fn icon_editor(
-    ctx: &Ctx,
-    info: &Rc<Inspection>,
-    target: &Target,
-    chosen: &Rc<RefCell<Option<Vec<u8>>>>,
-    from_recipe: Option<Vec<u8>>,
-    recipe_icon: &Rc<Cell<bool>>,
-) -> gtk::Overlay {
-    // The same size as on an app's page, and in the Library's grid.
-    let icon = gtk::Image::builder().pixel_size(grid_icon_size(&ctx.store.state.borrow())).build();
-    let default = default_icon(ctx, info, target);
-    show_icon(&icon, from_recipe.as_deref().or(default.as_deref()), info.kind.icon_name());
-    let editor = IconEditor::new(&icon, from_recipe.is_some());
-    chosen.replace(from_recipe);
+/// The icon the app starts with in the form: the recipe's (a file among
+/// its own, where the release has it, else the image fetched for it);
+/// for a new version, its app's; else its own.
+fn initial_icon(ctx: &Ctx, job: &Job) -> IconChoice {
+    if let Some(recipe) = &job.recipe {
+        if let Some(path) = &recipe.icon_path
+            && job.addition.image_files().iter().any(|(found, _)| found == path)
+        {
+            return IconChoice::FromFiles(path.clone());
+        }
+        return match &recipe.icon {
+            Some(Ok(bytes)) => IconChoice::Image { bytes: bytes.clone(), url: recipe.icon_url.clone() },
+            _ => IconChoice::Own,
+        };
+    }
+    let Target::VersionOf(name) = &job.target else { return IconChoice::Own };
+    let state = ctx.store.state.borrow();
+    let Some(app) = state.app(name) else { return IconChoice::Own };
+    if let Some(path) = &app.icon_path {
+        return IconChoice::FromFiles(path.clone());
+    }
+    match state.app_folder(name).and_then(|folder| files::find_icon(&folder)).and_then(|path| std::fs::read(path).ok()) {
+        Some(bytes) => IconChoice::Image { bytes, url: app.icon_url.clone() },
+        None => IconChoice::Own,
+    }
+}
+
+/// The app's Icon row (see `widgets::IconRow`), for `choice`, which it
+/// changes (and then says so in `changed`); `preview`, at the top, shows
+/// it too.
+fn icon_row(ctx: &Ctx, job: &Job, choice: &Rc<RefCell<IconChoice>>, changed: &Rc<Cell<bool>>, preview: &gtk::Image) -> adw::ActionRow {
+    let images = Rc::new(job.addition.image_files());
+    let info = job.info();
+    let own = info.meta.icon.as_ref().map(|icon| icon.0.clone());
+    let fallback = info.kind.icon_name();
+    let row = IconRow::new();
+    let shown: Rc<dyn Fn()> = Rc::new(glib::clone!(
+        #[strong] choice,
+        #[strong] images,
+        #[weak] row,
+        #[weak] preview,
+        move || {
+            let choice = choice.borrow();
+            let bytes = match &*choice {
+                IconChoice::Own => own.clone(),
+                IconChoice::Image { bytes, .. } => Some(bytes.clone()),
+                IconChoice::FromFiles(path) => images.iter().find(|(found, _)| found == path).and_then(|(_, file)| std::fs::read(file).ok()),
+            };
+            show_icon(&preview, bytes.as_deref(), fallback);
+            let texture = bytes.and_then(|bytes| gtk::gdk::Texture::from_bytes(&glib::Bytes::from(&bytes)).ok());
+            let setting = match &*choice {
+                IconChoice::Own => IconSetting::Own { has_own: own.is_some() },
+                IconChoice::Image { url, .. } => IconSetting::Image { url: url.as_deref() },
+                IconChoice::FromFiles(path) => IconSetting::FromFiles { path, missing: None },
+            };
+            row.show(texture.as_ref(), fallback, &setting, !images.is_empty(), !matches!(*choice, IconChoice::Own));
+        }
+    ));
+    shown();
+    // Once another's chosen.
+    let show: Rc<dyn Fn()> = Rc::new(glib::clone!(#[strong] changed, move || {
+        changed.set(true);
+        shown();
+    }));
 
     let actions = gio::SimpleActionGroup::new();
     let choose = gio::SimpleAction::new("choose", None);
-    choose.connect_activate(glib::clone!(
-        #[strong] ctx,
-        #[strong] chosen,
-        #[strong] recipe_icon,
-        #[weak] icon,
-        #[weak] editor,
-        move |_, _| {
-            glib::spawn_future_local(glib::clone!(
-                #[strong] ctx,
-                #[strong] chosen,
-                #[strong] recipe_icon,
-                async move {
-                    let Some(image) = choose_icon_image(&ctx).await else { return };
-                    show_icon(&icon, Some(&image), "image-missing");
-                    chosen.replace(Some(image));
-                    recipe_icon.set(false);
-                    editor.set_custom(true);
-                }
-            ));
-        }
-    ));
+    choose.connect_activate(glib::clone!(#[strong] ctx, #[strong] choice, #[strong] show, move |_, _| {
+        glib::spawn_future_local(glib::clone!(#[strong] ctx, #[strong] choice, #[strong] show, async move {
+            if let Some(bytes) = choose_icon_image(&ctx).await {
+                choice.replace(IconChoice::Image { bytes, url: None });
+                show();
+            }
+        }));
+    }));
     actions.add_action(&choose);
-    let reset = gio::SimpleAction::new("reset", None);
-    let fallback = info.kind.icon_name();
-    reset.connect_activate(glib::clone!(
-        #[strong] chosen,
-        #[strong] recipe_icon,
-        #[weak] icon,
-        #[weak] editor,
-        move |_, _| {
-            chosen.replace(None);
-            recipe_icon.set(false);
-            show_icon(&icon, default.as_deref(), fallback);
-            editor.set_custom(false);
-        }
-    ));
-    actions.add_action(&reset);
-    editor.overlay.insert_action_group("icon", Some(&actions));
-    editor.overlay
-}
-
-/// The icon the app gets if none is chosen in the form: for a new version,
-/// the icon chosen for its app before, if one was (it covers every
-/// version); else the file's own, if it has one.
-fn default_icon(ctx: &Ctx, info: &Inspection, target: &Target) -> Option<Vec<u8>> {
-    let state = ctx.store.state.borrow();
-    let app_folder = match target {
-        Target::NewApp => None,
-        Target::VersionOf(name) => state.app_folder(name),
-    };
-    let chosen_before = app_folder.and_then(|folder| files::find_icon(&folder)).and_then(|path| std::fs::read(path).ok());
-    chosen_before.or_else(|| info.meta.icon.as_ref().map(|icon| icon.0.clone()))
+    let from_files = gio::SimpleAction::new("files", None);
+    from_files.connect_activate(glib::clone!(#[strong] ctx, #[strong] choice, #[strong] show, #[strong] images, move |_, _| {
+        let (choice, show) = (choice.clone(), show.clone());
+        widgets::choose_image_file(&ctx, (*images).clone(), move |path| {
+            choice.replace(IconChoice::FromFiles(path));
+            show();
+        });
+    }));
+    actions.add_action(&from_files);
+    let own = gio::SimpleAction::new("own", None);
+    own.connect_activate(glib::clone!(#[strong] choice, #[strong] show, move |_, _| {
+        choice.replace(IconChoice::Own);
+        show();
+    }));
+    actions.add_action(&own);
+    row.row.insert_action_group("icon", Some(&actions));
+    row.row
 }
 
 /// A field that's also a folder name, checked; marked as wrong if it is.

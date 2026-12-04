@@ -232,6 +232,24 @@ impl Addition {
 
     /// What to copy or move where: everything into the version's `core`
     /// folder.
+    /// Image files among what goes into the version (see
+    /// `files::image_files`: not links): as paths within its `core`
+    /// folder, and where each is now.
+    pub fn image_files(&self) -> Vec<(String, PathBuf)> {
+        let mut found = Vec::new();
+        for entry in &self.entries {
+            if entry.folder {
+                let inner = crate::files::image_files(&entry.from);
+                found.extend(inner.into_iter().map(|path| (format!("{}/{path}", entry.name), entry.from.join(&path))));
+            } else if crate::files::is_image_name(Path::new(&entry.name)) && entry.from.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                found.push((entry.name.clone(), entry.from.clone()));
+            }
+        }
+        // Those near the top first.
+        found.sort_by_key(|(path, _)| (path.matches('/').count(), path.clone()));
+        found
+    }
+
     pub fn items(&self, core_folder: &Path) -> Vec<Item> {
         self.entries.iter().map(|entry| Item { from: entry.from.clone(), to: core_folder.join(&entry.name) }).collect()
     }
@@ -339,6 +357,25 @@ mod tests {
 
     fn to(items: &[Item]) -> Vec<&Path> {
         items.iter().map(|item| item.to.as_path()).collect()
+    }
+
+    #[test]
+    fn its_image_files_are_listed_top_first() {
+        let root = std::env::temp_dir().join(format!("entwine-addition-images-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app = root.join("App");
+        fs::create_dir_all(app.join("share/icons/hicolor")).unwrap();
+        for file in ["logo.PNG", "notes.txt", "share/icons/app.svg", "share/icons/hicolor/app.png"] {
+            fs::write(app.join(file), b"").unwrap();
+        }
+        fs::write(app.join("app"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(app.join("app"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("logo.PNG", app.join("link.png")).unwrap();
+        let addition = Addition::new(std::slice::from_ref(&app)).unwrap();
+        let found: Vec<String> = addition.image_files().into_iter().map(|(path, _)| path).collect();
+        assert_eq!(found, ["logo.PNG", "share/icons/app.svg", "share/icons/hicolor/app.png"], "not links, nor other files");
+        assert_eq!(addition.image_files()[1].1, app.join("share/icons/app.svg"), "where it is now");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

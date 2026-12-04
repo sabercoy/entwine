@@ -101,12 +101,8 @@ impl Shared {
 /// variables (`var(--window-bg-color)`): those need libadwaita 1.6.
 fn load_css() {
     let mut css = String::from(
-        // An opaque disc behind a button that sits on top of a picture, a
-        // little bigger than the button, so the picture doesn't show
-        // through it and there's a gap around it (as in GNOME Settings).
-        ".cutout-button { background-color: @window_bg_color; border-radius: 9999px; padding: 2px; }
-        /* The Library grid's tiles, as round as GNOME's app grid's. */
-        flowbox.app-grid > flowboxchild { border-radius: 18px; }",
+        // The Library grid's tiles, as round as GNOME's app grid's.
+        "flowbox.app-grid > flowboxchild { border-radius: 18px; }",
     );
     // `widgets::button_row`: libadwaita 1.6 and later style it as their
     // own button rows; before that, this does (as 1.6 does).

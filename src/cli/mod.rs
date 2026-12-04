@@ -246,7 +246,10 @@ An app's options (entwine set APP SETTING VALUE):
                    into their folders and run from there, without FUSE (yes
                    unpacks the versions it has, too)
   pre-releases     yes or no, for an app released in a repository: whether its
-                   updates include pre-releases";
+                   updates include pre-releases
+  icon-path        its icon, as one of its files: a path within its version's
+                   folder, e.g. share/icons/app.svg, each version showing its
+                   own (none for its own icon again)";
 
 /// The arguments to hand on (see `prepare`), and whether they're a
 /// command, rather than just opening the window.
@@ -552,6 +555,10 @@ fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setti
         "keywords" => Setting::Keywords(none_or().map(|words| crate::state::parse_keywords(&words)).unwrap_or_default()),
         "unpack" => Setting::Unpack(yes_no()?),
         "pre-releases" => Setting::PreReleases(yes_no()?),
+        "icon-path" => Setting::Icon(match none_or() {
+            Some(path) => ops::IconChoice::FromFiles(path),
+            None => ops::IconChoice::Own,
+        }),
         _ => return Err(format!("There's no setting “{setting}” (see entwine set --help)")),
     })
 }
@@ -582,13 +589,24 @@ fn change(state: &mut State, command: Command, renamed: &mut Option<(String, Str
                 _ => unreachable!("clap takes 2 or 3"),
             };
             const LIBRARY_ONLY: [&str; 3] = ["when-added", "make-executable", "layout"];
-            const APP_ONLY: [&str; 11] =
-                ["executable", "run-in", "launch-options", "source", "pattern", "homepage", "desktop-entry", "terminal", "keywords", "unpack", "pre-releases"];
+            const APP_ONLY: [&str; 12] = [
+                "executable", "run-in", "launch-options", "source", "pattern", "homepage", "desktop-entry", "terminal", "keywords", "unpack", "pre-releases",
+                "icon-path",
+            ];
             if app.is_some() && LIBRARY_ONLY.contains(&setting.as_str()) {
                 return Err(format!("“{setting}” is the library's setting, for every app: leave out the app"));
             }
             if app.is_none() && APP_ONLY.contains(&setting.as_str()) {
                 return Err(format!("“{setting}” is an app's option: say which app, as in entwine set APP {setting} {value}"));
+            }
+            // (`none` goes back to its own icon from one of its files, but
+            // not from an image chosen for every version.)
+            if let Some(name) = &app
+                && setting == "icon-path"
+                && matches!(value.as_str(), "none" | "")
+                && state.app(name).is_some_and(|app| app.icon_path.is_none())
+            {
+                return Err(format!("“{name}”'s icon isn't one of its files"));
             }
             let setting = parse_setting(setting, value, app.is_some())?;
             ops::set(state, app.as_deref(), setting)

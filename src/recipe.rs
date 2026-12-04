@@ -63,6 +63,12 @@ pub struct Recipe {
     /// of the one its file has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_url: Option<String>,
+    /// Its icon is a file among its own (see `App::icon_path`): this one,
+    /// as a path within what its release brings (`share/icons/app.svg`).
+    /// Each version shows its own. Before `iconUrl`, if both are given:
+    /// that's used if the release doesn't have the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
     /// Words it's found by in the app launcher (see `App::keywords`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<String>,
@@ -112,6 +118,10 @@ impl Recipe {
             "Its “sourceUrl” isn't a GitHub or Codeberg repository, an update feed (https://…-linux.yml) or a zsync file (https://….zsync): only apps released on one can be added from a recipe",
         )?;
         recipe.icon_url = recipe.icon_url.map(|url| url.trim().to_string()).filter(|url| !url.is_empty());
+        recipe.icon_path = recipe.icon_path.map(|path| path.trim().to_string()).filter(|path| !path.is_empty());
+        if recipe.icon_path.as_deref().is_some_and(|path| !crate::files::is_inner_path(path)) {
+            return Err("Its “iconPath” isn't a path within the app's files (like share/icons/app.svg)".into());
+        }
         if let Some(options) = &recipe.launch_options {
             crate::launch::check(options).map_err(|e| format!("Its launch options can't be used: {e}"))?;
         }
@@ -163,6 +173,7 @@ impl Recipe {
             asset_pattern,
             homepage_url: app.homepage_url.clone(),
             icon_url: app.icon_url.clone(),
+            icon_path: app.icon_path.clone(),
             keywords: app.keywords.clone(),
             run_in: Some(app.run_in),
             launch_options: Some(app.launch_options.clone()).filter(|options| !options.is_empty()),
@@ -404,5 +415,21 @@ mod tests {
         assert!(file("app.AppImage", b"\x7fELF\x02\x01").is_none(), "a program isn't one");
         assert!(file("script.sh", b"#!/bin/sh\n").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_icon_can_be_one_of_its_files() {
+        let recipe = Recipe::parse(r#"{ "sourceUrl": "https://codeberg.org/a/b", "iconPath": " share/icons/b.svg " }"#).unwrap();
+        assert_eq!(recipe.icon_path.as_deref(), Some("share/icons/b.svg"));
+        for outside in ["/usr/share/icons/b.svg", "../b.svg", "share/../../b.svg"] {
+            let json = format!(r#"{{ "sourceUrl": "https://codeberg.org/a/b", "iconPath": "{outside}" }}"#);
+            assert!(Recipe::parse(&json).unwrap_err().contains("“iconPath” isn't a path within"), "{outside}");
+        }
+        let app: App = serde_json::from_value(serde_json::json!({
+            "name": "B", "type": "program", "sourceUrl": "https://codeberg.org/a/b", "iconPath": "share/icons/b.svg",
+            "versions": [{ "versionName": "1.0", "fileName": "b", "size": 1, "added": "" }]
+        }))
+        .unwrap();
+        assert!(Recipe::of(&app).unwrap().to_json().contains(r#""iconPath": "share/icons/b.svg""#), "shared with it");
     }
 }

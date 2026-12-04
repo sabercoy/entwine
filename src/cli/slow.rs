@@ -126,6 +126,7 @@ pub(super) async fn add_recipe(store: &ops::Store, mut recipe: Recipe, mut choic
         out.err(&format!("Its icon couldn't be fetched, so it has its file's own: {why}"));
     }
     let review = recipe.to_review();
+    // (A file among its own, if it's one: see `ops::plan_addition`.)
     let icon = recipe.icon.clone().and_then(Result::ok);
     choices.recipe = Some(std::rc::Rc::new(recipe));
     choices.action = Some(AddAction::Move);
@@ -157,7 +158,8 @@ pub(super) async fn add_recipe(store: &ops::Store, mut recipe: Recipe, mut choic
             return Err(why);
         }
     };
-    if let Some(icon) = icon {
+    let from_files = store.state.borrow().app(&name).is_some_and(|app| app.icon_path.is_some());
+    if let Some(icon) = icon.filter(|_| !from_files) {
         let folder = store.state.borrow().app_folder(&name);
         if let Some(Err(e)) = folder.map(|folder| files::save_icon(&folder, &icon)) {
             done.problems.push(format!("Couldn't save its icon: {e}"));

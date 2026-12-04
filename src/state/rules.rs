@@ -816,6 +816,7 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         asset_pattern,
         homepage_url: details.homepage_url.clone(),
         icon_url: None,
+        icon_path: None,
         overrides: details.overrides.clone().unwrap_or_default(),
         last_checked: None,
         retry_update: false,

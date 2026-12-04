@@ -36,6 +36,21 @@ pub enum Setting {
     /// Updates from its repository's releases include pre-releases (see
     /// `App::pre_releases`).
     PreReleases(bool),
+    /// Its icon (see `files::icon_file`).
+    Icon(IconChoice),
+}
+
+/// What an app's icon is: one of these, never two at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IconChoice {
+    /// The one each version came with (an AppImage's), else a generic one.
+    Own,
+    /// An image, the same for every version: as saved (see
+    /// `files::icon_image`), and the web address it came from, if it did
+    /// (see `App::icon_url`).
+    Image { bytes: Vec<u8>, url: Option<String> },
+    /// A file among each version's own (see `App::icon_path`).
+    FromFiles(String),
 }
 
 impl Setting {
@@ -59,6 +74,7 @@ impl Setting {
             Setting::Keywords(_) => "search keywords",
             Setting::Unpack(_) => "whether its AppImages are unpacked",
             Setting::PreReleases(_) => "whether its updates include pre-releases",
+            Setting::Icon(_) => "icon",
         }
     }
 
@@ -130,8 +146,12 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::PreReleases(false) => {
             format!("Updates of “{name}” are full releases only now (a pre-release it has stays, until a newer full release replaces it)")
         }
+        Setting::Icon(IconChoice::Own) => format!("“{name}” shows its own icon now"),
+        Setting::Icon(IconChoice::Image { .. }) => format!("“{name}” shows the chosen image as its icon now, in every version"),
+        Setting::Icon(IconChoice::FromFiles(path)) => format!("“{name}” shows {path}, from each version's own files, as its icon now"),
         Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     });
+    let app_folder = state.app_folder(name);
     // Checked before anything changes.
     match &setting {
         Setting::VersionLimit(limit) => {
@@ -141,6 +161,19 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         }
         Setting::LaunchOptions(options) => crate::launch::check(options).map_err(|e| format!("Launch options: {e}"))?,
         Setting::Unpack(_) if app.kind != state::AppType::AppImage => return Err(format!("“{name}” isn't an AppImage, so there's nothing to unpack")),
+        Setting::Icon(IconChoice::Image { bytes, .. }) if files::icon_image(bytes).is_none() => {
+            return Err("That isn't an image that can be used as an icon".into());
+        }
+        Setting::Icon(IconChoice::FromFiles(path)) => {
+            if !files::is_inner_path(path) {
+                return Err(format!("{path} isn't a path within its versions' folders"));
+            }
+            let found = app.versions.iter().any(|v| state.core_folder(name, &v.version_name).and_then(|core| files::file_within(&core, path)).is_some());
+            if !found {
+                return Err(format!("There's no {path} among the files of any version of “{name}”"));
+            }
+        }
+        Setting::Icon(_) if app_folder.is_none() => return Err("Its folder name isn't safe to use".into()),
         Setting::Executable(on) => {
             for path in state.version_files(name) {
                 if let Err(e) = files::set_executable(&path, *on) {
@@ -166,6 +199,20 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::Keywords(words) => app.keywords = crate::state::merge_keywords([words]),
         Setting::Unpack(on) => app.unpack = on,
         Setting::PreReleases(on) => app.pre_releases = on,
+        Setting::Icon(choice) => {
+            // The image chosen for every version is kept in its folder.
+            let folder = app_folder.unwrap_or_default();
+            let saved = match &choice {
+                IconChoice::Image { bytes, .. } => files::save_icon(&folder, bytes),
+                IconChoice::Own | IconChoice::FromFiles(_) => files::remove_icon(&folder),
+            };
+            saved.map_err(|e| format!("Couldn't change the icon of “{name}”: {e}"))?;
+            (app.icon_url, app.icon_path) = match choice {
+                IconChoice::Own => (None, None),
+                IconChoice::Image { url, .. } => (url, None),
+                IconChoice::FromFiles(path) => (None, Some(path)),
+            };
+        }
         Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
     }
     let auto_update = matches!(setting_kind, SettingKind::AutoUpdate);

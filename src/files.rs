@@ -485,6 +485,69 @@ pub fn find_version_icon(version_folder: &Path) -> Option<PathBuf> {
     icon_paths(&version_folder.join(ASSETS), ICON).into_iter().find(|path| path.exists())
 }
 
+/// The icon an app shows for one of its versions: a file among that
+/// version's own, if its icon is one (see `App::icon_path`), else the one
+/// chosen for every version, else the one the version came with (an
+/// AppImage's). `None`: none, so a generic one.
+pub fn icon_file(state: &crate::state::State, app: &crate::state::App, version: &str) -> Option<PathBuf> {
+    let own = || state.version_folder(&app.name, version).and_then(|folder| find_version_icon(&folder));
+    if let Some(path) = &app.icon_path {
+        return state.core_folder(&app.name, version).and_then(|core| file_within(&core, path)).or_else(own);
+    }
+    state.app_folder(&app.name).and_then(|folder| find_icon(&folder)).or_else(own)
+}
+
+/// Whether `path` is a path within a folder, as an app's icon among its
+/// files is (see `App::icon_path`): relative, and never climbing out.
+pub fn is_inner_path(path: &str) -> bool {
+    let path = Path::new(path);
+    !path.as_os_str().is_empty() && path.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+/// The file at `path` within `root` (see `is_inner_path`), if it's there,
+/// and is in it: not through a link that leads out of it.
+pub fn file_within(root: &Path, path: &str) -> Option<PathBuf> {
+    if !is_inner_path(path) {
+        return None;
+    }
+    let file = root.join(path);
+    let real = file.canonicalize().ok()?;
+    (real.starts_with(root.canonicalize().ok()?) && real.is_file()).then_some(file)
+}
+
+/// Image files in a folder (and the folders in it), as paths within it:
+/// those near its top first. Links aren't followed, and only so many are
+/// listed.
+pub fn image_files(root: &Path) -> Vec<String> {
+    const MOST: usize = 1000;
+    const DEEPEST: usize = 12;
+    let mut found = Vec::new();
+    let mut folders = vec![(PathBuf::new(), 0)];
+    while let Some((folder, depth)) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&folder)) else { continue };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = folder.join(entry.file_name());
+            if kind.is_dir() && depth < DEEPEST {
+                folders.push((path, depth + 1));
+            } else if kind.is_file() && is_image_name(&path) {
+                found.push((depth, path.to_string_lossy().into_owned()));
+            }
+        }
+        if found.len() >= MOST {
+            break;
+        }
+    }
+    found.sort();
+    found.into_iter().take(MOST).map(|(_, path)| path).collect()
+}
+
+/// Whether a file's named like an image an icon can be.
+pub fn is_image_name(path: &Path) -> bool {
+    let ext = path.extension().map(|ext| ext.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "png" | "svg" | "svgz" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "xpm")
+}
+
 /// Remove the icon the user chose for an app, if there is one, and its
 /// `assets` folder if that leaves it empty.
 pub fn remove_icon(app_folder: &Path) -> io::Result<()> {

@@ -341,7 +341,7 @@ fn build(state: &State, app: &App) -> Result<Option<String>, String> {
     // As for Run in, below.
     let _ = folders.make_data_folder(&app.launch_options);
     file.set_string(GROUP, "Exec", &exec(app, &program, &[], field.as_deref(), &folders));
-    let icon = files::find_icon(&app_folder).or_else(|| files::find_version_icon(&version_folder)).map(|icon| launcher_icon(&app_folder, icon));
+    let icon = files::icon_file(state, app, &version.version_name).map(|icon| launcher_icon(&app_folder, icon));
     file.set_string(GROUP, "Icon", &icon.map_or_else(|| kind_icon(app).to_string(), |path| path.display().to_string()));
     file.set_boolean(GROUP, "Terminal", app.open_in_terminal);
     // What its window's called, where its packaged entry has it wrong.
