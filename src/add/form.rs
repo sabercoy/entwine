@@ -115,7 +115,9 @@ pub struct Form {
     action: adw::ComboRow,
     /// A row for each of the addition's entries, in order: what goes into
     /// the version with the program.
-    files: gtk::ListBox,
+    /// What goes into the version (see `files_group`): one row, opened to
+    /// list them.
+    files: adw::ExpanderRow,
     /// What adding will do, or why it can't.
     outcome: gtk::Label,
     add: adw::PreferencesRow,
@@ -228,7 +230,7 @@ pub fn show(
             ACTIONS.iter().position(|a| *a == state.add_action).unwrap_or(0),
             |_| true,
         ),
-        files: gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build(),
+        files: adw::ExpanderRow::new(),
         outcome: gtk::Label::builder().wrap(true).xalign(0.0).margin_start(12).margin_end(12).build(),
         add: widgets::button_row("Add to Library", None),
     };
@@ -438,6 +440,9 @@ pub fn show(
     form.name.grab_focus();
 }
 
+/// The name of `files_group`'s rows, to find them by (see `file_rows`).
+const FILE_ROW: &str = "entwine-file";
+
 /// "In the Folder" (for a folder) or "Files": everything going into the
 /// version, the program among it. Hidden if the program is all there is.
 /// `run_in_suggested`: Run in starts as the version's folder because other
@@ -458,10 +463,18 @@ fn files_group(form: &Form, addition: &Addition, run_in_suggested: bool) -> adw:
     }
     let group = adw::PreferencesGroup::builder().title(title).description(description).build();
     for entry in &addition.entries {
-        let row = adw::ActionRow::builder().title(&entry.name).use_markup(false).build(); // names may contain "&" or "<"
+        let row = adw::ActionRow::builder().title(&entry.name).use_markup(false).name(FILE_ROW).build(); // names may contain "&" or "<"
         row.add_prefix(&gtk::Image::from_icon_name(if entry.folder { "folder-symbolic" } else { "text-x-generic-symbolic" }));
-        form.files.append(&row);
+        form.files.add_row(&row);
     }
+    let folders = addition.entries.iter().filter(|entry| entry.folder).count();
+    let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    form.files.set_title(&match (folders, addition.entries.len() - folders) {
+        (0, files) => count(files, "file", "files"),
+        (folders, 0) => count(folders, "folder", "folders"),
+        (folders, files) => format!("{} and {}", count(folders, "folder", "folders"), count(files, "file", "files")),
+    });
+    form.files.set_use_markup(false);
     group.add(&form.files);
     group.set_visible(addition.entries.len() > 1);
     group
@@ -472,8 +485,22 @@ impl Form {
         [&self.name, &self.version, &self.app_id, &self.homepage, &self.keywords, &self.source, &self.pattern, &self.launch]
     }
 
+    /// The rows of what goes into the version, in order (see `files_group`).
     fn file_rows(&self) -> Vec<adw::ActionRow> {
-        (0..).map_while(|i| self.files.row_at_index(i)).filter_map(|row| row.downcast::<adw::ActionRow>().ok()).collect()
+        let mut rows = Vec::new();
+        let mut todo = vec![self.files.clone().upcast::<gtk::Widget>()];
+        // Depth first, in order: as they were added.
+        while let Some(widget) = todo.pop() {
+            if widget.widget_name() == FILE_ROW
+                && let Ok(row) = widget.clone().downcast::<adw::ActionRow>()
+            {
+                rows.push(row);
+                continue;
+            }
+            let children: Vec<gtk::Widget> = std::iter::successors(widget.first_child(), |child| child.next_sibling()).collect();
+            todo.extend(children.into_iter().rev());
+        }
+        rows
     }
 
     /// The details as typed, or what's wrong with them. Marks the fields
@@ -605,8 +632,10 @@ impl Form {
         } else {
             "Follows the app's other versions; change it on its page in the Library"
         });
-        // Which of them is the program, as it's chosen.
+        // Which of them is the program, as it's chosen: said with them
+        // closed, too.
         let program = job.program();
+        self.files.set_subtitle(&format!("The program: {program}"));
         for (row, entry) in self.file_rows().iter().zip(&job.addition.entries) {
             row.set_subtitle(match (job.addition.holds(entry, &program), entry.folder) {
                 (true, false) => "The program",
