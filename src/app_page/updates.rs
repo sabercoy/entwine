@@ -145,8 +145,11 @@ fn draw_updates(state: &State, app: &App, update: Option<UpdateState>, auto: &ad
     // With the pinned version as the oldest at the version limit, a newer
     // version has no room, so there's no point updating.
     let blocked = state.update_blocked(app);
-    auto.set_sensitive(blocked.is_none());
-    auto.set_subtitle(&blocked.as_ref().map(|why| format!("Unavailable: {why}")).unwrap_or_default());
+    // Nor without a source it can be checked from. Its choice is kept, for
+    // when it has one.
+    let unavailable = releases::Source::of(app).err().map(String::from).or_else(|| blocked.clone());
+    auto.set_sensitive(unavailable.is_none());
+    auto.set_subtitle(&unavailable.map(|why| format!("Unavailable: {why}")).unwrap_or_default());
 
     // Found earlier, but maybe installed since (e.g. by dropping its file).
     let update = match update {

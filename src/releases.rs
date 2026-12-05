@@ -100,7 +100,7 @@ enum SourceKind {
 impl Source {
     /// `Err`: why this app's releases can't be checked.
     pub fn of(app: &App) -> Result<Source, &'static str> {
-        let url = app.source_url.as_deref().ok_or("It doesn't say where its releases are published")?;
+        let url = app.source_url.as_deref().ok_or(NO_SOURCE)?;
         let newest = app.versions.last().ok_or("It has no versions")?;
         // A release is one file; this app's versions are folders of them.
         if newest.file_name.contains('/') {
@@ -134,6 +134,9 @@ impl Source {
         is_feed(url).then(|| Source { kind: SourceKind::Feed(url.to_string()), pattern })
     }
 }
+
+/// Why an app without a source can't be checked for updates.
+pub const NO_SOURCE: &str = "It doesn't say where its releases are published";
 
 /// Why an address isn't a source updates can be checked from.
 pub const NOT_A_SOURCE: &str =

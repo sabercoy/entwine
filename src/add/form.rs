@@ -645,6 +645,16 @@ impl Form {
                 (false, false) => "File",
             });
         }
+        // Nothing to update from without a source it can be checked from;
+        // its choice is kept, for when it has one.
+        let source = self.source.text();
+        let unavailable = match source.trim() {
+            "" => Some(crate::releases::NO_SOURCE),
+            source if crate::releases::source_address(source).is_none() => Some(crate::releases::NOT_A_SOURCE),
+            _ => None,
+        };
+        self.auto_update.set_sensitive(unavailable.is_none());
+        self.auto_update.set_subtitle(&unavailable.map(|why| format!("Unavailable: {why}")).unwrap_or_default());
         self.outcome.set_label(&text);
         if ok {
             self.outcome.remove_css_class("error");

@@ -115,7 +115,10 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::AutoUpdate(None) => format!("“{name}” now has the library's Auto update ({})", state.defaults.auto_update.label().to_lowercase()),
         Setting::VersionLimit(Some(VersionLimit::Unlimited)) => format!("“{name}” has no version limit now: it keeps every version"),
         Setting::VersionLimit(Some(limit)) => format!("{what} is now {}", limit.label()),
-        Setting::AutoUpdate(Some(auto)) => format!("{what} is now {}", auto.label().to_lowercase()),
+        Setting::AutoUpdate(Some(auto)) => match releases::Source::of(app) {
+            Ok(_) => format!("{what} is now {}", auto.label().to_lowercase()),
+            Err(why) => format!("{what} is now {}, though it can't update yet: {}", auto.label().to_lowercase(), lower_first(why)),
+        },
         Setting::Executable(true) => format!("“{name}” may run as a program now"),
         Setting::Executable(false) => format!("“{name}” may no longer run as a program"),
         Setting::RunIn(run_in) => format!("“{name}” now runs in {}", match run_in {
@@ -355,4 +358,10 @@ pub fn sync_preferences(state: &State) -> Done {
         false => changes.join(". "),
     };
     Done { message, problems }
+}
+
+/// "It has…" as "it has…", to go on from a colon.
+pub(crate) fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default()
 }

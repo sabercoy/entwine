@@ -84,7 +84,14 @@ pub(super) fn show(state: &State, name: Option<&str>) -> String {
     let g = &state.defaults;
     lines.extend([
         format!("version-limit:    {}", own(o.version_limit.map(|l| l.label().to_lowercase()), g.version_limit.label().to_lowercase())),
-        format!("auto-update:      {}", own(o.auto_update.map(|s| s.label().to_lowercase()), g.auto_update.label().to_lowercase())),
+        format!(
+            "auto-update:      {}{}",
+            own(o.auto_update.map(|s| s.label().to_lowercase()), g.auto_update.label().to_lowercase()),
+            match crate::releases::Source::of(app) {
+                Ok(_) => String::new(),
+                Err(why) => format!(" (can't update: {})", crate::ops::lower_first(why)),
+            }
+        ),
         format!("executable:       {}", if app.executable { "yes" } else { "no" }),
         format!("run-in:           {:?}", app.run_in).to_lowercase(),
         format!("launch-options:   {}", if app.launch_options.is_empty() { "none" } else { &app.launch_options }),
