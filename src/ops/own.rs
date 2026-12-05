@@ -16,9 +16,11 @@ pub const ICON: &[u8] = include_bytes!("../../data/dev.sabercoy.Entwine.svg");
 /// Entwine's earlier built-in icons, by their SHA-256: an installed
 /// Entwine's icon that's still one of these is made `ICON` (see
 /// `refresh_own_icon`). When the icon changes, add the one it replaces.
-const EARLIER_ICONS: [&str; 1] = [
+const EARLIER_ICONS: [&str; 2] = [
     // The spiral rose, to 0.4.2.
     "cbabcc66da6cbf0df1afcd9e7db09b1e32adaa24c467360ad23da4d1ff809024",
+    // The rose on a lighter violet (#7340DA), 0.4.3.
+    "3fbca0c297ed488d29c4ac4ff87d0aa06a5fd84afee71774812e18429d5434c8",
 ];
 
 /// Give the installed Entwine this version's icon, if its icon is still an
