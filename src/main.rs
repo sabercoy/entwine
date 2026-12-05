@@ -93,7 +93,17 @@ impl Shared {
     /// Loaded when first needed, so a process that only hands a command
     /// on never reads it.
     pub fn store(&self) -> ops::Store {
-        self.store.get_or_init(|| ops::Store { state: Rc::new(RefCell::new(State::load())), ..Default::default() }).clone()
+        self.store
+            .get_or_init(|| {
+                let state = State::load();
+                // An update that came with a new icon: the installed
+                // Entwine shows it, in the app launcher too.
+                if ops::refresh_own_icon(&state) {
+                    let _ = desktop_entry::sync(&state);
+                }
+                ops::Store { state: Rc::new(RefCell::new(state)), ..Default::default() }
+            })
+            .clone()
     }
 }
 

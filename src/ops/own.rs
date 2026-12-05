@@ -13,6 +13,27 @@ pub const SOURCE_URL: Option<&str> = Some("https://github.com/sabercoy/entwine")
 /// Entwine's icon, built into it: so it has it wherever it's run from.
 pub const ICON: &[u8] = include_bytes!("../../data/dev.sabercoy.Entwine.svg");
 
+/// Entwine's earlier built-in icons, by their SHA-256: an installed
+/// Entwine's icon that's still one of these is made `ICON` (see
+/// `refresh_own_icon`). When the icon changes, add the one it replaces.
+const EARLIER_ICONS: [&str; 1] = [
+    // The spiral rose, to 0.4.2.
+    "cbabcc66da6cbf0df1afcd9e7db09b1e32adaa24c467360ad23da4d1ff809024",
+];
+
+/// Give the installed Entwine this version's icon, if its icon is still an
+/// earlier built-in one: it's saved for the app when Entwine installs
+/// itself (see `install_self`), and updates (made by the Entwine before
+/// them, which only knows its own) keep it. One the user chose is left as
+/// it is. Returns whether it changed, so its desktop entry should be
+/// brought up to date.
+pub fn refresh_own_icon(state: &State) -> bool {
+    let Some(folder) = crate::system::own_app(state).and_then(|app| state.app_folder(&app.name)) else { return false };
+    let Some(bytes) = files::find_icon(&folder).and_then(|path| std::fs::read(path).ok()) else { return false };
+    let sum = glib::compute_checksum_for_data(glib::ChecksumType::Sha256, &bytes).map(|sum| sum.to_string()).unwrap_or_default();
+    bytes != ICON && EARLIER_ICONS.contains(&sum.as_str()) && files::save_icon(&folder, ICON).is_ok()
+}
+
 /// This Entwine's version, as the library names it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -172,6 +193,12 @@ pub fn running_from(folder: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_icon_isnt_one_of_the_earlier_ones() {
+        let sum = glib::compute_checksum_for_data(glib::ChecksumType::Sha256, ICON).unwrap().to_string();
+        assert!(!EARLIER_ICONS.contains(&sum.as_str()), "a new icon replaces them");
+    }
 
     #[test]
     fn the_icon_is_built_in_and_the_release_file_is_known() {
