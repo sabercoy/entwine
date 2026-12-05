@@ -138,17 +138,30 @@ pub fn show_icon(image: &gtk::Image, bytes: Option<&[u8]>, fallback: &str) {
 pub enum IconSetting<'a> {
     /// Its own: `has_own`, else there's none, so a generic one.
     Own { has_own: bool },
+    /// The icon theme's called `name`, which its files name.
+    Theme { name: &'a str },
     /// An image chosen for every version, from `url` if it came from one.
     Image { url: Option<&'a str> },
     /// A file among each version's own; `missing` in this version, if it is.
     FromFiles { path: &'a str, missing: Option<&'a str> },
 }
 
-impl IconSetting<'_> {
+impl<'a> IconSetting<'a> {
+    /// What's shown with neither an image nor a file chosen: the icon
+    /// theme's (`themed`), unless it's to be its own (`own_icon`) and it
+    /// has one (`has_own`).
+    pub fn unchosen(own_icon: bool, has_own: bool, themed: Option<&'a str>) -> Self {
+        match themed {
+            Some(name) if !own_icon || !has_own => IconSetting::Theme { name },
+            _ => IconSetting::Own { has_own },
+        }
+    }
+
     pub fn subtitle(&self) -> String {
         match self {
             IconSetting::Own { has_own: true } => "Its own".into(),
             IconSetting::Own { has_own: false } => "A generic icon".into(),
+            IconSetting::Theme { name } => format!("The icon theme's “{name}”, which its files name"),
             IconSetting::Image { url: Some(url) } => format!("A copy of the image from {url}: the same in every version"),
             IconSetting::Image { url: None } => "A copy of the image chosen: the same in every version".into(),
             IconSetting::FromFiles { path, missing: None } => format!("{path}, from its files: each version shows its own"),
@@ -160,8 +173,9 @@ impl IconSetting<'_> {
 /// An app's Icon row: a thumbnail of its icon, what it is (see
 /// `IconSetting`), and a menu to change it. The menu runs `icon.choose`
 /// (an image, for every version: see `choose_icon_image`), `icon.files`
-/// (one of its files: see `choose_image_file`) and `icon.own` (back to
-/// its own): the caller adds the `icon` action group to `row`.
+/// (one of its files: see `choose_image_file`), `icon.theme` (the icon
+/// theme's) and `icon.own` (its own): the caller adds the `icon` action
+/// group to `row`.
 // `glib::Downgrade`: a weak version (`IconRowWeak`), for its own menu's
 // handlers to refer to it without keeping it alive forever.
 #[derive(Clone, glib::Downgrade)]
@@ -189,8 +203,10 @@ impl IconRow {
 
     /// Show the icon (`texture`, else the theme's `fallback`), say what it
     /// is, and offer what it can change to: one of its files (`files`: it
-    /// has image files), or its own (`own`: it isn't already).
-    pub fn show(&self, texture: Option<&gdk::Texture>, fallback: &str, setting: &IconSetting, files: bool, own: bool) {
+    /// has image files), the icon theme's (`themed`: there is one), or its
+    /// own (`has_own`, or with no theme's either, a generic one): each if
+    /// it isn't already.
+    pub fn show(&self, texture: Option<&gdk::Texture>, fallback: &str, setting: &IconSetting, files: bool, themed: bool, has_own: bool) {
         match texture {
             Some(texture) => self.thumbnail.set_paintable(Some(texture)),
             None => self.thumbnail.set_icon_name(Some(fallback)),
@@ -206,7 +222,10 @@ impl IconRow {
         if files {
             menu.append(Some("_Use a File From Each Version…"), Some("icon.files"));
         }
-        if own {
+        if themed && !matches!(setting, IconSetting::Theme { .. }) {
+            menu.append(Some("Use the Icon _Theme's"), Some("icon.theme"));
+        }
+        if (has_own || !themed) && !matches!(setting, IconSetting::Own { .. }) {
             menu.append(Some("Use Its _Own Icon"), Some("icon.own"));
         }
         self.menu.set_menu_model(Some(&menu));

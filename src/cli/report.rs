@@ -126,6 +126,16 @@ pub(super) fn show(state: &State, name: Option<&str>) -> String {
     if let Some(path) = &app.icon_path {
         lines.push(format!("icon-path:        {path} (each version's own)"));
     }
+    if let Some(name) = &app.icon_name {
+        let used = app.versions.last().is_some_and(|newest| crate::files::icon_file(state, app, &newest.version_name).is_none());
+        let note = match (used, crate::icon_theme::has(name)) {
+            (true, true) => "the icon theme's, named by its files",
+            (_, false) => "named by its files, but the icon theme hasn't got it",
+            (false, true) if app.own_icon && app.icon_path.is_none() => "named by its files; its own is used instead (icon own)",
+            (false, true) => "named by its files; the icon chosen is used instead",
+        };
+        lines.push(format!("Icon name:        {name} ({note})"));
+    }
     if let Err(why) = ops::launch_command(state, app, &[]) {
         lines.push(format!("Can't launch:     {why}"));
     }

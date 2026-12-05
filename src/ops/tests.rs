@@ -963,6 +963,42 @@ fn an_apps_icon_is_its_own_an_image_or_one_of_its_files() {
 }
 
 #[test]
+fn the_icon_themes_icon_comes_before_its_own_unless_its_own_is_chosen() {
+    let root = std::env::temp_dir().join(format!("entwine-ops-icon-theme-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut state = library(&[("Tool", &["1.0"])]);
+    state.defaults.library_location = root.join("library");
+    let assets = state.version_folder("Tool", "1.0").unwrap().join(crate::state::ASSETS);
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("icon.svg"), br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#).unwrap();
+    std::fs::create_dir_all(state.app_folder("Tool").unwrap()).unwrap();
+    let icon = |state: &State| files::icon_file(state, state.app("Tool").unwrap(), "1.0");
+    assert_eq!(icon(&state), Some(assets.join("icon.svg")), "its own: its files name no icon");
+
+    // Its files name one the theme hasn't got: still its own.
+    state.app_mut("Tool").unwrap().icon_name = Some("entwine-test-no-such-icon".into());
+    assert_eq!(icon(&state), Some(assets.join("icon.svg")));
+
+    // The theme has it: no file, the theme's by name.
+    state.app_mut("Tool").unwrap().icon_name = Some(crate::icon_theme::TEST_NAME.into());
+    assert_eq!(icon(&state), None);
+    assert_eq!(files::themed_name(state.app("Tool").unwrap()), Some(crate::icon_theme::TEST_NAME));
+
+    // Its own, chosen: kept, for every redraw and new version.
+    let done = set(&mut state, Some("Tool"), Setting::Icon(IconChoice::Own)).unwrap();
+    assert_eq!(done.message, "“Tool” shows its own icon now");
+    assert!(state.app("Tool").unwrap().own_icon);
+    assert_eq!(icon(&state), Some(assets.join("icon.svg")));
+
+    // The theme's again.
+    let done = set(&mut state, Some("Tool"), Setting::Icon(IconChoice::Theme)).unwrap();
+    assert!(done.message.contains("the icon theme's"), "{}", done.message);
+    assert!(!state.app("Tool").unwrap().own_icon);
+    assert_eq!(icon(&state), None);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn desktop_entries_follow_the_app_and_give_way_to_its_own() {
     use crate::desktop_entry::{Status, applications_folder, status};
     let root = std::env::temp_dir().join(format!("entwine-ops-menu-{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));

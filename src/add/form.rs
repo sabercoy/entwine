@@ -732,18 +732,19 @@ fn initial_icon(ctx: &Ctx, job: &Job) -> IconChoice {
         }
         return match &recipe.icon {
             Some(Ok(bytes)) => IconChoice::Image { bytes: bytes.clone(), url: recipe.icon_url.clone() },
-            _ => IconChoice::Own,
+            _ => IconChoice::Theme,
         };
     }
-    let Target::VersionOf(name) = &job.target else { return IconChoice::Own };
+    let Target::VersionOf(name) = &job.target else { return IconChoice::Theme };
     let state = ctx.store.state.borrow();
-    let Some(app) = state.app(name) else { return IconChoice::Own };
+    let Some(app) = state.app(name) else { return IconChoice::Theme };
     if let Some(path) = &app.icon_path {
         return IconChoice::FromFiles(path.clone());
     }
     match state.app_folder(name).and_then(|folder| files::find_icon(&folder)).and_then(|path| std::fs::read(path).ok()) {
         Some(bytes) => IconChoice::Image { bytes, url: app.icon_url.clone() },
-        None => IconChoice::Own,
+        None if app.own_icon => IconChoice::Own,
+        None => IconChoice::Theme,
     }
 }
 
@@ -754,28 +755,34 @@ fn icon_row(ctx: &Ctx, job: &Job, choice: &Rc<RefCell<IconChoice>>, changed: &Rc
     let images = Rc::new(job.addition.image_files());
     let info = job.info();
     let own = info.meta.icon.as_ref().map(|icon| icon.0.clone());
-    let fallback = info.kind.icon_name();
+    // With none of its own, the icon theme's its files name, if it has it.
+    let themed = info.meta.icon_name.clone().filter(|name| crate::icon_theme::has(name));
+    let fallback = themed.clone().unwrap_or_else(|| info.kind.icon_name().to_string());
     let row = IconRow::new();
     let shown: Rc<dyn Fn()> = Rc::new(glib::clone!(
         #[strong] choice,
         #[strong] images,
+        #[strong] themed,
         #[weak] row,
         #[weak] preview,
         move || {
             let choice = choice.borrow();
-            let bytes = match &*choice {
-                IconChoice::Own => own.clone(),
-                IconChoice::Image { bytes, .. } => Some(bytes.clone()),
-                IconChoice::FromFiles(path) => images.iter().find(|(found, _)| found == path).and_then(|(_, file)| std::fs::read(file).ok()),
-            };
-            show_icon(&preview, bytes.as_deref(), fallback);
-            let texture = bytes.and_then(|bytes| gtk::gdk::Texture::from_bytes(&glib::Bytes::from(&bytes)).ok());
             let setting = match &*choice {
-                IconChoice::Own => IconSetting::Own { has_own: own.is_some() },
+                IconChoice::Theme => IconSetting::unchosen(false, own.is_some(), themed.as_deref()),
+                IconChoice::Own => IconSetting::unchosen(true, own.is_some(), themed.as_deref()),
                 IconChoice::Image { url, .. } => IconSetting::Image { url: url.as_deref() },
                 IconChoice::FromFiles(path) => IconSetting::FromFiles { path, missing: None },
             };
-            row.show(texture.as_ref(), fallback, &setting, !images.is_empty(), !matches!(*choice, IconChoice::Own));
+            let bytes = match &*choice {
+                // (The icon theme's is shown by name: `fallback`.)
+                IconChoice::Theme | IconChoice::Own if matches!(setting, IconSetting::Theme { .. }) => None,
+                IconChoice::Theme | IconChoice::Own => own.clone(),
+                IconChoice::Image { bytes, .. } => Some(bytes.clone()),
+                IconChoice::FromFiles(path) => images.iter().find(|(found, _)| found == path).and_then(|(_, file)| std::fs::read(file).ok()),
+            };
+            show_icon(&preview, bytes.as_deref(), &fallback);
+            let texture = bytes.and_then(|bytes| gtk::gdk::Texture::from_bytes(&glib::Bytes::from(&bytes)).ok());
+            row.show(texture.as_ref(), &fallback, &setting, !images.is_empty(), themed.is_some(), own.is_some());
         }
     ));
     shown();
@@ -805,12 +812,14 @@ fn icon_row(ctx: &Ctx, job: &Job, choice: &Rc<RefCell<IconChoice>>, changed: &Rc
         });
     }));
     actions.add_action(&from_files);
-    let own = gio::SimpleAction::new("own", None);
-    own.connect_activate(glib::clone!(#[strong] choice, #[strong] show, move |_, _| {
-        choice.replace(IconChoice::Own);
-        show();
-    }));
-    actions.add_action(&own);
+    for (action, chosen) in [("theme", IconChoice::Theme), ("own", IconChoice::Own)] {
+        let action = gio::SimpleAction::new(action, None);
+        action.connect_activate(glib::clone!(#[strong] choice, #[strong] show, move |_, _| {
+            choice.replace(chosen.clone());
+            show();
+        }));
+        actions.add_action(&action);
+    }
     row.row.insert_action_group("icon", Some(&actions));
     row.row
 }

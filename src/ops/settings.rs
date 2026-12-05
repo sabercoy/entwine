@@ -43,7 +43,10 @@ pub enum Setting {
 /// What an app's icon is: one of these, never two at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IconChoice {
-    /// The one each version came with (an AppImage's), else a generic one.
+    /// The icon theme's that its files name (see `App::icon_name`), if it
+    /// has it, else as `Own`: what an app has to start with.
+    Theme,
+    /// The one each version came with (an AppImage's), else as `Theme`.
     Own,
     /// An image, the same for every version: as saved (see
     /// `files::icon_image`), and the web address it came from, if it did
@@ -149,7 +152,17 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
         Setting::PreReleases(false) => {
             format!("Updates of “{name}” are full releases only now (a pre-release it has stays, until a newer full release replaces it)")
         }
-        Setting::Icon(IconChoice::Own) => format!("“{name}” shows its own icon now"),
+        Setting::Icon(IconChoice::Own) => {
+            let has_own = app.active().and_then(|v| state.version_folder(name, &v.version_name)).and_then(|folder| files::find_version_icon(&folder)).is_some();
+            match files::themed_name(app) {
+                Some(icon) if !has_own => format!("“{name}” has no icon of its own, so it shows the icon theme's “{icon}”"),
+                _ => format!("“{name}” shows its own icon now"),
+            }
+        }
+        Setting::Icon(IconChoice::Theme) => match app.icon_name.as_deref().filter(|icon| crate::icon_theme::has(icon)) {
+            Some(icon) => format!("“{name}” shows the icon theme's “{icon}” now"),
+            None => format!("“{name}” shows its own icon now: the icon theme hasn't got one its files name"),
+        },
         Setting::Icon(IconChoice::Image { .. }) => format!("“{name}” shows the chosen image as its icon now, in every version"),
         Setting::Icon(IconChoice::FromFiles(path)) => format!("“{name}” shows {path}, from each version's own files, as its icon now"),
         Setting::AddAction(_) | Setting::MakeExecutable(_) | Setting::LibraryLayout(_) | Setting::AddToPath(_) => unreachable!("not an app's"),
@@ -207,11 +220,12 @@ pub fn set(state: &mut State, name: Option<&str>, setting: Setting) -> Result<Do
             let folder = app_folder.unwrap_or_default();
             let saved = match &choice {
                 IconChoice::Image { bytes, .. } => files::save_icon(&folder, bytes),
-                IconChoice::Own | IconChoice::FromFiles(_) => files::remove_icon(&folder),
+                IconChoice::Theme | IconChoice::Own | IconChoice::FromFiles(_) => files::remove_icon(&folder),
             };
             saved.map_err(|e| format!("Couldn't change the icon of “{name}”: {e}"))?;
+            app.own_icon = matches!(choice, IconChoice::Own);
             (app.icon_url, app.icon_path) = match choice {
-                IconChoice::Own => (None, None),
+                IconChoice::Theme | IconChoice::Own => (None, None),
                 IconChoice::Image { url, .. } => (url, None),
                 IconChoice::FromFiles(path) => (None, Some(path)),
             };

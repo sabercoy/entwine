@@ -167,6 +167,50 @@ impl Addition {
     /// the folder's name. From an archive, the release file pattern is
     /// suggested from its name: the version in it a `*`.
     pub fn program(&self, program: &str) -> io::Result<Inspection> {
+        let mut info = self.inspect_program(program)?;
+        if info.meta.icon_name.is_none() {
+            info.meta.icon_name = self.desktop_icon_name();
+        }
+        Ok(info)
+    }
+
+    /// The icon a `.desktop` file among what's added names, by name (see
+    /// `icon_theme::name_of`): one near the top, as Blender's
+    /// `blender.desktop` is beside its program.
+    fn desktop_icon_name(&self) -> Option<String> {
+        let mut found = Vec::new();
+        let mut look = |path: PathBuf, depth: usize| {
+            if path.extension().is_some_and(|ext| ext == "desktop") && path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                found.push((depth, path));
+            }
+        };
+        for entry in &self.entries {
+            if !entry.folder {
+                look(entry.from.clone(), 0);
+                continue;
+            }
+            // Its top, and the folders in it (`share/applications`'s too).
+            let mut folders = vec![(entry.from.clone(), 1)];
+            while let Some((folder, depth)) = folders.pop() {
+                for item in std::fs::read_dir(&folder).into_iter().flatten().filter_map(Result::ok) {
+                    let Ok(kind) = item.file_type() else { continue };
+                    if kind.is_dir() && depth < 3 {
+                        folders.push((item.path(), depth + 1));
+                    } else if kind.is_file() {
+                        look(item.path(), depth);
+                    }
+                }
+            }
+        }
+        found.sort();
+        found.into_iter().find_map(|(_, path)| {
+            let file = gtk::glib::KeyFile::new();
+            file.load_from_file(&path, gtk::glib::KeyFileFlags::NONE).ok()?;
+            file.string("Desktop Entry", "Icon").ok().and_then(|icon| crate::icon_theme::name_of(&icon))
+        })
+    }
+
+    fn inspect_program(&self, program: &str) -> io::Result<Inspection> {
         if self.folder {
             let folder = &self.paths[0];
             let mut info = inspect::inspect_as(&folder.join(program), Some(&name_of(folder)))?;
@@ -432,6 +476,24 @@ mod tests {
         let found: Vec<String> = addition.image_files().into_iter().map(|(path, _)| path).collect();
         assert_eq!(found, ["logo.PNG", "share/icons/app.svg", "share/icons/hicolor/app.png"], "not links, nor other files");
         assert_eq!(addition.image_files()[1].1, app.join("share/icons/app.svg"), "where it is now");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_icon_is_named_by_a_desktop_file_among_the_files() {
+        let root = std::env::temp_dir().join(format!("entwine-icon-name-{}", std::process::id()));
+        let app = root.join("blender-5.0.0-linux-x64");
+        write(&app, "blender", ELF, 0o755);
+        write(&app, "share/applications/other.desktop", b"[Desktop Entry]\nIcon=other\n", 0o644);
+        write(&app, "blender.desktop", b"[Desktop Entry]\nName=Blender\nIcon=blender\n", 0o644);
+        let addition = Addition::new(std::slice::from_ref(&app)).unwrap();
+        assert_eq!(addition.program("blender").unwrap().meta.icon_name.as_deref(), Some("blender"), "the one nearest the top");
+
+        // A file, not a name: the theme can't have it.
+        write(&app, "blender.desktop", b"[Desktop Entry]\nIcon=/opt/blender/blender.svg\n", 0o644);
+        fs::remove_file(app.join("share/applications/other.desktop")).unwrap();
+        let addition = Addition::new(std::slice::from_ref(&app)).unwrap();
+        assert_eq!(addition.program("blender").unwrap().meta.icon_name, None);
         fs::remove_dir_all(&root).unwrap();
     }
 

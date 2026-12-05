@@ -91,6 +91,7 @@ pub fn read_metadata(path: &Path) -> Result<Metadata, Error> {
         meta.window_class = tree.electron_runtime(package).and_then(|runtime| electron_window_class(package, &runtime));
     }
 
+    meta.icon_name = desktop.icon.as_deref().and_then(crate::icon_theme::name_of);
     meta.icon = tree.find_icon(desktop.icon.as_deref()).map(IconData);
     Ok(meta)
 }

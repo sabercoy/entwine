@@ -341,8 +341,13 @@ fn build(state: &State, app: &App) -> Result<Option<String>, String> {
     // As for Run in, below.
     let _ = folders.make_data_folder(&app.launch_options);
     file.set_string(GROUP, "Exec", &exec(app, &program, &[], field.as_deref(), &folders));
-    let icon = files::icon_file(state, app, &version.version_name).map(|icon| launcher_icon(&app_folder, icon));
-    file.set_string(GROUP, "Icon", &icon.map_or_else(|| kind_icon(app).to_string(), |path| path.display().to_string()));
+    // With no icon file, the icon theme's, by the name its files gave, if
+    // the theme has one; else a generic one.
+    let icon = match files::icon_file(state, app, &version.version_name) {
+        Some(icon) => launcher_icon(&app_folder, icon).display().to_string(),
+        None => files::themed_name(app).unwrap_or(kind_icon(app)).to_string(),
+    };
+    file.set_string(GROUP, "Icon", &icon);
     file.set_boolean(GROUP, "Terminal", app.open_in_terminal);
     // What its window's called, where its packaged entry has it wrong.
     if let Some(class) = &app.window_class {

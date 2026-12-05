@@ -427,6 +427,7 @@ impl State {
         };
         // (The newest version's: it changes with the Electron it's built on.)
         app.window_class = entry.window_class.or(app.window_class.take());
+        app.icon_name = entry.icon_name.or(app.icon_name.take());
         app.source_url = app.source_url.take().or(entry.source_url);
         app.asset_pattern = app.asset_pattern.take().or(entry.asset_pattern);
         app.homepage_url = app.homepage_url.take().or(entry.homepage_url);
@@ -817,6 +818,8 @@ fn new_entry(info: &Inspection, details: &Details) -> Option<App> {
         homepage_url: details.homepage_url.clone(),
         icon_url: None,
         icon_path: None,
+        icon_name: info.meta.icon_name.clone(),
+        own_icon: false,
         overrides: details.overrides.clone().unwrap_or_default(),
         last_checked: None,
         retry_update: false,

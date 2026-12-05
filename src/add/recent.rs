@@ -435,9 +435,9 @@ fn show_next(ctx: &Ctx) {
                             Some(Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. }) => addition.tidy_up(action),
                             _ => addition.discard(),
                         }
-                        // (A new app has its own icon already.)
+                        // (A new app starts with the icon theme's, else its own.)
                         if let Some(Outcome::NewApp | Outcome::Active | Outcome::NotActive { .. }) = &outcome
-                            && !(icon == ops::IconChoice::Own && outcome == Some(Outcome::NewApp))
+                            && !(icon == ops::IconChoice::Theme && outcome == Some(Outcome::NewApp))
                         {
                             set_icon(&ctx, &name, icon);
                         }

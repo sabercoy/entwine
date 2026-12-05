@@ -397,13 +397,20 @@ pub(crate) fn app_icon(state: &State, app: &App, size: i32) -> gtk::Image {
         .find_map(|path| load_icon(&path));
     let image = match texture {
         Some(texture) => gtk::Image::from_paintable(Some(&texture)),
-        None => gtk::Image::from_icon_name(match app.kind {
-            AppType::Script => "text-x-script",
-            _ => "application-x-executable",
-        }),
+        None => gtk::Image::from_icon_name(&no_icon_file(app)),
     };
     image.set_pixel_size(size);
     image
+}
+
+/// The icon to show for an app without an icon file: the icon theme's by
+/// the name its files gave (see `App::icon_name`), if it has one, else a
+/// generic one for its kind.
+pub(crate) fn no_icon_file(app: &App) -> String {
+    files::themed_name(app).map(String::from).unwrap_or_else(|| match app.kind {
+        AppType::Script => "text-x-script".into(),
+        _ => "application-x-executable".into(),
+    })
 }
 
 thread_local! {

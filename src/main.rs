@@ -9,6 +9,7 @@ mod archive;
 mod cli;
 mod desktop_entry;
 mod files;
+mod icon_theme;
 mod icon_url;
 mod inspect;
 mod launch;

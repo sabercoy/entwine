@@ -393,6 +393,16 @@ pub struct App {
     /// chosen for every version (see `files::icon_file`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_path: Option<String>,
+    /// The icon its files name (in a `.desktop` file among them, as
+    /// Blender's says `Icon=blender`): with no icon of its own, nor one
+    /// chosen, the icon theme's by that name, if it has one (see
+    /// `icon_theme`). The newest version's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_name: Option<String>,
+    /// Its own icon (an AppImage's), rather than the icon theme's by
+    /// `icon_name`, which comes first otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_icon: bool,
     /// The folder it's started in, where it finds (and makes) files given
     /// without a full path.
     #[serde(default)]

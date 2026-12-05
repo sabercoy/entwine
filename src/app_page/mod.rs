@@ -290,18 +290,19 @@ fn icon_row(ctx: &Ctx, app: &App, reload: &Rc<dyn Fn()>) -> adw::ActionRow {
         .unwrap_or_default();
     let chosen = state.app_folder(&name).and_then(|folder| files::find_icon(&folder)).is_some();
     let has_own = active.as_ref().and_then(|version| state.version_folder(&name, version)).and_then(|folder| files::find_version_icon(&folder)).is_some();
+    let themed = files::themed_name(app);
     let setting = match (&app.icon_path, chosen) {
         (Some(path), _) => {
             let there = core.as_ref().and_then(|core| files::file_within(core, path)).is_some();
             IconSetting::FromFiles { path, missing: active.as_deref().filter(|_| !there) }
         }
         (None, true) => IconSetting::Image { url: app.icon_url.as_deref() },
-        (None, false) => IconSetting::Own { has_own },
+        (None, false) => IconSetting::unchosen(app.own_icon, has_own, themed),
     };
     let texture = active.as_ref().and_then(|version| files::icon_file(&state, app, version)).and_then(|path| crate::library::load_icon(&path));
-    let fallback = if app.kind == AppType::Script { "text-x-script" } else { "application-x-executable" };
+    let fallback = crate::library::no_icon_file(app);
     let row = IconRow::new();
-    row.show(texture.as_ref(), fallback, &setting, !images.is_empty(), !matches!(setting, IconSetting::Own { .. }));
+    row.show(texture.as_ref(), &fallback, &setting, !images.is_empty(), themed.is_some(), has_own);
     drop(state);
 
     // Each change shown on the page, in the Library and in its desktop entry.
@@ -326,6 +327,9 @@ fn icon_row(ctx: &Ctx, app: &App, reload: &Rc<dyn Fn()>) -> adw::ActionRow {
         widgets::choose_image_file(&ctx, images.clone(), move |path| set(ops::IconChoice::FromFiles(path)));
     }));
     actions.add_action(&from_files);
+    let theme = gio::SimpleAction::new("theme", None);
+    theme.connect_activate(glib::clone!(#[strong] set, move |_, _| set(ops::IconChoice::Theme)));
+    actions.add_action(&theme);
     let own = gio::SimpleAction::new("own", None);
     own.connect_activate(glib::clone!(#[strong] set, move |_, _| set(ops::IconChoice::Own)));
     actions.add_action(&own);

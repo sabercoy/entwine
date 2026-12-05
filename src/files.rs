@@ -485,16 +485,30 @@ pub fn find_version_icon(version_folder: &Path) -> Option<PathBuf> {
     icon_paths(&version_folder.join(ASSETS), ICON).into_iter().find(|path| path.exists())
 }
 
-/// The icon an app shows for one of its versions: a file among that
+/// The icon file an app shows for one of its versions: a file among that
 /// version's own, if its icon is one (see `App::icon_path`), else the one
-/// chosen for every version, else the one the version came with (an
-/// AppImage's). `None`: none, so a generic one.
+/// chosen for every version, else (unless the icon theme has the one its
+/// files name, which comes first: see `themed_name`) the one the version
+/// came with (an AppImage's). `None`: no file, so the icon theme's, else a
+/// generic one.
 pub fn icon_file(state: &crate::state::State, app: &crate::state::App, version: &str) -> Option<PathBuf> {
     let own = || state.version_folder(&app.name, version).and_then(|folder| find_version_icon(&folder));
     if let Some(path) = &app.icon_path {
         return state.core_folder(&app.name, version).and_then(|core| file_within(&core, path)).or_else(own);
     }
-    state.app_folder(&app.name).and_then(|folder| find_icon(&folder)).or_else(own)
+    if let Some(chosen) = state.app_folder(&app.name).and_then(|folder| find_icon(&folder)) {
+        return Some(chosen);
+    }
+    if !app.own_icon && themed_name(app).is_some() {
+        return None;
+    }
+    own()
+}
+
+/// The icon its files name (see `App::icon_name`), if the icon theme in
+/// use has it.
+pub fn themed_name(app: &crate::state::App) -> Option<&str> {
+    app.icon_name.as_deref().filter(|name| crate::icon_theme::has(name))
 }
 
 /// Whether `path` is a path within a folder, as an app's icon among its

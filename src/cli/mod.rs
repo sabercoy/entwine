@@ -249,7 +249,10 @@ An app's options (entwine set APP SETTING VALUE):
                    updates include pre-releases
   icon-path        its icon, as one of its files: a path within its version's
                    folder, e.g. share/icons/app.svg, each version showing its
-                   own (none for its own icon again)";
+                   own (none for the one it started with: see icon)
+  icon             theme or own, with no image nor file chosen: the icon
+                   theme's that its files name (the default), or its own, as
+                   an AppImage's";
 
 /// The arguments to hand on (see `prepare`), and whether they're a
 /// command, rather than just opening the window.
@@ -504,7 +507,8 @@ fn unpacks(args: &[String]) -> bool {
 /// A setting typed as `entwine set [APP] SETTING VALUE` (see `SETTINGS_HELP`).
 fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setting, String> {
     use ops::Setting;
-    let wrong = |expected: &str| format!("“{value}” isn't a {setting}: it's {expected}");
+    let article = if setting.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
+    let wrong = |expected: &str| format!("“{value}” isn't {article} {setting}: it's {expected}");
     let yes_no = || match value {
         "yes" | "on" | "true" => Ok(true),
         "no" | "off" | "false" => Ok(false),
@@ -557,7 +561,12 @@ fn parse_setting(setting: &str, value: &str, for_app: bool) -> Result<ops::Setti
         "pre-releases" => Setting::PreReleases(yes_no()?),
         "icon-path" => Setting::Icon(match none_or() {
             Some(path) => ops::IconChoice::FromFiles(path),
-            None => ops::IconChoice::Own,
+            None => ops::IconChoice::Theme,
+        }),
+        "icon" => Setting::Icon(match value {
+            "theme" => ops::IconChoice::Theme,
+            "own" => ops::IconChoice::Own,
+            _ => return Err(wrong("theme or own")),
         }),
         _ => return Err(format!("There's no setting “{setting}” (see entwine set --help)")),
     })
@@ -589,9 +598,9 @@ fn change(state: &mut State, command: Command, renamed: &mut Option<(String, Str
                 _ => unreachable!("clap takes 2 or 3"),
             };
             const LIBRARY_ONLY: [&str; 3] = ["when-added", "make-executable", "layout"];
-            const APP_ONLY: [&str; 12] = [
+            const APP_ONLY: [&str; 13] = [
                 "executable", "run-in", "launch-options", "source", "pattern", "homepage", "desktop-entry", "terminal", "keywords", "unpack", "pre-releases",
-                "icon-path",
+                "icon-path", "icon",
             ];
             if app.is_some() && LIBRARY_ONLY.contains(&setting.as_str()) {
                 return Err(format!("“{setting}” is the library's setting, for every app: leave out the app"));
