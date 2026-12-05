@@ -447,7 +447,7 @@ fn general_group(ctx: &Ctx, app: &App, toolbar: &adw::ToolbarView, reload: &Rc<d
         }
     ));
     group.add(&launch_options);
-    group.set_description(Some(widgets::RUN_IN_AND_LAUNCH_OPTIONS));
+    widgets::explain(&group, widgets::RUN_IN_AND_LAUNCH_OPTIONS);
     for row in app_menu_rows(ctx, app, toolbar) {
         group.add(&row);
     }

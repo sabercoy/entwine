@@ -19,8 +19,8 @@ const VERSIONS_SHOWN: usize = 3;
 pub(super) fn versions_group(ctx: &Ctx, app: &App, reload: &Rc<dyn Fn()>, all: bool) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Versions")
-        .description("The pinned version is the one that runs; with none pinned, the latest does.")
         .build();
+    widgets::explain(&group, "The pinned version is the one that runs; with none pinned, the latest does.");
 
     // Hiding just one version would save no room: the row that opens it
     // takes as much as the version's own.

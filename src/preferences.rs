@@ -10,7 +10,7 @@ use gtk::glib;
 
 use crate::{Ctx, on_path, ops, schedule};
 use crate::system::home_relative;
-use crate::widgets::{combo_row, version_limit_rows};
+use crate::widgets::{self, combo_row, version_limit_rows};
 use crate::state::{AddAction, AutoUpdate, LibraryLayout, State, VersionLimit};
 
 pub fn show(ctx: &Ctx) {
@@ -94,8 +94,8 @@ fn library_group(ctx: &Ctx) -> adw::PreferencesGroup {
 fn versions_group(ctx: &Ctx) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Versions")
-        .description("Each app can override this on its page")
         .build();
+    widgets::explain(&group, "Each app can override this on its page.");
     let state = ctx.store.state.borrow();
 
     let current = state.defaults.version_limit;
@@ -125,8 +125,12 @@ fn versions_group(ctx: &Ctx) -> adw::PreferencesGroup {
 fn updates_group(ctx: &Ctx) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Updates")
-        .description("Apps with a source are checked for a newer release, and it's installed, in the background: also while Entwine is closed. Each app can override this on its page, which can also check and install now.")
         .build();
+    widgets::explain(
+        &group,
+        "Apps with a source are checked for a newer release, and it's installed, in the background: also while Entwine \
+         is closed. Each app can override this on its page, which can also check and install now.",
+    );
     let current = ctx.store.state.borrow().defaults.auto_update;
     let labels: Vec<&str> = AutoUpdate::ALL.iter().map(|s| s.label()).collect();
     let selected = AutoUpdate::ALL.iter().position(|s| *s == current).unwrap_or(0);
@@ -151,8 +155,8 @@ fn updates_group(ctx: &Ctx) -> adw::PreferencesGroup {
 fn command_line_group(ctx: &Ctx) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Command Line")
-        .description("Entwine can also be used from a terminal: entwine --help says how")
         .build();
+    widgets::explain(&group, "Entwine can also be used from a terminal: entwine --help says how.");
     let add = adw::SwitchRow::builder()
         .title("Add to PATH")
         .subtitle("So entwine can be typed in a terminal, from any folder, without its full path")

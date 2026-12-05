@@ -257,16 +257,15 @@ pub fn show(
         (None, true) => "the folder's name",
         (None, false) => "the file name",
     };
-    let app = adw::PreferencesGroup::builder()
-        .title("App")
-        .description(if job.recipe.is_some() {
-            format!("From the recipe, where it says. Anything else is guessed from {guessed_from}.")
-        } else if is_appimage {
-            format!("Read from inside the AppImage, where it had them. Anything else is guessed from {guessed_from}.")
-        } else {
-            format!("Programs and scripts don't carry details about themselves, so these are guessed from {guessed_from}.")
-        })
-        .build();
+    let app = adw::PreferencesGroup::builder().title("App").build();
+    let about = if job.recipe.is_some() {
+        format!("From the recipe, where it says. Anything else is guessed from {guessed_from}.")
+    } else if is_appimage {
+        format!("Read from inside the AppImage, where it had them. Anything else is guessed from {guessed_from}.")
+    } else {
+        format!("Programs and scripts don't carry details about themselves, so these are guessed from {guessed_from}.")
+    };
+    widgets::explain(&app, &about);
     // Only with more than one program is there a choice.
     form.program.set_visible(addition.programs.len() > 1);
     app.add(&form.program);
@@ -288,24 +287,20 @@ pub fn show(
 
     page.add(&files_group(&form, &addition, run_in_suggested));
 
-    let updates = adw::PreferencesGroup::builder()
-        .title("Updates")
-        .description(
-            "Where new versions are published. With a GitHub or Codeberg repository, an update feed (a …-linux.yml address) \
-             or a zsync file (a ….zsync address), \
-             its page in the Library can check for and install the latest version. The pattern picks the release's \
-             file, with * for the version.",
-        )
-        .build();
+    let updates = adw::PreferencesGroup::builder().title("Updates").build();
+    widgets::explain(
+        &updates,
+        "Where new versions are published. With a GitHub or Codeberg repository, an update feed (a …-linux.yml address) \
+         or a zsync file (a ….zsync address), its page in the Library can check for and install the latest version. \
+         The pattern picks the release's file, with * for the version.",
+    );
     updates.add(&form.source);
     updates.add(&form.pattern);
     updates.add(&form.auto_update);
     page.add(&updates);
 
-    let options = adw::PreferencesGroup::builder()
-        .title("Options")
-        .description(widgets::RUN_IN_AND_LAUNCH_OPTIONS)
-        .build();
+    let options = adw::PreferencesGroup::builder().title("Options").build();
+    widgets::explain(&options, widgets::RUN_IN_AND_LAUNCH_OPTIONS);
     form.location.add_suffix(&form.reset_location);
     form.location.add_suffix(&form.choose_location);
     form.show_location(ctx, &job);
@@ -449,20 +444,23 @@ const FILE_ROW: &str = "entwine-file";
 /// program looks for its files there (see `Addition::needs_its_folder`), so
 /// it says why.
 fn files_group(form: &Form, addition: &Addition, run_in_suggested: bool) -> adw::PreferencesGroup {
-    let (title, mut description) = if addition.folder {
+    let (title, about) = if addition.folder {
         let title = if addition.archive.is_some() { "In the Archive" } else { "In the Folder" };
         (title, format!("Everything in {} goes into the version, as it is: each version has its own.", addition.name()))
     } else {
         ("Files", "The program, and everything added with it, go into the version together: each version has its own.".to_string())
     };
+    // What it needs to know about these ones stays in sight.
+    let mut description = String::new();
     if run_in_suggested {
-        description += " Run in is set to Version's folder, below: its program looks for them in the folder it's started in.";
+        description += " Run in is set to Version's folder, below: its program looks for these files in the folder it's started in.";
     }
     if addition.appimages > 1 {
         description += " Several of them are AppImages, each usually an app of its own: to add them as separate apps, \
                          add them one at a time.";
     }
-    let group = adw::PreferencesGroup::builder().title(title).description(description).build();
+    let group = adw::PreferencesGroup::builder().title(title).description(description.trim_start()).build();
+    widgets::explain(&group, &about);
     for entry in &addition.entries {
         let row = adw::ActionRow::builder().title(&entry.name).use_markup(false).name(FILE_ROW).build(); // names may contain "&" or "<"
         row.add_prefix(&gtk::Image::from_icon_name(if entry.folder { "folder-symbolic" } else { "text-x-generic-symbolic" }));

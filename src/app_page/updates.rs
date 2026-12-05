@@ -46,13 +46,16 @@ pub(super) fn updates_group(ctx: &Ctx, state: &State, app: &App, reload: &Rc<dyn
     };
     let group = adw::PreferencesGroup::builder()
         .title("Updates")
-        .description(format!(
+        .build();
+    widgets::explain(
+        &group,
+        &format!(
             "Where new versions are published: with a GitHub or Codeberg repository, an update feed (a …-linux.yml address) \
              or a zsync file (a ….zsync address), \
              the latest version can be checked for and installed. The pattern picks the release's file, with * for \
              the version.{pattern}"
-        ))
-        .build();
+        ),
+    );
 
     // A different source (or pattern) makes an earlier check's answer stale.
     let changed: Rc<dyn Fn()> = Rc::new(glib::clone!(#[strong] ctx, #[strong] name, #[strong] reload, move || {

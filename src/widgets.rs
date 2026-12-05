@@ -10,6 +10,30 @@ use crate::Ctx;
 use crate::inspect::Inspection;
 use crate::state::VersionLimit;
 
+/// Explain a group behind a button beside its title, rather than in text
+/// always shown below it: pressing it opens a popover with `text` (by
+/// keyboard or touch too, which a tooltip wouldn't be).
+pub fn explain(group: &adw::PreferencesGroup, text: &str) {
+    let label = gtk::Label::builder()
+        .label(text)
+        .wrap(true)
+        .max_width_chars(44)
+        .xalign(0.0)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    let button = gtk::MenuButton::builder()
+        .icon_name("help-about-symbolic")
+        .tooltip_text("About This Section")
+        .popover(&gtk::Popover::builder().child(&label).build())
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "circular"])
+        .build();
+    group.set_header_suffix(Some(&button));
+}
+
 /// A row that's a button: its title (after `icon`, if any) centered and in
 /// bold. What `adw::ButtonRow` is, which needs libadwaita 1.6; this works
 /// with 1.5 (Ubuntu 24.04's) too. It has ButtonRow's style class, so
