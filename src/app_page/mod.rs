@@ -261,9 +261,15 @@ pub(super) fn replace_page(toolbar: &adw::ToolbarView, page: &adw::PreferencesPa
     }
     let Some(was) = was.filter(|was| *was > 0.0) else { return };
     let Some(adjustment) = scrolled(page.upcast_ref()).map(|new| new.vadjustment()) else { return };
-    // The new page has no height until it's laid out: scroll once it has,
-    // and after that layout (scrolling during it moves the scrollbar, but
-    // not what's shown). As far as it was, or as far as a shorter page goes.
+    // Scrolled already, before it's first drawn: shown at the top for a
+    // frame, then scrolled, it would flash its top (the app's icon). It has
+    // no height yet, so room's made for that; laying it out keeps the
+    // position, or as far as a shorter page goes.
+    adjustment.set_upper(was + adjustment.page_size().max(1.0) + 1.0e5);
+    adjustment.set_value(was);
+    // In case laying it out didn't keep it: once it has its height, and
+    // after that layout (scrolling during it moves the scrollbar, but not
+    // what's shown). As far as it was, or as far as a shorter page goes.
     let handler = Rc::new(std::cell::Cell::new(None));
     let id = adjustment.connect_upper_notify(glib::clone!(#[strong] handler, move |adjustment| {
         if let Some(id) = handler.take() {
