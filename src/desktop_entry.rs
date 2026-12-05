@@ -349,7 +349,10 @@ fn build(state: &State, app: &App) -> Result<Option<String>, String> {
     // the theme has one; else a generic one.
     let icon = match files::icon_file(state, app, &version.version_name) {
         Some(icon) => launcher_icon(&app_folder, icon).display().to_string(),
-        None => files::themed_name(app).unwrap_or(kind_icon(app)).to_string(),
+        None => {
+            remove_launcher_icons(&app_folder, None);
+            files::themed_name(app).unwrap_or(kind_icon(app)).to_string()
+        }
     };
     file.set_string(GROUP, "Icon", &icon);
     file.set_boolean(GROUP, "Terminal", app.open_in_terminal);
@@ -399,35 +402,54 @@ fn build(state: &State, app: &App) -> Result<Option<String>, String> {
     Ok(Some(file.to_data().to_string()))
 }
 
-/// The icon for an app's desktop entry: `icon` itself if it's square.
-/// Launchers squeeze an icon into a square, so for one that isn't (a wide
-/// logo, say) it's a square copy, with it centered in transparent space,
-/// kept in the app's `assets` folder as `launcher-icon.png`. `icon` itself
-/// if that can't be made.
+/// The icon for an app's desktop entry: a copy of `icon`, kept in the
+/// app's `assets` folder as `launcher-icon-<fingerprint>.<ext>`, named by
+/// what's in it, so a changed icon has a new path. (GNOME Shell keeps an
+/// icon it's loaded by its path: given the same path, it would show the
+/// old one until the user logs out.) Launchers squeeze an icon into a
+/// square, so one that isn't (a wide logo, say) is copied as a square PNG,
+/// centered in transparent space. `icon` itself if no copy can be made.
 fn launcher_icon(app_folder: &Path, icon: PathBuf) -> PathBuf {
-    let square = app_folder.join(ASSETS).join("launcher-icon.png");
     let Some((_, width, height)) = gdk_pixbuf::Pixbuf::file_info(&icon) else { return icon };
-    if width == height || width <= 0 || height <= 0 {
-        let _ = std::fs::remove_file(&square);
+    let square = width == height || width <= 0 || height <= 0;
+    let made = if square {
+        let ext = icon.extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_else(|| "png".into());
+        std::fs::read(&icon).ok().map(|bytes| (bytes, ext))
+    } else {
+        let size = crate::state::ICON_PIXELS as i32;
+        (|| -> Option<Vec<u8>> {
+            let image = gdk_pixbuf::Pixbuf::from_file_at_scale(&icon, size, size, true).ok()?;
+            let canvas = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, size, size)?;
+            canvas.fill(0);
+            let (w, h) = (image.width().min(size), image.height().min(size));
+            image.copy_area(0, 0, w, h, &canvas, (size - w) / 2, (size - h) / 2);
+            canvas.save_to_bufferv("png", &[]).ok()
+        })()
+        .map(|bytes| (bytes, "png".to_string()))
+    };
+    let Some((bytes, ext)) = made else { return icon };
+    let sum = glib::compute_checksum_for_data(glib::ChecksumType::Sha256, &bytes).map(|sum| sum.to_string()).unwrap_or_default();
+    let assets = app_folder.join(ASSETS);
+    let copy = assets.join(format!("{LAUNCHER_ICON}-{}.{ext}", &sum[..sum.len().min(12)]));
+    // Written only when it's new: it's made again at every sync.
+    if !copy.exists() && std::fs::create_dir_all(&assets).and_then(|()| std::fs::write(&copy, &bytes)).is_err() {
         return icon;
     }
-    let size = crate::state::ICON_PIXELS as i32;
-    let made = (|| -> Option<Vec<u8>> {
-        let image = gdk_pixbuf::Pixbuf::from_file_at_scale(&icon, size, size, true).ok()?;
-        let canvas = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, size, size)?;
-        canvas.fill(0);
-        let (w, h) = (image.width().min(size), image.height().min(size));
-        image.copy_area(0, 0, w, h, &canvas, (size - w) / 2, (size - h) / 2);
-        canvas.save_to_bufferv("png", &[]).ok()
-    })();
-    let Some(bytes) = made else { return icon };
-    // Rewritten only when it's changed: it's made again at every sync.
-    if std::fs::read(&square).ok().as_deref() != Some(bytes.as_slice())
-        && std::fs::create_dir_all(app_folder.join(ASSETS)).and_then(|()| std::fs::write(&square, &bytes)).is_err()
-    {
-        return icon;
+    remove_launcher_icons(app_folder, Some(&copy));
+    copy
+}
+
+/// What an app's launcher icon copies are called (see `launcher_icon`).
+const LAUNCHER_ICON: &str = "launcher-icon";
+
+/// Remove an app's launcher icon copies (see `launcher_icon`), but `keep`.
+fn remove_launcher_icons(app_folder: &Path, keep: Option<&Path>) {
+    for entry in std::fs::read_dir(app_folder.join(ASSETS)).into_iter().flatten().filter_map(Result::ok) {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with(LAUNCHER_ICON) && Some(path.as_path()) != keep {
+            let _ = std::fs::remove_file(path);
+        }
     }
-    square
 }
 
 /// The theme's icon for an app's kind, for an app with no icon of its own.
@@ -780,7 +802,8 @@ Exec=/home/sam/Entwine/PhotoCraft/versions/0.24.0/core/photocraft.AppImage --new
         let wide = folder.join("versions/1.0").join(ASSETS).join("icon.svg");
         std::fs::write(&wide, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 752 200"><rect width="752" height="200" fill="red"/></svg>"#).unwrap();
         let square = launcher_icon(&folder, wide.clone());
-        assert_eq!(square, folder.join(ASSETS).join("launcher-icon.png"));
+        assert_eq!(square.parent(), Some(folder.join(ASSETS).as_path()));
+        assert!(square.file_name().unwrap().to_string_lossy().starts_with("launcher-icon-") && square.extension().unwrap() == "png", "{square:?}");
         let size = crate::state::ICON_PIXELS as i32;
         let image = gdk_pixbuf::Pixbuf::from_file(&square).unwrap();
         assert_eq!((image.width(), image.height()), (size, size));
@@ -789,10 +812,23 @@ Exec=/home/sam/Entwine/PhotoCraft/versions/0.24.0/core/photocraft.AppImage --new
         assert_eq!(pixel(size / 2, 2)[3], 0, "transparent above");
         assert_eq!(pixel(size / 2, size / 2), [255, 0, 0, 255]);
 
-        // A square one is used as it is (and the copy goes).
-        std::fs::write(&wide, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#).unwrap();
-        assert_eq!(launcher_icon(&folder, wide.clone()), wide);
+        // A square one is copied as it is, under a new name (and the old
+        // copy goes): the same icon, the same name.
+        let plain = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#;
+        std::fs::write(&wide, plain).unwrap();
+        let copy = launcher_icon(&folder, wide.clone());
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), plain);
+        assert_eq!(copy.extension().unwrap(), "svg");
         assert!(!square.exists());
+        assert_eq!(launcher_icon(&folder, wide.clone()), copy);
+
+        // Changed: a new name, so the desktop loads it again.
+        std::fs::write(&wide, plain.replace("10\"/>", "10\" fill=\"blue\"/>")).unwrap();
+        let changed = launcher_icon(&folder, wide.clone());
+        assert_ne!(changed, copy);
+        assert!(changed.exists() && !copy.exists());
+        remove_launcher_icons(&folder, None);
+        assert!(!changed.exists());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
