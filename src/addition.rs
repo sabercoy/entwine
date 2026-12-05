@@ -168,16 +168,28 @@ impl Addition {
     /// suggested from its name: the version in it a `*`.
     pub fn program(&self, program: &str) -> io::Result<Inspection> {
         let mut info = self.inspect_program(program)?;
-        if info.meta.icon_name.is_none() {
-            info.meta.icon_name = self.desktop_icon_name();
+        // A program's own `.desktop` file says what it's called, its app ID
+        // (as its window's often called: Blender's is `blender`, after
+        // `blender.desktop`) and its icon. (An AppImage's packaged one
+        // already has.)
+        if !matches!(info.kind, inspect::Kind::AppImage | inspect::Kind::AppImageLegacy)
+            && let Some((id, file)) = self.desktop_file(program)
+        {
+            let get = |key: &str| file.string("Desktop Entry", key).ok().map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
+            if let Some(name) = get("Name") {
+                info.meta.name = Some(name);
+            }
+            info.meta.app_id = info.meta.app_id.take().or(Some(id));
+            info.meta.icon_name = info.meta.icon_name.take().or_else(|| get("Icon").and_then(|icon| crate::icon_theme::name_of(&icon)));
         }
         Ok(info)
     }
 
-    /// The icon a `.desktop` file among what's added names, by name (see
-    /// `icon_theme::name_of`): one near the top, as Blender's
-    /// `blender.desktop` is beside its program.
-    fn desktop_icon_name(&self) -> Option<String> {
+    /// An application's `.desktop` file among what's added, with its name
+    /// without `.desktop` (its desktop file ID): the one that runs
+    /// `program`, else the one nearest the top (as Blender's
+    /// `blender.desktop` is, beside its program).
+    fn desktop_file(&self, program: &str) -> Option<(String, gtk::glib::KeyFile)> {
         let mut found = Vec::new();
         let mut look = |path: PathBuf, depth: usize| {
             if path.extension().is_some_and(|ext| ext == "desktop") && path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
@@ -203,11 +215,23 @@ impl Addition {
             }
         }
         found.sort();
-        found.into_iter().find_map(|(_, path)| {
-            let file = gtk::glib::KeyFile::new();
-            file.load_from_file(&path, gtk::glib::KeyFileFlags::NONE).ok()?;
-            file.string("Desktop Entry", "Icon").ok().and_then(|icon| crate::icon_theme::name_of(&icon))
-        })
+        let program_name = Path::new(program).file_name()?.to_string_lossy().into_owned();
+        let files: Vec<(String, gtk::glib::KeyFile)> = found
+            .into_iter()
+            .filter_map(|(_, path)| {
+                let file = gtk::glib::KeyFile::new();
+                file.load_from_file(&path, gtk::glib::KeyFileFlags::NONE).ok()?;
+                (file.string("Desktop Entry", "Type").ok()?.as_str() == "Application").then_some(())?;
+                Some((path.file_stem()?.to_string_lossy().into_owned(), file))
+            })
+            .collect();
+        let runs_it = |file: &gtk::glib::KeyFile| {
+            let exec = file.string("Desktop Entry", "Exec").ok();
+            let first = exec.as_deref().and_then(|exec| exec.split_whitespace().next()).map(|word| word.trim_matches('"').to_string());
+            first.is_some_and(|first| Path::new(&first).file_name().is_some_and(|name| name.to_string_lossy() == program_name))
+        };
+        let chosen = files.iter().position(|(_, file)| runs_it(file)).unwrap_or(0);
+        files.into_iter().nth(chosen)
     }
 
     fn inspect_program(&self, program: &str) -> io::Result<Inspection> {
@@ -484,13 +508,16 @@ mod tests {
         let root = std::env::temp_dir().join(format!("entwine-icon-name-{}", std::process::id()));
         let app = root.join("blender-5.0.0-linux-x64");
         write(&app, "blender", ELF, 0o755);
-        write(&app, "share/applications/other.desktop", b"[Desktop Entry]\nIcon=other\n", 0o644);
-        write(&app, "blender.desktop", b"[Desktop Entry]\nName=Blender\nIcon=blender\n", 0o644);
+        write(&app, "share/applications/other.desktop", b"[Desktop Entry]\nType=Application\nExec=other\nIcon=other\n", 0o644);
+        write(&app, "blender.desktop", b"[Desktop Entry]\nType=Application\nName=Blender\nExec=blender %f\nIcon=blender\n", 0o644);
         let addition = Addition::new(std::slice::from_ref(&app)).unwrap();
-        assert_eq!(addition.program("blender").unwrap().meta.icon_name.as_deref(), Some("blender"), "the one nearest the top");
+        let info = addition.program("blender").unwrap();
+        assert_eq!(info.meta.icon_name.as_deref(), Some("blender"), "the one nearest the top");
+        assert_eq!(info.meta.app_id.as_deref(), Some("blender"), "its file's name, as its window's often called");
+        assert_eq!(info.meta.name.as_deref(), Some("Blender"), "its own name, not the folder's");
 
         // A file, not a name: the theme can't have it.
-        write(&app, "blender.desktop", b"[Desktop Entry]\nIcon=/opt/blender/blender.svg\n", 0o644);
+        write(&app, "blender.desktop", b"[Desktop Entry]\nType=Application\nIcon=/opt/blender/blender.svg\n", 0o644);
         fs::remove_file(app.join("share/applications/other.desktop")).unwrap();
         let addition = Addition::new(std::slice::from_ref(&app)).unwrap();
         assert_eq!(addition.program("blender").unwrap().meta.icon_name, None);
