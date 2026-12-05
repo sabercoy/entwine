@@ -175,8 +175,6 @@ pub fn show(
                 Target::NewApp => "Add to Library".to_string(),
                 Target::VersionOf(name) => format!("New Version of {name}"),
             })
-            .content_width(560)
-            .content_height(760)
             .build(),
         program: combo_row("Program", &programs, 0, |_| true),
         name: entry("Name", Some(&details.name)),
@@ -431,7 +429,7 @@ pub fn show(
     form.dialog.connect_closed(move |_| on_closed(added.get()));
 
     form.refresh(ctx, &job);
-    form.dialog.present(Some(&ctx.window));
+    widgets::present_roomy(&form.dialog, ctx, 560);
     form.name.grab_focus();
 }
 

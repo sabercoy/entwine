@@ -10,6 +10,22 @@ use crate::Ctx;
 use crate::inspect::Inspection;
 use crate::state::VersionLimit;
 
+/// The widest a roomy dialog grows (see `present_roomy`): a form wider than
+/// this is harder to read, not easier.
+const ROOMY_MAX_WIDTH: i32 = 760;
+
+/// Present a dialog that holds a form or a list (the Add to Library form,
+/// say), sized from the main window rather than fixed: most of its height,
+/// and wider with it, from `width` up to `ROOMY_MAX_WIDTH`. So maximizing
+/// Entwine gives it room. (Libadwaita's dialogs can't be resized by hand;
+/// short ones, asking or telling something, stay their own size.)
+pub fn present_roomy(dialog: &impl IsA<adw::Dialog>, ctx: &Ctx, width: i32) {
+    let (window_width, window_height) = (ctx.window.width(), ctx.window.height());
+    dialog.set_content_width((window_width * 3 / 5).clamp(width, ROOMY_MAX_WIDTH.max(width)));
+    dialog.set_content_height(window_height * 9 / 10);
+    dialog.present(Some(&ctx.window));
+}
+
 /// Explain a group behind a button beside its title, rather than in text
 /// always shown below it: pressing it opens a popover with `text` (by
 /// keyboard or touch too, which a tooltip wouldn't be).
@@ -239,7 +255,7 @@ const MOST_IMAGES_LISTED: usize = 300;
 /// `images` are each one's path within its version, and where it is now.
 /// `on_chosen` hears the path of the one chosen.
 pub fn choose_image_file(ctx: &Ctx, images: Vec<(String, std::path::PathBuf)>, on_chosen: impl Fn(String) + 'static) {
-    let dialog = adw::Dialog::builder().title("Use a File From Each Version").content_width(480).content_height(560).build();
+    let dialog = adw::Dialog::builder().title("Use a File From Each Version").build();
     let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).valign(gtk::Align::Start).build();
     let on_chosen = Rc::new(on_chosen);
     for (path, file) in images.into_iter().take(MOST_IMAGES_LISTED) {
@@ -271,7 +287,7 @@ pub fn choose_image_file(ctx: &Ctx, images: Vec<(String, std::path::PathBuf)>, o
     view.add_top_bar(&adw::HeaderBar::new());
     view.set_content(Some(&gtk::ScrolledWindow::builder().child(&content).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build()));
     dialog.set_child(Some(&view));
-    dialog.present(Some(&ctx.window));
+    present_roomy(&dialog, ctx, 480);
 }
 
 /// Ask for an image to use as an app's icon. Returns it ready to save with

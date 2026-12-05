@@ -22,7 +22,7 @@ pub fn show(ctx: &Ctx) {
 
     let dialog = adw::PreferencesDialog::builder().title("Preferences").build();
     dialog.add(&page);
-    dialog.present(Some(&ctx.window));
+    widgets::present_roomy(&dialog, ctx, 640);
 }
 
 fn library_group(ctx: &Ctx) -> adw::PreferencesGroup {

@@ -20,7 +20,7 @@ use crate::files::Item;
 use crate::inspect::Inspection;
 use crate::recipe::Recipe;
 use crate::state::{AddAction, Outcome, Plan, Target};
-use crate::widgets::file_icon;
+use crate::widgets::{self, file_icon};
 use crate::{Ctx, ops};
 
 /// Dropped programs waiting for their Add to Library form (or for the
@@ -231,7 +231,8 @@ pub fn ask_for_recipe(ctx: &Ctx, on_recipe: impl Fn(Recipe) + 'static) {
         .right_margin(12)
         .accepts_tab(false)
         .build();
-    let scrolled = gtk::ScrolledWindow::builder().child(&text).min_content_height(220).css_classes(["card"]).build();
+    // (Taking whatever height the dialog has: see `present_roomy`.)
+    let scrolled = gtk::ScrolledWindow::builder().child(&text).min_content_height(220).vexpand(true).css_classes(["card"]).build();
     let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
     let open = gtk::Button::builder().label("_Open File…").use_underline(true).build();
     let add = gtk::Button::builder().label("_Add").use_underline(true).css_classes(["suggested-action"]).sensitive(false).build();
@@ -265,7 +266,7 @@ pub fn ask_for_recipe(ctx: &Ctx, on_recipe: impl Fn(Recipe) + 'static) {
     // The folder of the recipe file opened, if one was: its `iconUrl` may be
     // a path relative to it (see `Recipe::in_folder`).
     let folder: Rc<RefCell<Option<std::path::PathBuf>>> = Rc::default();
-    let dialog = adw::Dialog::builder().title("Add from Recipe").content_width(560).child(&toolbar).build();
+    let dialog = adw::Dialog::builder().title("Add from Recipe").child(&toolbar).build();
 
     // Say whether what's there can be used, as it's typed or pasted.
     let check = glib::clone!(#[weak] status, #[weak] add, move |buffer: &gtk::TextBuffer| {
@@ -335,7 +336,7 @@ pub fn ask_for_recipe(ctx: &Ctx, on_recipe: impl Fn(Recipe) + 'static) {
             on_recipe(recipe);
         }
     ));
-    dialog.present(Some(&ctx.window));
+    widgets::present_roomy(&dialog, ctx, 560);
     text.grab_focus();
 }
 
