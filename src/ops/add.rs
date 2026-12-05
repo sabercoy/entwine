@@ -343,19 +343,19 @@ pub async fn install(store: &Store, info: &Inspection, mut plan: Plan, items: &[
             state.core_folder(&name, &version).and_then(|core| files::file_within(&core, path)).is_none()
         });
         if let Some(path) = missing {
-            problems.push(format!("Its icon, {path}, isn't among the files of {version}: it shows its own icon, or a generic one"));
+            problems.push(format!("Its icon, {path}, isn't among the files of {version}: that version shows another icon instead"));
         }
     }
 
     let mut done = Done::new(match &committed.outcome {
-        Outcome::NewApp => format!("Added “{name}” {version} to library"),
+        Outcome::NewApp => format!("Added “{name}” {version} to the library"),
         Outcome::Active => format!("Added version {version} of “{name}”, now the active version"),
         Outcome::NotActive { active } => {
             let pinned = store.state.borrow().app(&name).and_then(|app| app.pinned_version.clone());
             let why = if pinned.as_ref() == Some(active) { "it's pinned" } else { "it's newer" };
             format!("Added version {version} of “{name}” · {active} is still the active version ({why})")
         }
-        Outcome::AlreadyKnown => format!("Already in library: “{name}” {version}"),
+        Outcome::AlreadyKnown => format!("Already in the library: “{name}” {version}"),
         // Only if the library changed while it was being copied: then the
         // copy just made has been retired to the Trash again.
         outcome => format!("Not added: {}", refused(outcome, &name, &version, None).unwrap_or_default()),
@@ -370,11 +370,11 @@ pub async fn install(store: &Store, info: &Inspection, mut plan: Plan, items: &[
     for folder in &committed.retired {
         match files::trash(folder) {
             Ok(()) => trashed.push(folder.file_name().unwrap_or_default().to_string_lossy().into_owned()),
-            Err(e) => done.problems.push(format!("Couldn't move {} to Trash: {}", folder.display(), e.message())),
+            Err(e) => done.problems.push(format!("Couldn't move {} to the Trash: {}", folder.display(), e.message())),
         }
     }
     if !trashed.is_empty() {
-        done.message += &format!(" · moved {} to Trash", trashed.join(", "));
+        done.message += &format!(" · moved {} to the Trash", trashed.join(", "));
     }
     let done = done.saved(&store.state.borrow());
     Ok(Installed { outcome: committed.outcome, done, trashed })

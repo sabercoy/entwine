@@ -142,7 +142,8 @@ fn unpack_one(archive: &Path, into: &Path, progress: &dyn Fn(u64, u64)) -> Resul
         Format::TarGz => unpack_tar(flate2::bufread::MultiGzDecoder::new(file), &mut out),
         Format::TarXz => unpack_tar(liblzma::bufread::XzDecoder::new_multi_decoder(file), &mut out),
         Format::TarZst => unpack_tar(zstd::Decoder::with_buffer(file).map_err(decoder_failed)?, &mut out),
-    }
+    }?;
+    out.finish()
 }
 
 fn unpack_zip(file: impl Read + io::Seek, out: &mut Out) -> Result<(), String> {
@@ -307,6 +308,32 @@ impl<'a> Out<'a> {
         std::os::unix::fs::symlink(target, &path).map_err(|e| e.to_string())
     }
 
+    /// Check, once everything's unpacked, that every link really leads
+    /// within `root`. Each was checked as it was written, by its text; but a
+    /// link can lead through another (`c` → `.`, then `a` → `c/../..`,
+    /// which as text stays in, but on disk climbs out).
+    pub fn finish(self) -> Result<(), String> {
+        let root = fs::canonicalize(self.root).map_err(|e| e.to_string())?;
+        let mut folders = vec![self.root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).map_err(|e| e.to_string())?.filter_map(Result::ok) {
+                let Ok(kind) = entry.file_type() else { continue };
+                let path = entry.path();
+                if kind.is_dir() {
+                    folders.push(path);
+                } else if kind.is_symlink()
+                    // (A link to nothing leads nowhere: nothing to check.)
+                    && let Ok(real) = fs::canonicalize(&path)
+                    && !real.starts_with(&root)
+                {
+                    let shown = path.strip_prefix(self.root).unwrap_or(&path).display().to_string();
+                    return Err(format!("the link “{shown}” points outside the folder it's unpacked into"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `name` as a copy of `target`, a file unpacked already.
     fn copy(&mut self, name: &Path, target: &Path, mode: u32) -> Result<(), String> {
         let from = self.place(target)?.filter(|from| from.symlink_metadata().is_ok_and(|meta| meta.is_file()));
@@ -442,6 +469,8 @@ mod tests {
             vec![("link", "->../..", 0o777)],
             vec![("link", "->/etc", 0o777)],
             vec![("link", "->.", 0o777), ("link/escaped", "x", 0o644)],
+            // In by its text, out on disk: `c` is the folder itself.
+            vec![("c", "->.", 0o777), ("a", "->c/..", 0o777)],
         ]
         .iter()
         .enumerate()

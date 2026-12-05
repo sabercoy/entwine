@@ -34,7 +34,7 @@ pub(super) async fn carry_out(store: &ops::Store, command: Command, out: &Out, c
                 _ if choices.action.is_some() => Err("What's downloaded for a recipe is always moved into the library: leave out --move and --copy".to_string()),
                 mut one => match one.remove(0) {
                     Ok(recipe) => add_recipe(store, recipe, choices, out).await,
-                    Err(problem) => Err(format!("The recipe {} can't be used: {}", paths[0].display(), lowercase_first(&problem))),
+                    Err(problem) => Err(format!("The recipe {} can't be used: {}", paths[0].display(), crate::ops::lower_first(&problem))),
                 },
             };
             out.done(result)
@@ -189,7 +189,7 @@ pub(super) fn checkable(state: &State, typed: &[String]) -> Result<Vec<String>, 
         .map(|typed| {
             let name = find_app(state, typed)?;
             match state.app(&name).map(releases::Source::of) {
-                Some(Err(why)) => Err(format!("“{name}” can't be checked for updates: {}", lowercase_first(why))),
+                Some(Err(why)) => Err(format!("“{name}” can't be checked for updates: {}", crate::ops::lower_first(why))),
                 _ => Ok(name),
             }
         })

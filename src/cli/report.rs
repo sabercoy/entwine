@@ -11,7 +11,7 @@ pub(super) fn background(state: &State) -> String {
     use crate::schedule;
     let wanted = schedule::wanted(state);
     let status = schedule::status(state);
-    let mut lines = vec![format!("Updating in the background: {}", lowercase_first(&status.summary(wanted)))];
+    let mut lines = vec![format!("Updating in the background: {}", crate::ops::lower_first(&status.summary(wanted)))];
     if status.fixable(wanted) {
         lines.push(format!("  {SYNC}"));
     }
@@ -146,12 +146,6 @@ pub(super) fn show(state: &State, name: Option<&str>) -> String {
         lines.push(format!("Can't update:     {why}"));
     }
     lines.join("\n")
-}
-
-/// "It doesn't…" → "it doesn't…", for the middle of a sentence.
-pub(super) fn lowercase_first(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
 }
 
 /// What a rescan found: each missing version, and each file that isn't in

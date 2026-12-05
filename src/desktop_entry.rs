@@ -453,7 +453,7 @@ fn remove_launcher_icons(app_folder: &Path, keep: Option<&Path>) {
 }
 
 /// The theme's icon for an app's kind, for an app with no icon of its own.
-fn kind_icon(app: &App) -> &'static str {
+pub fn kind_icon(app: &App) -> &'static str {
     match app.kind {
         AppType::Script => "text-x-script",
         AppType::AppImage | AppType::Program => "application-x-executable",
@@ -486,8 +486,7 @@ fn packaged(version_folder: &Path, program: &Path) -> Option<String> {
 }
 
 /// A program's own `.desktop` file, beside it, as some come with (Blender's
-/// `blender.desktop`): an application's, the one that runs it if there are
-/// several (by its `Exec`), else the first by name.
+/// `blender.desktop`): see `own_entry`. Its text.
 fn beside(program: &Path) -> Option<String> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(program.parent()?)
         .ok()?
@@ -496,23 +495,35 @@ fn beside(program: &Path) -> Option<String> {
         .filter(|path| path.extension().is_some_and(|ext| ext == "desktop") && path.is_file())
         .collect();
     found.sort();
-    let name = program.file_name()?.to_string_lossy().into_owned();
-    let entries: Vec<(String, glib::KeyFile)> = found
-        .iter()
+    own_entry(found, &program.file_name()?.to_string_lossy()).map(|(_, text)| text)
+}
+
+/// Of `.desktop` files (`found`, likeliest first), a program's own: the
+/// application one whose `Exec` runs `program` (a file name), else the
+/// only application one there is. (Of several that don't, none: one of
+/// them, an uninstaller's say, would give the app its name and files.)
+/// Its path and its text.
+pub fn own_entry(found: impl IntoIterator<Item = PathBuf>, program: &str) -> Option<(PathBuf, String)> {
+    let entries: Vec<(PathBuf, String, glib::KeyFile)> = found
+        .into_iter()
         .filter_map(|path| {
-            let text = std::fs::read_to_string(path).ok()?;
+            let text = std::fs::read_to_string(&path).ok()?;
             let file = glib::KeyFile::new();
             file.load_from_data(&text, glib::KeyFileFlags::NONE).ok()?;
-            (file.string(GROUP, "Type").ok()?.as_str() == "Application").then_some((text, file))
+            (file.string(GROUP, "Type").ok()?.as_str() == "Application").then_some((path, text, file))
         })
         .collect();
     let runs_it = |file: &glib::KeyFile| {
-        file.string(GROUP, "Exec").ok().and_then(|exec| exec.split_whitespace().next().map(String::from)).is_some_and(|first| {
-            Path::new(first.trim_matches('"')).file_name().is_some_and(|file| file.to_string_lossy() == name)
-        })
+        let exec = file.string(GROUP, "Exec").ok();
+        let first = exec.as_deref().and_then(|exec| exec.split_whitespace().next()).map(|word| word.trim_matches('"').to_string());
+        first.is_some_and(|first| Path::new(&first).file_name().is_some_and(|name| name.to_string_lossy() == program))
     };
-    let chosen = entries.iter().position(|(_, file)| runs_it(file)).unwrap_or(0);
-    entries.into_iter().nth(chosen).map(|(text, _)| text)
+    let chosen = match entries.iter().position(|(_, _, file)| runs_it(file)) {
+        Some(at) => at,
+        None if entries.len() == 1 => 0,
+        None => return None,
+    };
+    entries.into_iter().nth(chosen).map(|(path, text, _)| (path, text))
 }
 
 /// How the desktop would start an app whose desktop entry runs it in a
@@ -714,7 +725,9 @@ mod tests {
         assert_eq!(beside(&program).as_deref(), Some(entry("blender %f").as_str()), "the one that runs it");
 
         std::fs::remove_file(folder.join("blender.desktop")).unwrap();
-        assert_eq!(beside(&program).as_deref(), Some(entry("blender-thumbnailer %u").as_str()), "else the first application's");
+        assert_eq!(beside(&program).as_deref(), Some(entry("blender-thumbnailer %u").as_str()), "else the only application's");
+        std::fs::write(folder.join("uninstall.desktop"), entry("uninstall")).unwrap();
+        assert_eq!(beside(&program), None, "of several, none that runs it: none");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

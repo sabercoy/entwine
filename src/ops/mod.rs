@@ -83,6 +83,13 @@ impl Drop for Installing {
     }
 }
 
+/// "It doesn't…" as "it doesn't…", to go on in the middle of a sentence
+/// (after a colon, say).
+pub fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
+}
+
 /// How a change went, for showing however suits: toasts in the window,
 /// or lines on a terminal.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -113,7 +120,7 @@ impl Done {
     fn trash(&mut self, folder: &std::path::Path) {
         match files::trash(folder) {
             Ok(()) => self.message += "; its folder is in the Trash",
-            Err(e) => self.problems.push(format!("Couldn't move {} to Trash: {}", folder.display(), e.message())),
+            Err(e) => self.problems.push(format!("Couldn't move {} to the Trash: {}", folder.display(), e.message())),
         }
     }
 }

@@ -542,7 +542,7 @@ pub async fn install(ctx: &Ctx, info: &Inspection, plan: Plan, items: &[Item], a
 }
 
 /// A row describing a dropped file, whose last subtitle line is a status
-/// that can change ("Copying… 40%", "Added to library", ...).
+/// that can change ("Copying… 40%", "Added to the library", ...).
 #[derive(Clone)]
 struct StatusRow {
     row: adw::ActionRow,

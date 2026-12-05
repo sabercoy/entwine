@@ -12,7 +12,7 @@ use gtk::{gdk, gdk_pixbuf, gio, glib};
 
 use crate::app_page::open_app;
 use crate::state::{
-    DEFAULT_GRID_ICON_SIZE, App, AppType, GRID_ICON_SIZES, ICON_PIXELS, LibraryLayout, MAX_GRID_ICON_SIZE, State,
+    DEFAULT_GRID_ICON_SIZE, App, GRID_ICON_SIZES, ICON_PIXELS, LibraryLayout, MAX_GRID_ICON_SIZE, State,
 };
 use crate::scan::Unknown;
 use crate::{Ctx, files, ops};
@@ -407,10 +407,7 @@ pub(crate) fn app_icon(state: &State, app: &App, size: i32) -> gtk::Image {
 /// the name its files gave (see `App::icon_name`), if it has one, else a
 /// generic one for its kind.
 pub(crate) fn no_icon_file(app: &App) -> String {
-    files::themed_name(app).map(String::from).unwrap_or_else(|| match app.kind {
-        AppType::Script => "text-x-script".into(),
-        _ => "application-x-executable".into(),
-    })
+    files::themed_name(app).unwrap_or(crate::desktop_entry::kind_icon(app)).to_string()
 }
 
 thread_local! {

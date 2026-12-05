@@ -219,6 +219,7 @@ pub fn unpack(path: &Path, into: &Path, progress: impl Fn(u64, u64)) -> Result<(
         .map_err(failed)?;
         progress(out.written(), total);
     }
+    out.finish().map_err(failed)?;
     if into.join(APP_RUN).symlink_metadata().is_err() {
         return Err(failed(format!("there's no {APP_RUN} in it, to run it by")));
     }

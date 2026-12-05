@@ -205,12 +205,12 @@ fn finish_install(store: &Store, name: &str, release: &Release, origin: Origin, 
 /// read of it: `progress` hears how far that's got, 0.0 to 1.0.)
 pub(super) async fn check_download(release: &Release, path: &Path, progress: &impl Fn(f64)) -> Result<String, String> {
     use glib::ChecksumType::{Sha1, Sha256, Sha512};
-    let published = [(Some(&release.sha256), Sha256), (Some(&release.sha512), Sha512), (Some(&release.sha1), Sha1)];
+    let published = [(&release.sha256, Sha256), (&release.sha512, Sha512), (&release.sha1, Sha1)];
     // Its SHA-256 always (it's recorded), and the others it has.
-    let wanted: Vec<_> = published.iter().filter(|(expected, kind)| *kind == Sha256 || expected.is_some_and(Option::is_some)).collect();
+    let wanted: Vec<_> = published.into_iter().filter(|(expected, kind)| *kind == Sha256 || expected.is_some()).collect();
     let kinds: Vec<_> = wanted.iter().map(|(_, kind)| *kind).collect();
     let found = files::checksums(path, &kinds, progress).await.map_err(|e| format!("Couldn't read the download: {e}"))?;
-    let damaged = wanted.iter().zip(&found).any(|((expected, _), found)| expected.and_then(Option::as_ref).is_some_and(|expected| expected != found));
+    let damaged = wanted.iter().zip(&found).any(|((expected, _), found)| expected.as_ref().is_some_and(|expected| expected != found));
     if damaged {
         return Err("The download was damaged (it doesn't match its published checksum); try again".into());
     }

@@ -373,9 +373,3 @@ pub fn sync_preferences(state: &State) -> Done {
     };
     Done { message, problems }
 }
-
-/// "It has…" as "it has…", to go on from a colon.
-pub(crate) fn lower_first(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default()
-}

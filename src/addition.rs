@@ -185,10 +185,10 @@ impl Addition {
         Ok(info)
     }
 
-    /// An application's `.desktop` file among what's added, with its name
-    /// without `.desktop` (its desktop file ID): the one that runs
-    /// `program`, else the one nearest the top (as Blender's
-    /// `blender.desktop` is, beside its program).
+    /// The program's own `.desktop` file among what's added (see
+    /// `desktop_entry::own_entry`: those nearest the top first, as Blender's
+    /// `blender.desktop` is, beside its program), with its name without
+    /// `.desktop` (its desktop file ID).
     fn desktop_file(&self, program: &str) -> Option<(String, gtk::glib::KeyFile)> {
         let mut found = Vec::new();
         let mut look = |path: PathBuf, depth: usize| {
@@ -216,22 +216,10 @@ impl Addition {
         }
         found.sort();
         let program_name = Path::new(program).file_name()?.to_string_lossy().into_owned();
-        let files: Vec<(String, gtk::glib::KeyFile)> = found
-            .into_iter()
-            .filter_map(|(_, path)| {
-                let file = gtk::glib::KeyFile::new();
-                file.load_from_file(&path, gtk::glib::KeyFileFlags::NONE).ok()?;
-                (file.string("Desktop Entry", "Type").ok()?.as_str() == "Application").then_some(())?;
-                Some((path.file_stem()?.to_string_lossy().into_owned(), file))
-            })
-            .collect();
-        let runs_it = |file: &gtk::glib::KeyFile| {
-            let exec = file.string("Desktop Entry", "Exec").ok();
-            let first = exec.as_deref().and_then(|exec| exec.split_whitespace().next()).map(|word| word.trim_matches('"').to_string());
-            first.is_some_and(|first| Path::new(&first).file_name().is_some_and(|name| name.to_string_lossy() == program_name))
-        };
-        let chosen = files.iter().position(|(_, file)| runs_it(file)).unwrap_or(0);
-        files.into_iter().nth(chosen)
+        let (path, text) = crate::desktop_entry::own_entry(found.into_iter().map(|(_, path)| path), &program_name)?;
+        let file = gtk::glib::KeyFile::new();
+        file.load_from_data(&text, gtk::glib::KeyFileFlags::NONE).ok()?;
+        Some((path.file_stem()?.to_string_lossy().into_owned(), file))
     }
 
     fn inspect_program(&self, program: &str) -> io::Result<Inspection> {

@@ -223,6 +223,9 @@ pub fn merge_keywords(lists: impl IntoIterator<Item = Vec<String>>) -> Vec<Strin
     merged
 }
 
+/// What a name for an app's or a version's folder can't be.
+const FOLDER_NAME_RULE: &str = "Can't contain “/”, start with “.”, or be over 100 characters";
+
 /// Check a name typed for an app's or a version's folder. Returns it
 /// trimmed, or why it can't be used.
 pub fn check_folder_name(input: &str) -> Result<String, String> {
@@ -231,7 +234,7 @@ pub fn check_folder_name(input: &str) -> Result<String, String> {
         return Err("Can't be empty".into());
     }
     if folder_name(name) != name {
-        return Err("Can't contain “/”, start with “.”, or be over 100 characters".into());
+        return Err(FOLDER_NAME_RULE.into());
     }
     Ok(name.to_string())
 }
@@ -637,7 +640,7 @@ impl State {
             return Err("Enter a name".into());
         }
         if folder_name(name) != name {
-            return Err("Names can't contain “/”, start with “.”, or be over 100 characters".into());
+            return Err(FOLDER_NAME_RULE.into());
         }
         if let Some(other) = self.app(name)
             && Some(other.name.as_str()) != renaming

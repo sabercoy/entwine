@@ -648,7 +648,7 @@ impl Feed {
         let download = glib::Uri::resolve_relative(Some(url), &file.url, glib::UriFlags::NONE)
             .map_err(|e| format!("Version {version}'s file has an unusable address: {e}"))?;
         let sha512 = match &file.sha512 {
-            Some(base64) => Some(hex(&glib::base64_decode(base64)).to_string()).filter(|hex| hex.len() == 128),
+            Some(base64) => Some(hex(&glib::base64_decode(base64))).filter(|hex| hex.len() == 128),
             None => None,
         };
         if file.sha512.is_some() && sha512.is_none() {
@@ -861,6 +861,11 @@ pub fn clear_downloads() {
 /// Download a release's file into the cache folder, reporting progress
 /// (0.0 to 1.0). Returns where it is; the caller moves it into the library.
 pub async fn download(release: &Release, progress: impl Fn(f64)) -> Result<PathBuf, String> {
+    // Only over `https`: a feed may name its file by a plain `http` address,
+    // and needn't give a checksum to check it by.
+    if !release.url.to_ascii_lowercase().starts_with("https://") {
+        return Err(format!("It's to be downloaded over an insecure connection ({}), so it isn't", release.url));
+    }
     let folder = downloads();
     std::fs::create_dir_all(&folder).map_err(|e| format!("Couldn't make {}: {e}", folder.display()))?;
     let path = folder.join(&release.file_name);
