@@ -295,12 +295,16 @@ fn build(state: &State, app: &App) -> Result<Option<String>, String> {
     let app_folder = state.app_folder(&app.name).ok_or_else(unsafe_name)?;
     let version_folder = state.version_folder(&app.name, &version.version_name).ok_or_else(unsafe_name)?;
 
-    // An AppImage's own entry, as it's packaged: what it opens, its
-    // categories and actions come along.
+    // An AppImage's own entry, as it's packaged, or one beside a program
+    // (Blender's `blender.desktop`): what it opens, its categories and
+    // actions, and what its window's called, so the desktop shows its icon
+    // for the window, come along.
     let file = glib::KeyFile::new();
-    if app.kind == AppType::AppImage
-        && let Some(text) = packaged(&version_folder, &program)
-    {
+    let own = match app.kind {
+        AppType::AppImage => packaged(&version_folder, &program),
+        AppType::Program | AppType::Script => beside(&program),
+    };
+    if let Some(text) = own {
         let _ = file.load_from_data(&text, glib::KeyFileFlags::KEEP_TRANSLATIONS);
     }
     let packaged_name = file.string(GROUP, "Name").ok().map(String::from);
@@ -457,6 +461,36 @@ fn packaged(version_folder: &Path, program: &Path) -> Option<String> {
         let _ = std::fs::write(&kept, &text);
     }
     Some(text)
+}
+
+/// A program's own `.desktop` file, beside it, as some come with (Blender's
+/// `blender.desktop`): an application's, the one that runs it if there are
+/// several (by its `Exec`), else the first by name.
+fn beside(program: &Path) -> Option<String> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(program.parent()?)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "desktop") && path.is_file())
+        .collect();
+    found.sort();
+    let name = program.file_name()?.to_string_lossy().into_owned();
+    let entries: Vec<(String, glib::KeyFile)> = found
+        .iter()
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            let file = glib::KeyFile::new();
+            file.load_from_data(&text, glib::KeyFileFlags::NONE).ok()?;
+            (file.string(GROUP, "Type").ok()?.as_str() == "Application").then_some((text, file))
+        })
+        .collect();
+    let runs_it = |file: &glib::KeyFile| {
+        file.string(GROUP, "Exec").ok().and_then(|exec| exec.split_whitespace().next().map(String::from)).is_some_and(|first| {
+            Path::new(first.trim_matches('"')).file_name().is_some_and(|file| file.to_string_lossy() == name)
+        })
+    };
+    let chosen = entries.iter().position(|(_, file)| runs_it(file)).unwrap_or(0);
+    entries.into_iter().nth(chosen).map(|(text, _)| text)
 }
 
 /// How the desktop would start an app whose desktop entry runs it in a
@@ -640,6 +674,26 @@ mod tests {
 
     fn folders() -> crate::launch::Folders {
         crate::launch::Folders { data: "/home/sam/Entwine/My App/data $1 100%".into(), version: "/home/sam/Entwine/My App/versions/1.0/core".into(), appdir: None }
+    }
+
+    #[test]
+    fn a_programs_own_entry_is_the_one_beside_it_that_runs_it() {
+        let folder = std::env::temp_dir().join(format!("entwine-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("blender");
+        std::fs::write(&program, "").unwrap();
+        assert_eq!(beside(&program), None, "none beside it");
+
+        let entry = |exec: &str| format!("[Desktop Entry]\nType=Application\nName=Blender\nExec={exec}\nStartupWMClass=Blender\n");
+        std::fs::write(folder.join("a-thumbnailer.desktop"), entry("blender-thumbnailer %u")).unwrap();
+        std::fs::write(folder.join("b-link.desktop"), "[Desktop Entry]\nType=Link\nURL=https://example.com\n").unwrap();
+        std::fs::write(folder.join("blender.desktop"), entry("blender %f")).unwrap();
+        assert_eq!(beside(&program).as_deref(), Some(entry("blender %f").as_str()), "the one that runs it");
+
+        std::fs::remove_file(folder.join("blender.desktop")).unwrap();
+        assert_eq!(beside(&program).as_deref(), Some(entry("blender-thumbnailer %u").as_str()), "else the first application's");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
