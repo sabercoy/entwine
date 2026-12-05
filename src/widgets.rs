@@ -161,7 +161,7 @@ impl<'a> IconSetting<'a> {
         match self {
             IconSetting::Own { has_own: true } => "Its own".into(),
             IconSetting::Own { has_own: false } => "A generic icon".into(),
-            IconSetting::Theme { name } => format!("The icon theme's “{name}”, which its files name"),
+            IconSetting::Theme { name } => format!("The icon theme's “{name}”"),
             IconSetting::Image { url: Some(url) } => format!("A copy of the image from {url}: the same in every version"),
             IconSetting::Image { url: None } => "A copy of the image chosen: the same in every version".into(),
             IconSetting::FromFiles { path, missing: None } => format!("{path}, from its files: each version shows its own"),
