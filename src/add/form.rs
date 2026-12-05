@@ -647,8 +647,8 @@ impl Form {
         // its choice is kept, for when it has one.
         let source = self.source.text();
         let unavailable = match source.trim() {
-            "" => Some(crate::releases::NO_SOURCE),
-            source if crate::releases::source_address(source).is_none() => Some(crate::releases::NOT_A_SOURCE),
+            "" => Some("must specify source"),
+            source if crate::releases::source_address(source).is_none() => Some("source can't be checked"),
             _ => None,
         };
         self.auto_update.set_sensitive(unavailable.is_none());

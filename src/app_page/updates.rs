@@ -150,7 +150,13 @@ fn draw_updates(state: &State, app: &App, update: Option<UpdateState>, auto: &ad
     let blocked = state.update_blocked(app);
     // Nor without a source it can be checked from. Its choice is kept, for
     // when it has one.
-    let unavailable = releases::Source::of(app).err().map(String::from).or_else(|| blocked.clone());
+    // (Said short here: the Latest Release row says it in full.)
+    let unavailable = match releases::Source::of(app) {
+        Err(releases::NO_SOURCE) => Some("must specify source".to_string()),
+        Err(releases::NOT_A_SOURCE) => Some("source can't be checked".to_string()),
+        Err(why) => Some(why.to_string()),
+        Ok(_) => blocked.clone(),
+    };
     auto.set_sensitive(unavailable.is_none());
     auto.set_subtitle(&unavailable.map(|why| format!("Unavailable: {why}")).unwrap_or_default());
 
