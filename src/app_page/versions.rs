@@ -1,9 +1,12 @@
 //! The Versions group on an app's page, and its All Versions page.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 
 use crate::state::{App, State, VersionLimit};
 use crate::{Ctx, ops, widgets};
@@ -69,23 +72,24 @@ pub(super) fn versions_group(ctx: &Ctx, app: &App, reload: &Rc<dyn Fn()>, all: b
     for version in shown {
         let pinned = is_pinned(version);
         let added = version.added.split('T').next().unwrap_or_default();
-        let mut subtitle = if version.missing {
-            format!("Missing: {} isn't in its folder", version.file_name)
-        } else {
-            // (The AppImage's size, before it was unpacked.)
-            let file = if version.unpacked { "Unpacked AppImage" } else { &version.file_name };
-            format!("{file} · {:.1} MB · added {added}", version.size as f64 / 1_048_576.0)
+        let file = if version.unpacked { "Unpacked AppImage".to_string() } else { version.file_name.clone() };
+        let state = if active == Some(version.version_name.as_str()) { "Active · " } else { "" };
+        let (missing, added, file_name) = (version.missing, added.to_string(), version.file_name.clone());
+        // The room it takes is filled in once it's measured (see `show_size`).
+        let subtitle = move |size: Option<&str>| match (missing, size) {
+            (true, _) => format!("{state}Missing: {file_name} isn't in its folder"),
+            (false, Some(size)) => format!("{state}{file} · {size} · added {added}"),
+            (false, None) => format!("{state}{file} · added {added}"),
         };
-        if active == Some(version.version_name.as_str()) {
-            subtitle = format!("Active · {subtitle}");
-        }
         let row = adw::ActionRow::builder()
             .title(&version.version_name)
-            .subtitle(subtitle)
+            .subtitle(subtitle(None))
             .use_markup(false)
             .build();
         if version.missing {
             row.add_css_class("warning");
+        } else if let Some(folder) = ctx.store.state.borrow().version_folder(&app.name, &version.version_name) {
+            show_size(&row, folder, subtitle);
         }
 
         // A missing version can't be pinned: there's nothing to run.
@@ -234,4 +238,36 @@ pub(super) fn version_limit_rows(ctx: &Ctx, state: &State, app: &App, refresh_up
             Ok(())
         }
     ))
+}
+
+thread_local! {
+    /// What each version folder takes on its drive, by folder and when it
+    /// last changed: so rebuilding a page (after every change) doesn't
+    /// measure them all again. (`thread_local`: GTK only runs on the main
+    /// thread.)
+    static SIZES: RefCell<HashMap<PathBuf, (Option<std::time::SystemTime>, u64)>> = RefCell::default();
+}
+
+/// Put what a version's `folder` takes on its drive in `row`'s subtitle
+/// (made by `subtitle`), as soon as it's known: measured on a worker
+/// thread the first time, as a big one (Blender's) takes a moment.
+fn show_size(row: &adw::ActionRow, folder: PathBuf, subtitle: impl Fn(Option<&str>) -> String + 'static) {
+    let changed = |folder: &Path| std::fs::metadata(folder).and_then(|meta| meta.modified()).ok();
+    let known = SIZES.with_borrow(|sizes| sizes.get(&folder).filter(|(when, _)| *when == changed(&folder)).map(|(_, size)| *size));
+    let show = move |row: &adw::ActionRow, size: u64| row.set_subtitle(&subtitle(Some(&glib::format_size(size))));
+    if let Some(size) = known {
+        show(row, size);
+        return;
+    }
+    let row = row.downgrade();
+    glib::spawn_future_local(async move {
+        let when = changed(&folder);
+        let measured = folder.clone();
+        let Ok(size) = gio::spawn_blocking(move || crate::files::disk_usage(&measured)).await else { return };
+        SIZES.with_borrow_mut(|sizes| sizes.insert(folder, (when, size)));
+        // (Unless the page was rebuilt meanwhile: its new row asks again.)
+        if let Some(row) = row.upgrade() {
+            show(&row, size);
+        }
+    });
 }
